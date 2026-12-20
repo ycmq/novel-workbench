@@ -267,6 +267,41 @@ def _guess_project_for_work_dir(work_dir: Path) -> dict:
     }
 
 
+def _is_known_author(author: str) -> bool:
+    val = str(author or "").strip()
+    return bool(val) and val.lower() != "unknown"
+
+
+def resolve_series_author(
+    projects: list[dict],
+    series: str = "",
+    series_dir: str = "",
+    exclude_id: str = "",
+) -> str:
+    """Find a known (non-Unknown) author from sibling projects in the same series."""
+    norm_dir = str(series_dir or "").strip().replace("\\", "/").rstrip("/")
+    norm_series = str(series or "").strip().lower()
+    if not norm_dir and not norm_series:
+        return ""
+
+    if norm_dir:
+        for proj in projects:
+            if exclude_id and proj.get("id") == exclude_id:
+                continue
+            p_dir = str(proj.get("series_dir") or "").strip().replace("\\", "/").rstrip("/")
+            if p_dir and p_dir == norm_dir and _is_known_author(proj.get("author") or ""):
+                return str(proj.get("author") or "").strip()
+
+    if norm_series:
+        for proj in projects:
+            if exclude_id and proj.get("id") == exclude_id:
+                continue
+            p_series = str(proj.get("series") or "").strip().lower()
+            if p_series and p_series == norm_series and _is_known_author(proj.get("author") or ""):
+                return str(proj.get("author") or "").strip()
+    return ""
+
+
 def build_series_default_paths(slug: str, series_dir_rel: str = "") -> dict[str, str]:
     """Compute default volume directories and dictionary path (nested under series_dir when provided)."""
     sdir = str(series_dir_rel or "").strip().replace("\\", "/").rstrip("/")
@@ -2221,7 +2256,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
           </div>
           <div class="field">
             <label data-i18n="lblAuthor">作者 (--author)</label>
-            <input type="text" id="proj_author" value="Unknown"/>
+            <input type="text" id="proj_author" value="Unknown" oninput="markProjPathEdited('author')"/>
           </div>
           <div class="field">
             <label data-i18n="lblCoverOpt">指定封面图片 (可选)</label>
@@ -3721,7 +3756,7 @@ let epWinStart = 0;
 let epWinCount = 0;
 let currentBrowseDir = ".";
 let currentBrowseParent = "";
-let projEditedFlags = { img: false, work: false, gt: false, series_dir: false, dict: false };
+let projEditedFlags = { img: false, work: false, gt: false, series_dir: false, dict: false, author: false };
 let detectedBrowsers = [];
 let latestCdpStatus = null;
 
@@ -4013,14 +4048,24 @@ function renderProjects(projects, activeId) {
       const sDir = String(p.series_dir || "").trim().replace(/\\/g, "/");
       if (!sName && !sDir) return;
       const key = sDir || sName;
+      const pAuthor = String(p.author || "").trim();
+      const validAuthor = pAuthor && pAuthor.toLowerCase() !== "unknown" ? pAuthor : "";
       if (!seenSeries.has(key)) {
-        seenSeries.set(key, { series: sName || sDir.split("/").pop() || sDir, series_dir: sDir });
+        seenSeries.set(key, {
+          series: sName || sDir.split("/").pop() || sDir,
+          series_dir: sDir,
+          author: validAuthor,
+        });
+      } else if (!seenSeries.get(key).author && validAuthor) {
+        seenSeries.get(key).author = validAuthor;
       }
     });
     const opts = [`<option value="">${escHtml(t("optProjSeriesPickNone"))}</option>`];
     seenSeries.forEach((info, key) => {
       const label = info.series_dir ? `${info.series} (${info.series_dir})` : info.series;
-      opts.push(`<option value="${escHtml(key)}" data-series="${escHtml(info.series)}" data-dir="${escHtml(info.series_dir)}">${escHtml(label)}</option>`);
+      opts.push(
+        `<option value="${escHtml(key)}" data-series="${escHtml(info.series)}" data-dir="${escHtml(info.series_dir)}" data-author="${escHtml(info.author)}">${escHtml(label)}</option>`
+      );
     });
     seriesPick.innerHTML = opts.join("");
     if (prevSeries) seriesPick.value = prevSeries;
@@ -4121,8 +4166,17 @@ function renderProjects(projects, activeId) {
       return;
     }
     const key = sDir || sName;
+    const pAuthor = String(p.author || "").trim();
+    const validAuthor = pAuthor && pAuthor.toLowerCase() !== "unknown" ? pAuthor : "";
     if (!seriesGroups.has(key)) {
-      seriesGroups.set(key, { series: sName || sDir.split("/").pop() || sDir, series_dir: sDir, items: [] });
+      seriesGroups.set(key, {
+        series: sName || sDir.split("/").pop() || sDir,
+        series_dir: sDir,
+        author: validAuthor,
+        items: [],
+      });
+    } else if (!seriesGroups.get(key).author && validAuthor) {
+      seriesGroups.get(key).author = validAuthor;
     }
     seriesGroups.get(key).items.push(p);
   });
@@ -4131,14 +4185,16 @@ function renderProjects(projects, activeId) {
   seriesGroups.forEach(g => {
     const sArg = JSON.stringify(g.series).replace(/"/g, "&quot;");
     const dArg = JSON.stringify(g.series_dir).replace(/"/g, "&quot;");
+    const aArg = JSON.stringify(g.author || "").replace(/"/g, "&quot;");
     parts.push(`
       <div class="series-group-head">
         <div>
           <strong>📚 ${escHtml(g.series)}</strong>
+          ${g.author ? `<span class="muted" style="margin-left:6px;">· ${escHtml(g.author)}</span>` : ""}
           ${g.series_dir ? `<span class="muted" style="margin-left:6px;">${escHtml(g.series_dir)}</span>` : ""}
           <span class="muted" style="margin-left:6px;">(${g.items.length})</span>
         </div>
-        <button class="btn sm" onclick="newVolumeInSeries(${sArg}, ${dArg})">${escHtml(t("btnNewVolInSeries"))}</button>
+        <button class="btn sm" onclick="newVolumeInSeries(${sArg}, ${dArg}, ${aArg})">${escHtml(t("btnNewVolInSeries"))}</button>
       </div>
     `);
     parts.push(g.items.map(renderCard).join(""));
@@ -4195,6 +4251,39 @@ function updateProjDerivedPaths() {
   }
 }
 
+function findSeriesAuthor(seriesName, seriesDir) {
+  const normDir = String(seriesDir || "").trim().replace(/\\/g, "/").replace(/\/+$/, "");
+  const normName = String(seriesName || "").trim().toLowerCase();
+  const projects = (latestAssets && latestAssets.projects) || [];
+  if (normDir) {
+    for (const p of projects) {
+      const pDir = String(p.series_dir || "").trim().replace(/\\/g, "/").replace(/\/+$/, "");
+      const a = String(p.author || "").trim();
+      if (pDir && pDir === normDir && a && a.toLowerCase() !== "unknown") return a;
+    }
+  }
+  if (normName) {
+    for (const p of projects) {
+      const pName = String(p.series || "").trim().toLowerCase();
+      const a = String(p.author || "").trim();
+      if (pName && pName === normName && a && a.toLowerCase() !== "unknown") return a;
+    }
+  }
+  return "";
+}
+
+function maybeFillSeriesAuthor(explicitAuthor = "") {
+  const authorEl = document.getElementById("proj_author");
+  if (!authorEl) return;
+  const cur = authorEl.value.trim();
+  if (projEditedFlags.author && cur && cur.toLowerCase() !== "unknown") return;
+  const candidate = String(explicitAuthor || "").trim() ||
+    findSeriesAuthor(document.getElementById("proj_series").value, document.getElementById("proj_series_dir").value);
+  if (candidate) {
+    authorEl.value = candidate;
+  }
+}
+
 function onProjSeriesPick() {
   const sel = document.getElementById("proj_series_pick");
   const opt = sel && sel.options[sel.selectedIndex];
@@ -4202,6 +4291,7 @@ function onProjSeriesPick() {
   document.getElementById("proj_series").value = opt.dataset.series || "";
   document.getElementById("proj_series_dir").value = opt.dataset.dir || "";
   projEditedFlags.series_dir = false;
+  maybeFillSeriesAuthor(opt.dataset.author || "");
   updateProjDerivedPaths();
 }
 
@@ -4215,11 +4305,13 @@ function onProjSeriesInput() {
       document.getElementById("proj_series_dir").value = `series/${slug}`;
     }
   }
+  maybeFillSeriesAuthor();
   updateProjDerivedPaths();
 }
 
 function onProjSeriesDirInput() {
   projEditedFlags.series_dir = true;
+  maybeFillSeriesAuthor();
   updateProjDerivedPaths();
 }
 
@@ -4227,16 +4319,17 @@ function onProjIdInput() {
   updateProjDerivedPaths();
 }
 
-function newVolumeInSeries(seriesName, seriesDir) {
+function newVolumeInSeries(seriesName, seriesDir, seriesAuthor = "") {
   resetProjectForm();
   document.getElementById("proj_series").value = seriesName || "";
   document.getElementById("proj_series_dir").value = seriesDir || "";
+  maybeFillSeriesAuthor(seriesAuthor);
   updateProjDerivedPaths();
   document.getElementById("proj_id").focus();
 }
 
 function resetProjectForm() {
-  projEditedFlags = { img: false, work: false, gt: false, series_dir: false, dict: false };
+  projEditedFlags = { img: false, work: false, gt: false, series_dir: false, dict: false, author: false };
   document.getElementById("proj_series").value = "";
   document.getElementById("proj_series_pick").value = "";
   document.getElementById("proj_series_dir").value = "";
@@ -4258,7 +4351,7 @@ function resetProjectForm() {
 function editProjectInForm(pid) {
   const proj = (latestAssets && latestAssets.projects || []).find(p => p.id === pid);
   if (!proj) return;
-  projEditedFlags = { img: true, work: true, gt: true, series_dir: true, dict: true };
+  projEditedFlags = { img: true, work: true, gt: true, series_dir: true, dict: true, author: true };
   document.getElementById("proj_series").value = proj.series || "";
   document.getElementById("proj_series_pick").value = "";
   document.getElementById("proj_series_dir").value = proj.series_dir || "";
@@ -6291,12 +6384,28 @@ class PipelineRequestHandler(BaseHTTPRequestHandler):
                     raise ValueError("Project ID / slug cannot be empty")
                 slug = sanitize_slug(raw_id)
                 name = str(body.get("name") or slug).strip()
-                author = str(body.get("author") or "Unknown").strip() or "Unknown"
+                raw_author = str(body.get("author") or "").strip()
                 series = str(body.get("series") or "").strip()
                 series_dir_raw = str(body.get("series_dir") or "").strip()
                 if not series_dir_raw and series:
                     series_dir_raw = f"series/{sanitize_slug(series)}"
                 series_dir_rel = to_pipeline_rel(resolve_safe_path(series_dir_raw)) if series_dir_raw else ""
+
+                cur_store = load_projects_store() if (series or series_dir_rel or str(body.get("inherit_dict_from") or "").strip()) else None
+                if _is_known_author(raw_author):
+                    author = raw_author
+                else:
+                    reused_author = (
+                        resolve_series_author(
+                            cur_store["projects"],
+                            series=series,
+                            series_dir=series_dir_rel,
+                            exclude_id=slug,
+                        )
+                        if cur_store is not None
+                        else ""
+                    )
+                    author = reused_author or "Unknown"
 
                 defaults = build_series_default_paths(slug, series_dir_rel)
                 work_rel = to_pipeline_rel(resolve_safe_path(body.get("work_dir") or defaults["work_dir"]))
@@ -6310,8 +6419,10 @@ class PipelineRequestHandler(BaseHTTPRequestHandler):
                 inherit_dict_path: Path | None = None
                 inherit_label = ""
                 if inherit_raw:
-                    cur_store = load_projects_store()
-                    src_proj = next((p for p in cur_store["projects"] if p.get("id") == inherit_raw), None)
+                    src_proj = next(
+                        (p for p in (cur_store["projects"] if cur_store else []) if p.get("id") == inherit_raw),
+                        None,
+                    )
                     if src_proj:
                         inherit_dict_path = resolve_project_dict_path(src_proj)
                         inherit_label = str(src_proj.get("name") or src_proj.get("id") or inherit_raw)
@@ -6400,6 +6511,15 @@ class PipelineRequestHandler(BaseHTTPRequestHandler):
                 except Exception:
                     continue
                 if cand_work not in existing_work and cand["id"] not in existing_ids:
+                    if not _is_known_author(cand.get("author") or ""):
+                        reused = resolve_series_author(
+                            store["projects"],
+                            series=str(cand.get("series") or ""),
+                            series_dir=str(cand.get("series_dir") or ""),
+                            exclude_id=str(cand.get("id") or ""),
+                        )
+                        if reused:
+                            cand["author"] = reused
                     store["projects"].append(cand)
                     existing_work.add(cand_work)
                     existing_ids.add(cand["id"])

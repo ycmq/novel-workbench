@@ -209,18 +209,20 @@ class TestProjectDictSharing(unittest.TestCase):
             for elem_id in ("proj_series", "proj_series_pick", "proj_series_dir"):
                 self.assertIn(elem_id, html)
 
-            # Create a nested series volume with automatic series_dir paths
+            # Create a nested series volume with automatic series_dir paths and explicit author
             code, res_s1 = post_json("/api/projects", {
                 "series": "GATE S2",
                 "series_dir": "series/gate_s2",
                 "id": "vol6",
                 "name": "GATE S2 Vol 6",
+                "author": "柳内巧",
                 "inherit_dict_from": "vol1",
             })
             self.assertEqual(code, 200)
             proj_s1 = res_s1["project"]
             self.assertEqual(proj_s1["series"], "GATE S2")
             self.assertEqual(proj_s1["series_dir"], "series/gate_s2")
+            self.assertEqual(proj_s1["author"], "柳内巧")
             self.assertEqual(proj_s1["work_dir"], "series/gate_s2/vol6/work")
             self.assertEqual(proj_s1["galtransl_dir"], "series/gate_s2/vol6/galtransl_project")
             self.assertEqual(proj_s1["images_dir"], "series/gate_s2/vol6/images")
@@ -228,18 +230,42 @@ class TestProjectDictSharing(unittest.TestCase):
             self.assertTrue(proj_s1["stats"]["dict_shared"])
             self.assertEqual(proj_s1["stats"]["dict_entries"], 2)
 
-            # Create a second volume in the same series; it should automatically share the populated series dict
+            # Create a second volume in the same series with Unknown/omitted author -> reuses series author
             code, res_s2 = post_json("/api/projects", {
                 "series": "GATE S2",
                 "series_dir": "series/gate_s2",
                 "id": "vol7",
                 "name": "GATE S2 Vol 7",
+                "author": "Unknown",
             })
             self.assertEqual(code, 200)
             proj_s2 = res_s2["project"]
+            self.assertEqual(proj_s2["author"], "柳内巧")
             self.assertEqual(proj_s2["dict_file"], "series/gate_s2/系列GPT字典.txt")
             self.assertEqual(proj_s2["work_dir"], "series/gate_s2/vol7/work")
             self.assertEqual(proj_s2["stats"]["dict_entries"], 2)
+
+            # Scanning a newly discovered volume in the same series reuses series author
+            (self.pipeline_dir / "series" / "gate_s2" / "vol9" / "work").mkdir(parents=True, exist_ok=True)
+            code, scan_res = post_json("/api/projects/scan", {})
+            self.assertEqual(code, 200)
+            vol9 = next((p for p in scan_res["projects"] if p["work_dir"] == "series/gate_s2/vol9/work"), None)
+            self.assertIsNotNone(vol9)
+            self.assertEqual(vol9["author"], "柳内巧")
+
+            # Explicit custom author overrides series author
+            code, res_s3 = post_json("/api/projects", {
+                "series": "GATE S2",
+                "series_dir": "series/gate_s2",
+                "id": "vol8",
+                "name": "GATE S2 Vol 8",
+                "author": "特邀作者",
+            })
+            self.assertEqual(code, 200)
+            self.assertEqual(res_s3["project"]["author"], "特邀作者")
+
+            self.assertIn("maybeFillSeriesAuthor", html)
+            self.assertIn("markProjPathEdited('author')", html)
         finally:
             server.shutdown()
             server.server_close()
@@ -274,6 +300,25 @@ class TestProjectDictSharing(unittest.TestCase):
         self.assertEqual(match["work_dir"], "series/my_series/vol1/work")
         self.assertEqual(match["galtransl_dir"], "series/my_series/vol1/galtransl_project")
         self.assertEqual(match["dict_file"], "series/my_series/系列GPT字典.txt")
+
+    def test_resolve_series_author_matches_dir_and_name(self):
+        projects = [
+            {"id": "v1", "series": "GATE S2", "series_dir": "series/gate_s2", "author": "Unknown"},
+            {"id": "v2", "series": "GATE S2", "series_dir": "series/gate_s2", "author": "柳内巧"},
+            {"id": "v3", "series": "Other", "series_dir": "", "author": "甲作者"},
+        ]
+        self.assertEqual(
+            gui_app.resolve_series_author(projects, series="GATE S2", series_dir="series/gate_s2"),
+            "柳内巧",
+        )
+        self.assertEqual(
+            gui_app.resolve_series_author(projects, series="other", series_dir=""),
+            "甲作者",
+        )
+        self.assertEqual(
+            gui_app.resolve_series_author(projects, series="GATE S2", series_dir="series/gate_s2", exclude_id="v2"),
+            "",
+        )
 
 
 if __name__ == "__main__":
