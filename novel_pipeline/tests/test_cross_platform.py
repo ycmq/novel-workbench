@@ -205,5 +205,71 @@ class TestCrossPlatformCaptureSignals(unittest.TestCase):
         self.assertTrue(stop_event.is_set())
 
 
+class TestEnglishI18nAndPlaceholders(unittest.TestCase):
+    def _extract_i18n_en_block(self) -> str:
+        import re
+
+        m = re.search(r"const I18N = \{.*?\n  en: \{(.*?)\n  \}\n\};", gui_app.HTML_PAGE, re.S)
+        self.assertIsNotNone(m, "Could not locate I18N.en block in HTML_PAGE")
+        assert m is not None
+        return m.group(1)
+
+    def test_i18n_en_block_contains_no_cjk(self):
+        import re
+
+        en_block = self._extract_i18n_en_block()
+        cjk_lines = [line.strip() for line in en_block.splitlines() if re.search(r"[\u4e00-\u9fff]", line)]
+        self.assertEqual(cjk_lines, [], f"Found CJK characters in I18N.en: {cjk_lines}")
+
+    def test_ocr_title_removes_qwen_everywhere(self):
+        import re
+
+        self.assertIn('<h2 data-i18n="ocrTitle">本地批量 OCR 提取 (llama.cpp / vLLM)</h2>', gui_app.HTML_PAGE)
+        self.assertIn('ocrTitle: "Local Batch OCR (llama.cpp / vLLM)"', gui_app.HTML_PAGE)
+        self.assertIn('ocrTitle: "本地批量 OCR 提取 (llama.cpp / vLLM)"', gui_app.HTML_PAGE)
+        ocr_matches = re.findall(r"ocrTitle.*", gui_app.HTML_PAGE)
+        for line in ocr_matches:
+            self.assertNotIn("qwen", line.lower())
+
+    def test_removed_specific_book_and_series_placeholders(self):
+        for forbidden in ("GATE 奇幻自卫队", "万能鉴定士", "gate_vol2", "gate_s2", "平安夜"):
+            self.assertNotIn(forbidden, gui_app.HTML_PAGE, f"Forbidden placeholder still present: {forbidden}")
+
+    def test_html_cjk_options_and_placeholders_have_i18n(self):
+        from html.parser import HTMLParser
+        import re
+
+        cjk = re.compile(r"[\u4e00-\u9fff]")
+        html_body = gui_app.HTML_PAGE.split("<script>")[0]
+        issues: list[str] = []
+
+        class _Checker(HTMLParser):
+            def __init__(self) -> None:
+                super().__init__()
+                self.stack: list[tuple[str, dict[str, str | None]]] = []
+
+            def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+                d = dict(attrs)
+                self.stack.append((tag, d))
+                ph = d.get("placeholder") or ""
+                if tag == "input" and cjk.search(ph) and "data-i18n-ph" not in d:
+                    issues.append(f"input#{d.get('id')} placeholder={ph!r}")
+
+            def handle_endtag(self, tag: str) -> None:
+                if self.stack:
+                    self.stack.pop()
+
+            def handle_data(self, data: str) -> None:
+                if not cjk.search(data):
+                    return
+                if self.stack and self.stack[-1][0] == "option":
+                    d = self.stack[-1][1]
+                    if "data-i18n" not in d:
+                        issues.append(f"option text={data.strip()!r}")
+
+        _Checker().feed(html_body)
+        self.assertEqual(issues, [], f"Untranslated HTML nodes found: {issues}")
+
+
 if __name__ == "__main__":
     unittest.main()

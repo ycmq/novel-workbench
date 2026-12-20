@@ -2239,20 +2239,20 @@ HTML_PAGE = r"""<!DOCTYPE html>
             <label data-i18n="lblProjSeries">所属书籍系列 (可选，用于归类与共享系列字典)</label>
             <div class="inline-row">
               <select id="proj_series_pick" onchange="onProjSeriesPick()"></select>
-              <input type="text" id="proj_series" data-i18n-ph="phProjSeries" placeholder="例如 GATE第二季（留空为独立单卷）" oninput="onProjSeriesInput()"/>
+              <input type="text" id="proj_series" data-i18n-ph="phProjSeries" placeholder="留空为独立单卷" oninput="onProjSeriesInput()"/>
             </div>
           </div>
           <div class="field full">
             <label data-i18n="lblProjSeriesDir">系列总目录 (series_dir，可选；填写后各卷子目录与系列总字典自动归入此目录)</label>
-            <input type="text" id="proj_series_dir" data-i18n-ph="phProjSeriesDir" placeholder="例如 series/gate_s2（留空使用传统平铺目录）" oninput="onProjSeriesDirInput()"/>
+            <input type="text" id="proj_series_dir" data-i18n-ph="phProjSeriesDir" placeholder="例如 series/my_series（留空使用传统平铺目录）" oninput="onProjSeriesDirInput()"/>
           </div>
           <div class="field">
             <label data-i18n="lblProjId">项目标识 (Slug，用于目录名)</label>
-            <input type="text" id="proj_id" placeholder="gate_vol2" oninput="onProjIdInput()"/>
+            <input type="text" id="proj_id" data-i18n-ph="phProjId" placeholder="vol1" oninput="onProjIdInput()"/>
           </div>
           <div class="field">
             <label data-i18n="lblProjName">书名 / 项目名称</label>
-            <input type="text" id="proj_name" placeholder="GATE 奇幻自卫队 2"/>
+            <input type="text" id="proj_name" data-i18n-ph="phProjName" placeholder="书名 / 项目名称"/>
           </div>
           <div class="field">
             <label data-i18n="lblAuthor">作者 (--author)</label>
@@ -2281,7 +2281,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
             <label data-i18n="lblProjDictFile">共享 / 自定义字典路径 (可选，留空使用项目默认字典)</label>
             <div class="inline-row">
               <select id="proj_dict_pick" onchange="syncPick('proj_dict_pick','proj_dict_file'); markProjPathEdited('dict')"></select>
-              <input type="text" id="proj_dict_file" data-i18n-ph="phProjDictFile" placeholder="例如 galtransl_project_gate_s2_5/项目GPT字典.txt（同系列填同一路径即可共享）" oninput="markProjPathEdited('dict')"/>
+              <input type="text" id="proj_dict_file" data-i18n-ph="phProjDictFile" placeholder="留空使用默认路径（同系列填同一路径即可共享）" oninput="markProjPathEdited('dict')"/>
             </div>
           </div>
           <div class="field full">
@@ -2347,8 +2347,8 @@ HTML_PAGE = r"""<!DOCTYPE html>
         <div class="field">
           <label data-i18n="lblBrowserChoice">采集浏览器</label>
           <select id="cap_browser_choice" onchange="onBrowserChoiceChange()">
-            <option value="auto">自动检测 (Auto)</option>
-            <option value="custom">自定义路径 (Custom)</option>
+            <option value="auto" data-i18n="optBrowserAutoStatic">自动检测 (Auto)</option>
+            <option value="custom" data-i18n="optBrowserCustom">自定义路径</option>
           </select>
         </div>
         <div class="field">
@@ -2383,7 +2383,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
   <!-- TAB 2: OCR -->
   <section id="tab-ocr" class="tab-panel">
     <div class="card">
-      <h2 data-i18n="ocrTitle">本地批量 OCR 提取 (Qwen3.8-27B / llama.cpp / vLLM)</h2>
+      <h2 data-i18n="ocrTitle">本地批量 OCR 提取 (llama.cpp / vLLM)</h2>
       <p class="desc" data-i18n="ocrDesc">逐页调用 OpenAI 兼容视觉接口识别竖排/横排日文正文，强制关闭思考模式，自动跳过振假名与页眉页码，支持断点续传。</p>
       <div class="form-grid">
         <div class="field">
@@ -2487,7 +2487,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
           </div>
           <div class="field full">
             <label data-i18n="lblChapterRegex">章节拆分正则（可选）</label>
-            <input type="text" id="gt_chapter_regex" placeholder="^(第[一二三四五六七八九十百0-9]+[章話]|プロローグ)"/>
+            <input type="text" id="gt_chapter_regex" data-i18n-ph="phChapterRegex" placeholder="可选自定义分章正则"/>
           </div>
         </div>
         <div class="checks">
@@ -2578,10 +2578,10 @@ HTML_PAGE = r"""<!DOCTYPE html>
           <div class="field" data-provider="gemini">
             <label data-i18n="lblBatchThinking">思考档位 (thinkingLevel)</label>
             <select id="batch_thinking">
-              <option value="low">low（推荐，省钱且防输出爆量）</option>
+              <option value="low" data-i18n="optThinkingLow">low（推荐，省钱且防输出爆量）</option>
               <option value="medium">medium</option>
               <option value="high">high</option>
-              <option value="off">off（仅适用 Gemini 3 及以下）</option>
+              <option value="off" data-i18n="optThinkingOff">off（仅适用 Gemini 3 及以下）</option>
             </select>
           </div>
 
@@ -2704,7 +2704,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
             <label data-i18n="lblRevInputTxt">待审校的中文 TXT (--review-txt)</label>
             <div class="inline-row">
               <select id="rev_txt_pick" onchange="syncRevTxtPick()"></select>
-              <input type="text" id="rev_input_txt" value="work/GATE 奇幻自卫队 前传 1.txt"/>
+              <input type="text" id="rev_input_txt" value="work/book_zh.txt"/>
             </div>
           </div>
           <div class="field full">
@@ -2765,7 +2765,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
           </div>
           <div class="field">
             <label data-i18n="lblBookTitle">书名 (--title, 决定默认文件名)</label>
-            <input type="text" id="rec_title" value="万能鉴定士的推理剧 1"/>
+            <input type="text" id="rec_title" value="" data-i18n-ph="phBookTitle" placeholder="书名"/>
           </div>
           <div class="field">
             <label data-i18n="lblAuthor">作者 (--author)</label>
@@ -2829,12 +2829,12 @@ HTML_PAGE = r"""<!DOCTYPE html>
           <label data-i18n="lblTargetTxt">目标中文 TXT 文件</label>
           <div class="inline-row">
             <select id="ep_txt_pick" onchange="syncTxtPick()"></select>
-            <input type="text" id="ep_input_txt" value="work/万能鉴定士的推理剧 1.txt"/>
+            <input type="text" id="ep_input_txt" value="work/book_zh.txt"/>
             <button class="btn sm" onclick="loadEpubTxt()" data-i18n="btnLoadTxt">加载</button>
           </div>
         </div>
         <div class="inline-row" style="margin-top:10px;">
-          <input type="text" id="ep_search_kw" data-i18n-ph="phSearchTxt" placeholder="搜索正文关键词（如：平安夜 / 错字）..."/>
+          <input type="text" id="ep_search_kw" data-i18n-ph="phSearchTxt" placeholder="搜索正文关键词..."/>
           <button class="btn sm" onclick="findInEditor()" data-i18n="btnFindNext">查找下一处</button>
           <input type="number" id="ep_jump_line" style="width:95px;" placeholder="Line #" min="1"/>
           <button class="btn sm" onclick="jumpToLine()" data-i18n="btnJumpLine">跳行</button>
@@ -2869,7 +2869,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
           <div class="form-grid">
             <div class="field">
               <label data-i18n="lblBookTitle">书名 (--title)</label>
-              <input type="text" id="ep_title" value="万能鉴定士的推理剧 1"/>
+              <input type="text" id="ep_title" value="" data-i18n-ph="phBookTitle" placeholder="书名"/>
             </div>
             <div class="field">
               <label data-i18n="lblAuthor">作者 (--author)</label>
@@ -2966,7 +2966,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
           <label data-i18n="lblWbTxtPath">目标译文 TXT (管理【插画：...】标记)</label>
           <div class="inline-row">
             <select id="wb_txt_pick" onchange="syncWbTxtPick()"></select>
-            <input type="text" id="wb_txt_path" placeholder="work/轻小说译本.txt"/>
+            <input type="text" id="wb_txt_path" data-i18n-ph="phWbTxtPath" placeholder="work/book_zh.txt"/>
           </div>
         </div>
       </div>
@@ -3117,6 +3117,8 @@ const I18N = {
     lblBatchModel: "翻译 / 审校模型",
     btnFetchGeminiModels: "拉取模型",
     lblBatchThinking: "思考档位 (thinkingLevel)",
+    optThinkingLow: "low（推荐，省钱且防输出爆量）",
+    optThinkingOff: "off（仅适用 Gemini 3 及以下）",
     lblBatchDict: "术语表路径 (项目GPT字典.txt)",
     lblBatchGtIn: "输入目录 (--gt-input-dir)",
     lblBatchGtOut: "输出目录 (--gt-output-dir)",
@@ -3155,19 +3157,21 @@ const I18N = {
     projFormTitle: "创建 / 编辑项目",
     projFormDesc: "填写项目标识与书名后，可一键生成独立工作目录、GalTransl 项目目录、config.yaml 及空白术语字典，并自动同步后续所有步骤路径。",
     lblProjSeries: "所属书籍系列 (可选，用于归类与共享系列字典)",
-    phProjSeries: "例如 GATE第二季（留空为独立单卷）",
+    phProjSeries: "留空为独立单卷",
     optProjSeriesPickNone: "-- 选择已有系列 --",
     lblProjSeriesDir: "系列总目录 (series_dir，可选；填写后各卷子目录与系列总字典自动归入此目录)",
-    phProjSeriesDir: "例如 series/gate_s2（留空使用传统平铺目录）",
+    phProjSeriesDir: "例如 series/my_series（留空使用传统平铺目录）",
     btnNewVolInSeries: "+ 新建本系列下一卷",
     seriesStandaloneTitle: "独立单卷 / 未归类系列",
     lblProjId: "项目标识 (Slug，用于目录名)",
+    phProjId: "vol1",
     lblProjName: "书名 / 项目名称",
+    phProjName: "书名 / 项目名称",
     lblProjImgDir: "截图目录 (images_dir)",
     lblProjWorkDir: "工作目录 (work_dir)",
     lblProjGtDir: "GalTransl 项目目录",
     lblProjDictFile: "共享 / 自定义字典路径 (可选，留空使用项目默认字典)",
-    phProjDictFile: "例如 galtransl_project_gate_s2_5/项目GPT字典.txt（同系列填同一路径即可共享）",
+    phProjDictFile: "留空使用默认路径（同系列填同一路径即可共享）",
     optProjDictPickNone: "-- 选择已有字典快速填入 --",
     lblProjInheritDict: "从已有项目继承 / 合并字典 (可选，仅在点击保存时执行)",
     optProjInheritNone: "-- 不继承（保持独立或空白）--",
@@ -3204,7 +3208,9 @@ const I18N = {
     phTargetUrl: "留空则采集当前激活标签页；也可点击下方标签页列表直接选择",
     lblBrowserChoice: "采集浏览器",
     optBrowserAuto: (firstLabel) => firstLabel ? `自动检测（优先：${firstLabel}）` : "自动检测 (Auto)",
-    optBrowserCustom: "自定义路径 (Custom)",
+    optBrowserAutoStatic: "自动检测 (Auto)",
+    optBrowserCustom: "自定义路径",
+    chipDictPrefix: "字典",
     lblBrowserCustomPath: "自定义浏览器可执行文件路径",
     phBrowserCustomPath: "/usr/bin/google-chrome 或 /mnt/c/Program Files/Google/Chrome/Application/chrome.exe",
     lblBrowserProfile: "独立配置目录（可选，保留登录状态）",
@@ -3231,7 +3237,7 @@ const I18N = {
     msgCdpOffline: "当前未检测到 CDP 调试浏览器",
     btnStartCapture: "开始采集截图",
     btnStopJob: "安全停止任务 (SIGINT)",
-    ocrTitle: "本地批量 OCR 提取 (Qwen3.8-27B / llama.cpp / vLLM)",
+    ocrTitle: "本地批量 OCR 提取 (llama.cpp / vLLM)",
     ocrDesc: "逐页调用 OpenAI 兼容视觉接口识别竖排/横排日文正文，强制关闭思考模式，自动跳过振假名与页眉页码，支持断点续传。",
     lblInputImgDir: "截图输入目录",
     lblOcrOutput: "OCR 缓存输出 JSON",
@@ -3259,6 +3265,7 @@ const I18N = {
     lblMaxParas: "单文件最大段落数 (--max-paras)",
     lblMaxMergeLines: "单段最多合行熔断数 (--max-merge-lines)",
     lblChapterRegex: "章节拆分正则（可选）",
+    phChapterRegex: "可选自定义分章正则",
     chkCrossOnly: "仅跨页合行",
     chkNoSplit: "不拆分对话+旁白",
     chkKeepIndent: "保留段首全角空格",
@@ -3285,6 +3292,7 @@ const I18N = {
     lblGtOutDir: "GalTransl 译文目录 (--gt-output-dir)",
     lblGtInDirOpt: "原文对比目录 (--gt-input-dir, 双语用)",
     lblBookTitle: "书名 (--title, 决定默认文件名)",
+    phBookTitle: "书名",
     lblAuthor: "作者 (--author)",
     lblQuoteStyle: "引号风格 (--quote-style)",
     optQuoteKeep: "保留 「」『』",
@@ -3303,7 +3311,8 @@ const I18N = {
     epubEditorDesc: "选择中文 TXT 直接修改错字或手动插入 `## 章节名` 标记，保存后即可 1 秒重打 EPUB 3。",
     lblTargetTxt: "目标中文 TXT 文件",
     btnLoadTxt: "加载",
-    phSearchTxt: "搜索正文关键词（如：平安夜 / 错字）...",
+    phSearchTxt: "搜索正文关键词...",
+    defaultHeadingPlaceholder: "新章节标题",
     btnFindNext: "查找下一处",
     btnJumpLine: "跳行",
     btnSaveTxt: "保存 TXT (Ctrl+S)",
@@ -3377,6 +3386,9 @@ const I18N = {
     lblWbImagesDir: "原截图目录 (images_dir)",
     lblWbWorkDir: "工作目录 (work_dir)",
     lblWbTxtPath: "目标译文 TXT (管理【插画：...】标记)",
+    phWbTxtPath: "work/book_zh.txt",
+    wbStatsSummary: (s, c, n) => `截图 ${s} | 已裁剪 ${c} | TXT 插画标记 ${n}`,
+    wbBadgeCropped: "已裁",
     btnWbFilterAll: "全部截图",
     btnWbFilterCropped: "裁剪结果",
     btnWbFilterUsed: "TXT 已引用",
@@ -3450,7 +3462,9 @@ const I18N = {
     lblBatchModel: "Translator / Reviewer Model",
     btnFetchGeminiModels: "Fetch Models",
     lblBatchThinking: "Thinking Level (thinkingLevel)",
-    lblBatchDict: "Glossary Path (项目GPT字典.txt)",
+    optThinkingLow: "low (recommended, cost-effective)",
+    optThinkingOff: "off (Gemini 3 and earlier only)",
+    lblBatchDict: "Glossary Path (GPT Dictionary .txt)",
     lblBatchGtIn: "Input Dir (--gt-input-dir)",
     lblBatchGtOut: "Output Dir (--gt-output-dir)",
     lblBatchState: "State / Checkpoint File (--state-file)",
@@ -3488,26 +3502,28 @@ const I18N = {
     projFormTitle: "Create / Edit Project",
     projFormDesc: "Enter a project slug and book title to generate its isolated work folder, GalTransl folder, config.yaml, and empty GPT dictionary, and sync all pipeline tabs.",
     lblProjSeries: "Book Series (optional; groups volumes & shares master glossary)",
-    phProjSeries: "e.g. GATE Season 2 (leave blank for standalone)",
+    phProjSeries: "Leave blank for standalone",
     optProjSeriesPickNone: "-- Pick existing series --",
     lblProjSeriesDir: "Series Root Directory (series_dir, optional; nests volume dirs & master glossary)",
-    phProjSeriesDir: "e.g. series/gate_s2 (leave blank for flat legacy layout)",
+    phProjSeriesDir: "e.g. series/my_series (leave blank for flat layout)",
     btnNewVolInSeries: "+ New Volume in Series",
     seriesStandaloneTitle: "Standalone / Uncategorized Projects",
     lblProjId: "Project Slug (folder suffix)",
+    phProjId: "vol1",
     lblProjName: "Book Title / Project Name",
+    phProjName: "Book Title / Project Name",
     lblProjImgDir: "Images Directory (images_dir)",
     lblProjWorkDir: "Work Directory (work_dir)",
     lblProjGtDir: "GalTransl Project Directory",
     lblProjDictFile: "Shared / Custom Glossary Path (optional; blank = project default)",
-    phProjDictFile: "e.g. galtransl_project_gate_s2_5/项目GPT字典.txt (use same path across a series)",
+    phProjDictFile: "Leave blank for default path (use same path across a series)",
     optProjDictPickNone: "-- Pick existing glossary --",
     lblProjInheritDict: "Inherit / Merge Glossary from Project (optional, runs on save)",
     optProjInheritNone: "-- Do not inherit --",
     badgeDictShared: "Shared",
     chkProjInitDirs: "Create folders (images / work / gt_input / gt_output)",
     chkProjInitConfig: "Create config.yaml (skip if exists)",
-    chkProjInitDict: "Create 项目GPT字典.txt (skip if exists)",
+    chkProjInitDict: "Create project glossary file (skip if exists)",
     btnSaveInitProj: "Save & Initialize Project",
     btnNewProjForm: "New Blank Form",
     projListTitle: "Projects & Progress",
@@ -3537,7 +3553,9 @@ const I18N = {
     phTargetUrl: "Leave empty to capture the current active tab, or click a tab below to select it",
     lblBrowserChoice: "Capture Browser",
     optBrowserAuto: (firstLabel) => firstLabel ? `Auto Detect (Prefer: ${firstLabel})` : "Auto Detect",
+    optBrowserAutoStatic: "Auto Detect",
     optBrowserCustom: "Custom Path",
+    chipDictPrefix: "Dict",
     lblBrowserCustomPath: "Custom Browser Executable Path",
     phBrowserCustomPath: "/usr/bin/google-chrome or /mnt/c/Program Files/Google/Chrome/Application/chrome.exe",
     lblBrowserProfile: "Isolated Profile Dir (Optional, keeps login)",
@@ -3564,7 +3582,7 @@ const I18N = {
     msgCdpOffline: "No CDP debug browser detected",
     btnStartCapture: "Start Capture",
     btnStopJob: "Graceful Stop (SIGINT)",
-    ocrTitle: "Local Batch OCR (Qwen3.8-27B / llama.cpp / vLLM)",
+    ocrTitle: "Local Batch OCR (llama.cpp / vLLM)",
     ocrDesc: "Calls an OpenAI-compatible vision endpoint page by page with thinking disabled, ignoring furigana and headers/footers, with checkpoint resume.",
     lblInputImgDir: "Input Screenshots Dir",
     lblOcrOutput: "OCR Checkpoint JSON",
@@ -3592,6 +3610,7 @@ const I18N = {
     lblMaxParas: "Max Paragraphs per File (--max-paras)",
     lblMaxMergeLines: "Max Merge Cap (--max-merge-lines)",
     lblChapterRegex: "Chapter Split Regex (optional)",
+    phChapterRegex: "Optional custom chapter regex",
     chkCrossOnly: "Cross-page merge only",
     chkNoSplit: "Do not split glued dialogue",
     chkKeepIndent: "Keep leading full-width indent",
@@ -3599,7 +3618,7 @@ const I18N = {
     btnRunToGt: "Clean & Build JSONs",
     btnCopyDictPrompt: "Copy Glossary Prompt",
     gtFilesTitle: "Inspect & Edit (Audit Log / Dict / GalTransl Config)",
-    gtFilesDesc: "View merge_audit.log, edit galtransl_config.yaml, browse any workspace directory, or paste your tab-separated 项目GPT字典.txt.",
+    gtFilesDesc: "View merge_audit.log, edit galtransl_config.yaml, browse any workspace directory, or paste your tab-separated GPT dictionary file.",
     btnLoadMergeLog: "Audit Log",
     btnLoadJpClean: "Clean JP TXT",
     btnLoadProjConfig: "Project config.yaml",
@@ -3618,6 +3637,7 @@ const I18N = {
     lblGtOutDir: "GalTransl Output Dir (--gt-output-dir)",
     lblGtInDirOpt: "Original Input Dir (for bilingual)",
     lblBookTitle: "Book Title (--title, default filename)",
+    phBookTitle: "Book title",
     lblAuthor: "Author (--author)",
     lblQuoteStyle: "Quote Style (--quote-style)",
     optQuoteKeep: "Keep 「」『』",
@@ -3637,6 +3657,7 @@ const I18N = {
     lblTargetTxt: "Target Chinese TXT",
     btnLoadTxt: "Load",
     phSearchTxt: "Search keyword in text...",
+    defaultHeadingPlaceholder: "New Chapter Title",
     btnFindNext: "Find Next",
     btnJumpLine: "Go Line",
     btnSaveTxt: "Save TXT (Ctrl+S)",
@@ -3705,16 +3726,19 @@ const I18N = {
     msgAppliedQwen100k: "Applied qwen4-35b-a3b (100k context) preset.",
     tabImages: "6. Image Workbench",
     wbTitle: "Image Workbench & Interactive Cropper",
-    wbDesc: "Browse screenshots and cropped illustrations, drag-crop regions on canvas into work/illustrations/, and manage 【插画：...】 tags inside the translated TXT.",
+    wbDesc: "Browse screenshots and cropped illustrations, drag-crop regions on canvas into work/illustrations/, and manage illustration tags inside the translated TXT.",
     btnWbRefresh: "Refresh Workbench",
     lblWbImagesDir: "Screenshots Dir (images_dir)",
     lblWbWorkDir: "Work Dir (work_dir)",
     lblWbTxtPath: "Target Translated TXT",
+    phWbTxtPath: "work/book_zh.txt",
+    wbStatsSummary: (s, c, n) => `Screenshots ${s} | Cropped ${c} | TXT Tags ${n}`,
+    wbBadgeCropped: "cropped",
     btnWbFilterAll: "All Screenshots",
     btnWbFilterCropped: "Cropped",
     btnWbFilterUsed: "Used in TXT",
     phWbSearch: "Filter by filename...",
-    wbPlacementsTitle: "TXT Illustration Tags (【插画：...】)",
+    wbPlacementsTitle: "TXT Illustration Tags",
     wbCropTitle: "Interactive Image Cropper",
     btnPresetFull: "Full",
     btnPresetLeft: "Left Half",
@@ -3732,7 +3756,7 @@ const I18N = {
     lblWbInsertLine: "Line Number (insert after this line, 1-based)",
     lblWbInsertQuery: "Search Text (insert after first matching line)",
     phWbInsertQuery: "Enter a snippet from the TXT...",
-    btnInsertIllustTxt: "Insert 【插画：...】 into TXT",
+    btnInsertIllustTxt: "Insert Illustration Tag into TXT",
     msgWbCropSaved: (name, method) => `Saved cropped illustration: ${name} (${method})`,
     msgWbCropDeleted: (name) => `Deleted cropped file: ${name}`,
     msgWbTxtUpdated: (line) => `Updated TXT illustration tag (line ${line})`,
@@ -3785,6 +3809,7 @@ function applyI18n() {
   renderBrowserSelect();
   if (latestCdpStatus) renderCdpStatus(latestCdpStatus);
   if (latestAssets) renderAssets(latestAssets);
+  if (wbData) renderWbGallery();
 }
 
 function toggleLang() {
@@ -4143,7 +4168,7 @@ function renderProjects(projects, activeId) {
           <span class="proj-chip ${s.gt_input_count > 0 ? "ok" : ""}">gt_in: ${s.gt_input_count || 0}</span>
           <span class="proj-chip ${s.gt_output_count > 0 ? "ok" : ""}">gt_out: ${s.gt_output_count || 0}</span>
           <span class="proj-chip ${s.config_exists ? "ok" : ""}">config.yaml: ${s.config_exists ? "✓" : "-"}</span>
-          <span class="proj-chip ${s.dict_exists ? "ok" : ""}">字典: ${escHtml(dictChipText)}</span>
+          <span class="proj-chip ${s.dict_exists ? "ok" : ""}">${escHtml(t("chipDictPrefix"))}: ${escHtml(dictChipText)}</span>
           <span class="proj-chip ${s.epub_count > 0 ? "ok" : ""}">EPUB: ${s.epub_count || 0}</span>
         </div>
       </div>
@@ -5303,10 +5328,11 @@ function insertHeadingAtCursor() {
   const lineStart = ta.value.lastIndexOf("\n", pos - 1) + 1;
   const before = ta.value.slice(0, lineStart);
   const after = ta.value.slice(lineStart);
-  const marker = "## 新章节标题\n\n";
+  const headingLabel = t("defaultHeadingPlaceholder");
+  const marker = `## ${headingLabel}\n\n`;
   ta.value = before + marker + after;
   ta.focus();
-  ta.setSelectionRange(lineStart + 3, lineStart + 8);
+  ta.setSelectionRange(lineStart + 3, lineStart + 3 + headingLabel.length);
   editorDirty = true;
 }
 
@@ -5644,7 +5670,7 @@ function renderWbGallery() {
   const scCount = (wbData.screenshots || []).length;
   const crCount = (wbData.cropped || []).length;
   const txtCount = (wbData.txt_placements || []).length;
-  stats.textContent = `截图 ${scCount} | 已裁剪 ${crCount} | TXT 插画标记 ${txtCount}`;
+  stats.textContent = t("wbStatsSummary", scCount, crCount, txtCount);
 
   if (!items.length) {
     wbDisplayedGallery = [];
@@ -5659,7 +5685,7 @@ function renderWbGallery() {
     if (item.kind === "cropped") {
       badge = `<span class="img-badge ok">crop</span>`;
     } else if (item.cropped_files && item.cropped_files.length) {
-      badge = `<span class="img-badge ok">已裁</span>`;
+      badge = `<span class="img-badge ok">${escHtml(t("wbBadgeCropped"))}</span>`;
     } else if (item.in_txt) {
       badge = `<span class="img-badge">TXT</span>`;
     }
