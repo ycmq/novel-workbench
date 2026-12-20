@@ -1,0 +1,114 @@
+# ==============================================================================
+# GalTransl 项目配置参考模板（轻小说汉化专用）
+# 适配：主力 Gemini 4 Helium (low thinking) + 兜底/离线 本地 Qwen3.8-27B
+# 使用方式：
+#   1. 将本文件复制到你的 GalTransl 项目目录并重命名为 config.yaml
+#      （注意与你本地安装的 GalTransl 版本的 sampleProject/config.inc.yaml 对照合并）
+#   2. 启动翻译时优先选择小说专用模板：fornovel（而非强校验 Galgame 单行台词引号的 forgaljson）
+#      ⚠️ 切勿选择 sakura 后端！
+#   3. 引号防套娃说明：GalTransl 在处理「开头但后面粘着旁白」的行（如「失礼します」璃音は…）时，
+#      译后恢复对话框符号逻辑容易在外层再套一层「」，导致「“打扰了。”璃音…」乱码。
+#      解决：上游务必通过 text_to_galtransl.py 拆分句首对话与旁白，且在 GalTransl 中关闭强制引号包裹插件。
+# ==============================================================================
+
+common:
+  loggingLevel: info                  # [debug/info/warning]
+  saveLog: true
+  workersPerProject: 4                # 轻小说并行文件数；单卡本地跑建议设为 1~2，Gemini API 可设为 4~8
+  autoAdjustWorkers: false
+  sortBy: "name"                      # 按文件名顺序处理 part_001.json, part_002.json...
+  language: "ja2zh-cn"                # 日译简中
+
+  # 核心调优（对应 Handoff 中的 linesPerRequest）：
+  # 轻小说单段较长，务必从 Galgame 默认值下调至 8~15，防止输出截断或错行重试
+  gpt.numPerRequestTranslate: 10      # 推荐 8 ~ 15
+  gpt.contextNum: 6                   # 携带前文上下文段数，保证人称与剧情连贯
+  gpt.enableProofRead: false          # 初翻一般关闭二次校对以节省耗时与 Token
+  gpt.enhance_jailbreak: false
+  gpt.restoreContextMode: true        # 断点续传时自动恢复上文上下文
+  retranslFail: true                  # 重跑时自动补翻上次失败/被拒答的段落
+  retranslKey:                        # 若结果含残留异常词可触发自动重翻
+    - "残留日文"
+    - "翻译失败"
+
+# ==============================================================================
+# 字典设置（阶段三：术语表 / GPT 字典动态检索挂载）
+# ==============================================================================
+dictionary:
+  defaultDictFolder: Dict             # GalTransl 通用字典目录
+  usePreDictInName: false
+  usePostDictInName: false
+  useGPTDictInName: true
+
+  # 译前字典（按需）
+  preDict:
+    - 00通用字典_译前.txt
+
+  # GPT 字典（阶段三提取的全书人名/地名/组织/专有名词）
+  # 将提取结果保存为项目目录下的「项目GPT字典.txt」，格式严格为 Tab 分隔：
+  #   蒼崎青子	苍崎青子	女主角，姓苍崎名青子
+  #   久遠寺邸	久远寺宅	魔女居住的洋馆
+  gpt.dict:
+    - 项目GPT字典.txt
+    - 00通用字典_GPT.txt
+
+  # 译后字典（按需）
+  postDict:
+    - 00通用字典_译后.txt
+
+# ==============================================================================
+# 翻译后端设置（主力 Gemini 4 Helium + 兜底本地 Qwen3.8-27B）
+# ==============================================================================
+backendSpecific:
+  # ----------------------------------------------------------------------------
+  # 方式 1（推荐）：OpenAI-Compatible + tokenStrategy: fallback
+  # - 第 1 条为主力 Gemini 4 Helium（通过 Google OpenAI 兼容网关或你的中转站）
+  # - 第 2 条为本地 Qwen3.8-27B，当主力触发安全拒答 / API 错误 / 解析失败时自动接管
+  # ----------------------------------------------------------------------------
+  OpenAI-Compatible:
+    tokens:
+      # [主力] Gemini 4 Helium（低思考档位）
+      - token: "YOUR_GEMINI_API_KEY"
+        endpoint: "https://generativelanguage.googleapis.com/v1beta/openai/"
+        modelName: "gemini-4-helium"       # 请替换为你实际网关/官方暴露的模型 ID
+        contextWindow: 1000000
+        stream: true
+        # 若使用中转或新版 OpenAI 兼容参数，可在此指定低思考档位：
+        # reasoningEffort: "low"
+        # 注：若你的 Gemini 网关支持透传 extra_body，可设置：
+        #   thinking_config / thinking_level: low
+        #   safetySettings: 全类别 threshold=BLOCK_NONE
+        # （Google 官方 OpenAI 兼容端点暂不接受自定义 safetySettings 时，
+        #   建议改用下方注释中的原生 Gemini 后端或在反代/中转层开启 BLOCK_NONE，
+        #   被拒答的段落会自动 fallback 到下面的本地 Qwen3.8-27B 补翻！）
+
+      # [兜底 / 离线] 本地 Qwen3.8-27B（llama.cpp / vLLM OpenAI 兼容接口）
+      # ⚠️ 若频繁出现 JSON 解析错误，请在 llama-server 启动时关闭思考模式
+      #    （例如 --reasoning-budget 0 或服务端默认 enable_thinking=false）
+      - token: "sk-local"
+        endpoint: "http://127.0.0.1:8080/v1"
+        modelName: "qwen3.8-27b"
+        contextWindow: 32768
+        stream: true
+
+    # fallback：优先使用第 1 个（Gemini 4 Helium），遇到拒答/API报错/解析失败时自动切到第 2 个（本地 Qwen3.8-27B）
+    # 若需全本纯离线/R18 敏感题材翻译，只需注释掉上方 Gemini 条目，仅保留本地 Qwen3.8-27B 即可
+    tokenStrategy: "fallback"
+    reasoningEffort: "low"            # 控制思考档位为 low（避免默认 high 烧 Token）
+    checkAvailable: true
+    stream: true
+    apiTimeout: 300
+    apiErrorWait: auto
+    maxApiRetries: 6
+    genDicMaxApiRetries: 6
+
+# ==============================================================================
+# 阶段三：术语表（GPT 字典）提取 Prompt 参考（直接发给长上下文模型处理 book_jp_clean.txt）
+# ==============================================================================
+# 请通读以下日文轻小说文本，提取所有人名、地名、组织名、技能/魔法名与关键专有名词。
+# 严格按 GalTransl GPT 字典格式输出（每行一条，使用单个 Tab 制表符分隔，不要输出 Markdown 表格或多余说明）：
+# 日文原词\t中文译名\t简短备注（性别/身份/关系/设定）
+# 要求：
+# 1. 同一人物的姓与名若经常单独出现，分别列出（例如：蒼崎青子、蒼崎、青子）。
+# 2. 只保留专有名词，不要收录普通日文词汇。
+# 3. 译名保持中文轻小说习惯，全书统一。

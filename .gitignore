@@ -1,0 +1,30 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.venv/
+venv/
+
+# Browser profile & session state (cookies/login tokens)
+novel_pipeline/.browser_profile/
+novel_pipeline/.browser_state.json
+
+# Local user settings & project registry
+novel_pipeline/gui_settings.json
+novel_pipeline/projects.json
+glossary.json
+
+# Captures & generated media/logs
+output/
+output_*/
+*.epub
+*.png
+*.jpg
+*.jpeg
+*.webp
+*.log
+
+# OS / Editor
+.DS_Store
+Thumbs.db

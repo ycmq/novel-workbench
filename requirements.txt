@@ -1,0 +1,5 @@
+# Stage 1: Web reader screenshot capture via Playwright CDP
+playwright>=1.40.0
+
+# Image resizing, illustration cropping, and OCR preprocessing
+Pillow>=10.0.0

@@ -1,0 +1,3357 @@
+#!/usr/bin/env python3
+"""
+Zero-dependency Gemini Batch API translator for GalTransl JSONs.
+
+Uses Google's official REST Files API (resumable upload) + `batchGenerateContent`
+to translate `gt_input/part_*.json` asynchronously at 50% Batch API pricing,
+then writes GalTransl-compatible `gt_output/part_*.json`.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import signal
+import sys
+import threading
+import time
+import urllib.error
+import urllib.request
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from pathlib import Path
+
+
+API_BASE = "https://generativelanguage.googleapis.com"
+
+# Batch API prices (USD per 1M tokens, 50% off standard paid tier rates)
+BATCH_PRICING_PER_1M = {
+    "gemini-4-helium": (0.75, 3.75),
+    "gemini-3.8-flash": (0.375, 1.875),
+    "gemini-4-neon": (1.50, 7.50),
+    "gemini-4-carbon": (2.00, 10.00),
+    "gemini-4-argon": (2.00, 10.00),
+    "gemini-3.5-flash-lite": (0.15, 1.25),
+}
+
+SYSTEM_INSTRUCTION = """你是一位专业的日文轻小说汉化译者，擅长将日文轻小说精准、自然地翻译为符合中文轻小说出版习惯的简体中文。
+严格遵守以下规则：
+1. 必须按输入数组中的 `id` 逐条一一对应翻译，绝对不能合并、拆分、遗漏或增删条目。
+2. 保留原有的对话引号风格（「」『』）与特殊标记（如 ** 等），不要自行改写结构。
+3. 若提供了术语表（Glossary），人名、地名、组织名和专有名词必须严格按术语表翻译。
+4. 仅翻译 `items` 数组中的条目；`context` 仅供理解前文语境，绝对不要翻译或输出 `context` 的内容。
+5. 只输出符合 JSON Schema 的 JSON 对象 `{"translations": [{"id": ..., "zh": "..."}]}`，不要输出任何额外解释。"""
+
+
+def natural_key(name: str):
+    return [int(t) if t.isdigit() else t.lower() for t in re.split(r"(\d+)", name)]
+
+
+def load_glossary(dict_path: Path | None) -> list[tuple[str, str, str]]:
+    if not dict_path or not dict_path.is_file():
+        return []
+    entries: list[tuple[str, str, str]] = []
+    for raw_line in dict_path.read_text(encoding="utf-8", errors="replace").splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#") or line.startswith("//"):
+            continue
+        parts = raw_line.split("\t")
+        if len(parts) < 2:
+            continue
+        jp = parts[0].strip()
+        zh = parts[1].strip()
+        note = parts[2].strip() if len(parts) > 2 else ""
+        if jp and zh:
+            entries.append((jp, zh, note))
+    # Prefer longer keys first for cleaner matching
+    entries.sort(key=lambda x: len(x[0]), reverse=True)
+    return entries
+
+
+def extract_item_text(item: dict) -> str:
+    return str(item.get("message") or item.get("pre_jp") or item.get("ori") or "")
+
+
+def should_skip_output(in_items: list[dict], out_file: Path, force: bool) -> bool:
+    if force or not out_file.is_file():
+        return False
+    try:
+        out_items = json.loads(out_file.read_text(encoding="utf-8"))
+        return isinstance(out_items, list) and len(out_items) == len(in_items)
+    except Exception:
+        return False
+
+
+def build_batch_requests(
+    gt_input_dir: Path,
+    gt_output_dir: Path,
+    glossary: list[tuple[str, str, str]],
+    model: str,
+    thinking_level: str,
+    chunk_size: int,
+    context_num: int,
+    limit_files: int,
+    force: bool,
+) -> tuple[list[dict], dict]:
+    """Build JSONL request records and chunk metadata map for reassembly."""
+    if not gt_input_dir.is_dir():
+        raise FileNotFoundError(f"gt_input directory not found: {gt_input_dir}")
+
+    json_files = sorted(
+        [p for p in gt_input_dir.iterdir() if p.is_file() and p.suffix.lower() == ".json"],
+        key=lambda p: natural_key(p.name),
+    )
+    if limit_files > 0:
+        json_files = json_files[:limit_files]
+
+    requests: list[dict] = []
+    file_records: dict[str, dict] = {}
+    chunk_map: dict[str, dict] = {}
+    rolling_context: list[str] = []
+    skipped_files = 0
+    total_paras = 0
+
+    for jf in json_files:
+        in_items = json.loads(jf.read_text(encoding="utf-8"))
+        if not isinstance(in_items, list):
+            continue
+        texts = [extract_item_text(item) for item in in_items]
+        out_file = gt_output_dir / jf.name
+        if should_skip_output(in_items, out_file, force):
+            skipped_files += 1
+            if context_num > 0 and texts:
+                rolling_context = (rolling_context + texts)[-context_num:]
+            continue
+
+        file_records[jf.name] = {
+            "count": len(texts),
+            "originals": texts,
+        }
+        total_paras += len(texts)
+
+        for chunk_idx, start in enumerate(range(0, len(texts), max(1, chunk_size))):
+            chunk_texts = texts[start : start + max(1, chunk_size)]
+            ctx_slice = rolling_context[-context_num:] if context_num > 0 else []
+
+            haystack = "\n".join(ctx_slice + chunk_texts)
+            matched_terms = [
+                (jp, zh, note) for jp, zh, note in glossary if jp in haystack
+            ][:120]
+
+            prompt_parts: list[str] = []
+            if matched_terms:
+                lines = ["【术语表 Glossary（必须严格遵守）】"]
+                for jp, zh, note in matched_terms:
+                    lines.append(f"- {jp} -> {zh}" + (f" ({note})" if note else ""))
+                prompt_parts.append("\n".join(lines))
+
+            if ctx_slice:
+                ctx_lines = ["【前文参考 Context（仅供理解语境，勿输出）】"]
+                for c in ctx_slice:
+                    if c.strip():
+                        ctx_lines.append(c.strip())
+                prompt_parts.append("\n".join(ctx_lines))
+
+            items_payload = [{"id": i, "jp": txt} for i, txt in enumerate(chunk_texts)]
+            prompt_parts.append(
+                "【待翻译正文 Items（请逐条翻译并按 id 原样返回）】\n"
+                + json.dumps(items_payload, ensure_ascii=False)
+            )
+
+            gen_cfg: dict = {
+                "temperature": 0.3,
+                "responseMimeType": "application/json",
+                "responseSchema": {
+                    "type": "OBJECT",
+                    "properties": {
+                        "translations": {
+                            "type": "ARRAY",
+                            "items": {
+                                "type": "OBJECT",
+                                "properties": {
+                                    "id": {"type": "INTEGER"},
+                                    "zh": {"type": "STRING"},
+                                },
+                                "required": ["id", "zh"],
+                            },
+                        }
+                    },
+                    "required": ["translations"],
+                },
+            }
+            tl = thinking_level.strip().lower()
+            if tl and tl not in ("off", "none", "disabled"):
+                gen_cfg["thinkingConfig"] = {"thinkingLevel": tl}
+
+            key = f"{jf.name}::{chunk_idx}"
+            chunk_map[key] = {
+                "filename": jf.name,
+                "start": start,
+                "length": len(chunk_texts),
+            }
+            requests.append({
+                "key": key,
+                "request": {
+                    "systemInstruction": {"parts": [{"text": SYSTEM_INSTRUCTION}]},
+                    "contents": [{"role": "user", "parts": [{"text": "\n\n".join(prompt_parts)}]}],
+                    "generationConfig": gen_cfg,
+                    "safetySettings": [
+                        {"category": "HARM_CATEGORY_HARASSMENT", "threshold": "BLOCK_NONE"},
+                        {"category": "HARM_CATEGORY_HATE_SPEECH", "threshold": "BLOCK_NONE"},
+                        {"category": "HARM_CATEGORY_SEXUALLY_EXPLICIT", "threshold": "BLOCK_NONE"},
+                        {"category": "HARM_CATEGORY_DANGEROUS_CONTENT", "threshold": "BLOCK_NONE"},
+                    ],
+                },
+            })
+
+            if context_num > 0:
+                rolling_context = (rolling_context + chunk_texts)[-context_num:]
+
+    meta = {
+        "model": model,
+        "thinking_level": thinking_level,
+        "gt_input_dir": str(gt_input_dir),
+        "gt_output_dir": str(gt_output_dir),
+        "total_files": len(file_records),
+        "skipped_files": skipped_files,
+        "total_paras": total_paras,
+        "total_requests": len(requests),
+        "files": file_records,
+        "chunk_map": chunk_map,
+    }
+    return requests, meta
+
+
+def _http_request(
+    url: str,
+    method: str = "GET",
+    headers: dict[str, str] | None = None,
+    data: bytes | None = None,
+    timeout: int = 90,
+) -> tuple[int, dict[str, str], bytes]:
+    req = urllib.request.Request(url, data=data, method=method)
+    for k, v in (headers or {}).items():
+        req.add_header(k, v)
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            resp_headers = {k.lower(): v for k, v in resp.headers.items()}
+            return resp.status, resp_headers, resp.read()
+    except urllib.error.HTTPError as exc:
+        err_body = exc.read().decode("utf-8", errors="replace")
+        raise RuntimeError(f"HTTP {exc.code} on {method} {url}: {err_body[:500]}") from exc
+    except urllib.error.URLError as exc:
+        raise RuntimeError(f"Network error on {method} {url}: {exc.reason}") from exc
+
+
+def upload_jsonl_file(jsonl_path: Path, api_key: str, display_name: str) -> str:
+    raw_bytes = jsonl_path.read_bytes()
+    init_headers = {
+        "x-goog-api-key": api_key,
+        "X-Goog-Upload-Protocol": "resumable",
+        "X-Goog-Upload-Command": "start",
+        "X-Goog-Upload-Header-Content-Length": str(len(raw_bytes)),
+        "X-Goog-Upload-Header-Content-Type": "application/jsonl",
+        "Content-Type": "application/json",
+    }
+    init_body = json.dumps({"file": {"display_name": display_name}}).encode("utf-8")
+    _, resp_headers, _ = _http_request(
+        f"{API_BASE}/upload/v1beta/files",
+        method="POST",
+        headers=init_headers,
+        data=init_body,
+        timeout=60,
+    )
+    upload_url = resp_headers.get("x-goog-upload-url")
+    if not upload_url:
+        raise RuntimeError("Files API did not return x-goog-upload-url header.")
+
+    fin_headers = {
+        "Content-Length": str(len(raw_bytes)),
+        "X-Goog-Upload-Offset": "0",
+        "X-Goog-Upload-Command": "upload, finalize",
+    }
+    _, _, body = _http_request(
+        upload_url,
+        method="POST",
+        headers=fin_headers,
+        data=raw_bytes,
+        timeout=180,
+    )
+    parsed = json.loads(body.decode("utf-8"))
+    file_name = (parsed.get("file") or {}).get("name") or parsed.get("name")
+    if not file_name:
+        raise RuntimeError(f"Unexpected file upload response: {parsed}")
+    return str(file_name)
+
+
+def submit_batch_job(model: str, uploaded_file_name: str, api_key: str, display_name: str) -> dict:
+    payload = {
+        "batch": {
+            "display_name": display_name,
+            "input_config": {
+                "file_name": uploaded_file_name,
+            },
+        }
+    }
+    _, _, body = _http_request(
+        f"{API_BASE}/v1beta/models/{model}:batchGenerateContent",
+        method="POST",
+        headers={
+            "x-goog-api-key": api_key,
+            "Content-Type": "application/json",
+        },
+        data=json.dumps(payload).encode("utf-8"),
+        timeout=60,
+    )
+    return json.loads(body.decode("utf-8"))
+
+
+def get_batch_status(batch_name: str, api_key: str) -> dict:
+    name = batch_name if batch_name.startswith("batches/") else f"batches/{batch_name}"
+    _, _, body = _http_request(
+        f"{API_BASE}/v1beta/{name}",
+        method="GET",
+        headers={
+            "x-goog-api-key": api_key,
+            "Content-Type": "application/json",
+        },
+        timeout=60,
+    )
+    return json.loads(body.decode("utf-8"))
+
+
+def _extract_batch_state_and_output(job_data: dict) -> tuple[str, str]:
+    meta = job_data.get("metadata") or {}
+    resp = job_data.get("response") or {}
+    state = str(meta.get("state") or job_data.get("state") or "JOB_STATE_UNSPECIFIED")
+    out_file = str(
+        resp.get("responsesFile")
+        or (meta.get("output") or {}).get("responsesFile")
+        or job_data.get("responsesFile")
+        or (resp.get("dest") or {}).get("fileName")
+        or (job_data.get("dest") or {}).get("fileName")
+        or (job_data.get("output") or {}).get("responsesFile")
+        or ""
+    )
+    return state, out_file
+
+
+def _extract_inlined_responses(job_data: dict) -> list[dict]:
+    meta = job_data.get("metadata") or {}
+    resp = job_data.get("response") or {}
+    for container in (resp.get("inlinedResponses"), (meta.get("output") or {}).get("inlinedResponses")):
+        if isinstance(container, list) and container:
+            return container
+        if isinstance(container, dict) and isinstance(container.get("inlinedResponses"), list):
+            return container["inlinedResponses"]
+    return []
+
+
+def _extract_text_from_response(resp_obj: dict) -> str:
+    candidates = resp_obj.get("candidates") or []
+    if not candidates:
+        return ""
+    parts = ((candidates[0].get("content") or {}).get("parts") or [])
+    text_chunks = [
+        str(p.get("text") or "")
+        for p in parts
+        if not p.get("thought") and p.get("text")
+    ]
+    return "".join(text_chunks).strip()
+
+
+def _extract_translations_map(data: dict | list) -> dict[int, str]:
+    items = data.get("translations") if isinstance(data, dict) else data
+    if not isinstance(items, list):
+        raise ValueError("Expected 'translations' list in response JSON")
+    out: dict[int, str] = {}
+    for entry in items:
+        if isinstance(entry, dict) and "id" in entry and "zh" in entry:
+            out[int(entry["id"])] = str(entry["zh"])
+    return out
+
+
+def _parse_translations_json(raw_text: str) -> dict[int, str]:
+    cleaned = raw_text.strip()
+    if cleaned.startswith("```"):
+        cleaned = re.sub(r"^```(?:json)?\s*", "", cleaned)
+        cleaned = re.sub(r"\s*```$", "", cleaned)
+    data = json.loads(cleaned)
+    return _extract_translations_map(data)
+
+
+def assemble_responses_jsonl(responses_jsonl_path: Path, state: dict) -> dict:
+    """Assemble downloaded batch_responses.jsonl into gt_output/part_*.json files."""
+    gt_output_dir = Path(state["gt_output_dir"])
+    gt_output_dir.mkdir(parents=True, exist_ok=True)
+    files_meta: dict[str, dict] = state["files"]
+    chunk_map: dict[str, dict] = state["chunk_map"]
+
+    # Initialize per-file mutable output arrays seeded with originals for fallback
+    assembled: dict[str, list[str]] = {
+        fname: list(info["originals"]) for fname, info in files_meta.items()
+    }
+    translated_flags: dict[str, list[bool]] = {
+        fname: [False] * int(info["count"]) for fname, info in files_meta.items()
+    }
+
+    total_in_tok = 0
+    total_out_tok = 0
+    total_thought_tok = 0
+    failed_chunks: list[str] = []
+
+    for line_no, raw_line in enumerate(
+        responses_jsonl_path.read_text(encoding="utf-8", errors="replace").splitlines(),
+        start=1,
+    ):
+        line = raw_line.strip()
+        if not line:
+            continue
+        rec = json.loads(line)
+        key = str(rec.get("key") or "")
+        if key not in chunk_map:
+            continue
+        cinfo = chunk_map[key]
+        fname = cinfo["filename"]
+        start = int(cinfo["start"])
+        length = int(cinfo["length"])
+
+        if rec.get("error"):
+            failed_chunks.append(f"{key} (API error: {rec['error']})")
+            continue
+
+        resp_obj = rec.get("response") or {}
+        usage = resp_obj.get("usageMetadata") or {}
+        total_in_tok += int(usage.get("promptTokenCount") or 0)
+        total_out_tok += int(usage.get("candidatesTokenCount") or 0)
+        total_thought_tok += int(usage.get("thoughtsTokenCount") or 0)
+
+        raw_text = _extract_text_from_response(resp_obj)
+        if not raw_text:
+            failed_chunks.append(f"{key} (empty text at response line {line_no})")
+            continue
+
+        try:
+            id_to_zh = _parse_translations_json(raw_text)
+        except Exception as exc:
+            failed_chunks.append(f"{key} (JSON parse error: {exc})")
+            continue
+
+        for rel_idx in range(length):
+            if rel_idx in id_to_zh:
+                assembled[fname][start + rel_idx] = id_to_zh[rel_idx]
+                translated_flags[fname][start + rel_idx] = True
+
+    written_files = 0
+    translated_paras = 0
+    fallback_paras = 0
+    for fname in sorted(assembled.keys(), key=natural_key):
+        out_arr = [{"message": txt} for txt in assembled[fname]]
+        out_path = gt_output_dir / fname
+        out_path.write_text(json.dumps(out_arr, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        written_files += 1
+        t_cnt = sum(1 for f in translated_flags[fname] if f)
+        translated_paras += t_cnt
+        fallback_paras += len(out_arr) - t_cnt
+
+    return {
+        "written_files": written_files,
+        "translated_paras": translated_paras,
+        "fallback_paras": fallback_paras,
+        "failed_chunks": failed_chunks,
+        "prompt_tokens": total_in_tok,
+        "output_tokens": total_out_tok,
+        "thought_tokens": total_thought_tok,
+    }
+
+
+def download_responses_file(responses_file: str, out_path: Path, api_key: str) -> Path:
+    rf = responses_file.lstrip("/")
+    url = f"{API_BASE}/download/v1beta/{rf}:download?alt=media"
+    _, _, body = _http_request(
+        url,
+        method="GET",
+        headers={"x-goog-api-key": api_key},
+        timeout=180,
+    )
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_bytes(body)
+    return out_path
+
+
+def estimate_cost(jsonl_path: Path, total_paras: int, model: str) -> dict:
+    # Rough token heuristic for Japanese + JSON prompt overhead
+    raw_text = jsonl_path.read_text(encoding="utf-8")
+    est_in_tokens = int(len(raw_text) * 0.65)
+    # Approximate Chinese output + JSON wrapper (~0.75x Japanese text chars + wrapper)
+    est_out_tokens = int(total_paras * 45)
+    in_rate, out_rate = BATCH_PRICING_PER_1M.get(model, (0.75, 3.75))
+    est_usd = (est_in_tokens / 1_000_000) * in_rate + (est_out_tokens / 1_000_000) * out_rate
+    return {
+        "jsonl_bytes": jsonl_path.stat().st_size,
+        "est_input_tokens": est_in_tokens,
+        "est_output_tokens": est_out_tokens,
+        "in_rate": in_rate,
+        "out_rate": out_rate,
+        "est_usd": est_usd,
+    }
+
+
+GENDIC_CATEGORIES = ("人名", "称呼", "地名", "组织", "术语")
+
+GENDIC_STAGE1_PROMPT = """请精读以下日文轻小说片段，尽量穷尽地提取其中出现的专有名词与固定称谓，用于后续机器翻译术语表：
+1. 人名：全名、单独出现的姓、单独出现的名、片假名/平假名写法，以及文中出现的 OCR 错字或拼写异体（必须各自单独成条！禁止只在备注里写“文中亦作XX”而不单独列条）。
+2. 称呼：外号、绰号、昵称、代号/呼号（如 アタック－2、スナイパー三二二）、尊称/蔑称、固定职衔（如 陸幕長、船守り）。
+3. 地名：国家、城市、街道、岛屿、海域、河流、海峡、建筑据点（如 銀座、ナスタ湾、東堡礁）。
+4. 组织：军队部队、政府机关、商会企业、政治派系、宗教/魔法组织（如 十人委員会、黒い手、情報業務群）。
+5. 术语：种族、舰船/战机/武器型号、特殊魔法/道具、异世界特有概念。
+
+严格要求：
+- 每个 `jp` 必须原封不动摘自正文（不要自行改字或补充文中未出现的字）。
+- 欧美风格/奇幻人名优先使用标准音译（如 キュラソー 译作 库拉索，不要直译成 柑橘酒）。
+- 不要收录普通日文动词、形容词或常见日常词汇。
+- 为每条标注 `category`（只能从 `人名`、`称呼`、`地名`、`组织`、`术语` 五类中选一）及简短 `note`（人名请注明性别与身份/所属）。
+- 严格按 JSON Schema 输出 `{"entries": [{"jp": "...", "zh": "...", "category": "...", "note": "..."}]}`。"""
+
+GENDIC_STAGE2_PROMPT = """你是一位资深的日文轻小说本地化主编。下面是从全书各个片段中提取并经原文词频校验后的候选术语表（含出现频次 `freq` 与各片段的候选译法 `cands`）。
+请你进行**全局消歧、去噪与统一**：
+
+1. **统一异体与 OCR 错字（最关键）**：
+   - 若多个 `jp` 指向同一人物/地点/事物（包括片假名/平假名拼写变体、OCR 漏字/错字、简称），请以 `freq` 最高的规范写法为准，**将所有变体和错字的 `zh` 统一成完全相同的标准中文译名**，同时**保留每一个变体 `jp` 作为独立词条**（在 `note` 中注明“同 XX”或“XX 的异写/简称”）。
+   - 例：`ケミィ`、`ケミー`、`ケミ` 应全部保留为独立词条且 `zh` 统一为 `凯米`。
+2. **拆分人名**：
+   - 若候选列表中同时存在全名及单独出现的姓/名/昵称，全部保留并保持译名一致；若某核心角色的全名出现高频且正文中也常单独称呼其姓/名但候选中遗漏，也可补充对应的姓或名（前提是确实会在正文独立出现）。
+3. **纠正人名误直译**：
+   - 欧美风格或酒名/代号捏他型奇幻人名请改为地道音译（如 `キュラソー` -> `库拉索` 而不是 `柑橘酒`），并统一全名与简称。
+4. **去噪过滤**：
+   - 剔除明显不是专有名词的普通日文词（如普通动作、常见副词、纯数字、无意义的残缺碎片）。
+5. **尊重锁定词条**：
+   - 若下方提供了 `locked_entries`（用户已有手工词条），请保持它们的中文译名不变，并让与之关联的新增变体或简称与锁定译名保持一致。
+6. **分类与备注**：
+   - 每条必须指定 `category` 为 `人名`、`称呼`、`地名`、`组织`、`术语` 之一，并写出简洁准确的 `note`（人名需写明性别与身份）。
+
+严格按 JSON Schema 输出 `{"entries": [{"jp": "...", "zh": "...", "category": "...", "note": "..."}]}`。"""
+
+
+def _load_full_jp_text(jp_txt_path: Path | None, gt_input_dir: Path) -> str:
+    if jp_txt_path and jp_txt_path.is_file():
+        txt = jp_txt_path.read_text(encoding="utf-8", errors="replace").strip()
+        if txt:
+            return txt
+    if gt_input_dir.is_dir():
+        parts: list[str] = []
+        for jf in sorted(
+            [p for p in gt_input_dir.iterdir() if p.is_file() and p.suffix.lower() == ".json"],
+            key=lambda p: natural_key(p.name),
+        ):
+            items = json.loads(jf.read_text(encoding="utf-8"))
+            if isinstance(items, list):
+                for item in items:
+                    t = extract_item_text(item).strip()
+                    if t:
+                        parts.append(t)
+        if parts:
+            return "\n".join(parts)
+    raise FileNotFoundError(
+        f"No Japanese source text found (checked jp_txt={jp_txt_path} and gt_input_dir={gt_input_dir})"
+    )
+
+
+def _split_text_for_gendic(text: str, max_chars: int = 18000) -> list[str]:
+    if len(text) <= max_chars:
+        return [text]
+    chunks: list[str] = []
+    buf: list[str] = []
+    buf_len = 0
+    for line in text.splitlines():
+        add_len = len(line) + 1
+        if buf and buf_len + add_len > max_chars:
+            chunks.append("\n".join(buf))
+            buf = []
+            buf_len = 0
+        buf.append(line)
+        buf_len += add_len
+    if buf:
+        chunks.append("\n".join(buf))
+    return chunks
+
+
+def _parse_json_payload(raw_text: str) -> dict:
+    cleaned = raw_text.strip()
+    if cleaned.startswith("```"):
+        cleaned = re.sub(r"^```(?:json)?\s*", "", cleaned)
+        cleaned = re.sub(r"\s*```$", "", cleaned)
+    return json.loads(cleaned)
+
+
+_BLOCKED_FINISH_REASONS = frozenset({
+    "SAFETY",
+    "PROHIBITED_CONTENT",
+    "RECITATION",
+    "BLOCKLIST",
+    "SPII",
+    "IMAGE_SAFETY",
+    "OTHER",
+})
+
+
+class GeminiContentBlockedError(RuntimeError):
+    """Raised when Gemini refuses a request due to promptFeedback/finishReason safety blocks."""
+
+    def __init__(self, reason: str, resp_obj: dict):
+        self.reason = reason
+        self.resp_obj = resp_obj
+        super().__init__(f"Gemini blocked generateContent response ({reason}): {resp_obj}")
+
+
+def _extract_block_reason(resp_obj: dict) -> str | None:
+    if not isinstance(resp_obj, dict):
+        return None
+    prompt_fb = resp_obj.get("promptFeedback")
+    if isinstance(prompt_fb, dict):
+        reason = str(prompt_fb.get("blockReason") or "").strip()
+        if reason:
+            return reason
+    candidates = resp_obj.get("candidates")
+    if isinstance(candidates, list) and candidates:
+        first = candidates[0]
+        if isinstance(first, dict):
+            finish = str(first.get("finishReason") or "").strip().upper()
+            if finish in _BLOCKED_FINISH_REASONS:
+                return finish
+    return None
+
+
+def _bisect_text_for_gendic(text: str) -> tuple[str, str] | None:
+    lines = text.splitlines()
+    if len(lines) >= 2:
+        total = len(text)
+        target = total // 2
+        acc = 0
+        split_idx = 1
+        for i, line in enumerate(lines[:-1], start=1):
+            acc += len(line) + 1
+            split_idx = i
+            if acc >= target:
+                break
+        left = "\n".join(lines[:split_idx]).strip()
+        right = "\n".join(lines[split_idx:]).strip()
+        if left and right:
+            return left, right
+    stripped = text.strip()
+    if len(stripped) >= 2:
+        mid = len(stripped) // 2
+        left = stripped[:mid].strip()
+        right = stripped[mid:].strip()
+        if left and right:
+            return left, right
+    return None
+
+
+def _call_generate_content_with_retry(
+    model: str,
+    payload: dict,
+    api_key: str,
+    timeout: int = 300,
+    max_retries: int = 3,
+) -> tuple[dict, tuple[int, int, int]]:
+    last_err: Exception | None = None
+    encoded = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    for attempt in range(max_retries + 1):
+        try:
+            _, _, body = _http_request(
+                f"{API_BASE}/v1beta/models/{model}:generateContent",
+                method="POST",
+                headers={
+                    "x-goog-api-key": api_key,
+                    "Content-Type": "application/json",
+                },
+                data=encoded,
+                timeout=timeout,
+            )
+            resp_obj = json.loads(body.decode("utf-8"))
+            usage = resp_obj.get("usageMetadata") or {}
+            toks = (
+                int(usage.get("promptTokenCount") or 0),
+                int(usage.get("candidatesTokenCount") or 0),
+                int(usage.get("thoughtsTokenCount") or 0),
+            )
+            raw_text = _extract_text_from_response(resp_obj)
+            if not raw_text:
+                block_reason = _extract_block_reason(resp_obj)
+                if block_reason:
+                    raise GeminiContentBlockedError(block_reason, resp_obj)
+                raise RuntimeError(f"Empty text in generateContent response: {resp_obj}")
+            return _parse_json_payload(raw_text), toks
+        except GeminiContentBlockedError:
+            raise
+        except Exception as exc:
+            last_err = exc
+            msg = str(exc)
+            retryable = (
+                "HTTP 429" in msg
+                or "HTTP 500" in msg
+                or "HTTP 502" in msg
+                or "HTTP 503" in msg
+                or "HTTP 504" in msg
+                or "Network error" in msg
+                or isinstance(exc, json.JSONDecodeError)
+            )
+            if attempt < max_retries and retryable:
+                time.sleep(2 ** attempt)
+                continue
+            raise
+    assert last_err is not None
+    raise last_err
+
+
+def _gendic_gen_config(thinking_level: str, temperature: float = 0.2) -> dict:
+    gen_cfg: dict = {
+        "temperature": temperature,
+        "responseMimeType": "application/json",
+        "responseSchema": {
+            "type": "OBJECT",
+            "properties": {
+                "entries": {
+                    "type": "ARRAY",
+                    "items": {
+                        "type": "OBJECT",
+                        "properties": {
+                            "jp": {"type": "STRING"},
+                            "zh": {"type": "STRING"},
+                            "category": {"type": "STRING"},
+                            "note": {"type": "STRING"},
+                        },
+                        "required": ["jp", "zh", "category", "note"],
+                    },
+                }
+            },
+            "required": ["entries"],
+        },
+    }
+    tl = thinking_level.strip().lower()
+    if tl and tl not in ("off", "none", "disabled"):
+        gen_cfg["thinkingConfig"] = {"thinkingLevel": tl}
+    return gen_cfg
+
+
+def _normalize_category(raw_cat: str) -> str:
+    c = str(raw_cat or "").strip()
+    if c in GENDIC_CATEGORIES:
+        return c
+    for cat in GENDIC_CATEGORIES:
+        if cat in c:
+            return cat
+    return "术语"
+
+
+def _extract_gendic_chunk(
+    idx: int,
+    total_chunks: int,
+    chunk: str,
+    model: str,
+    thinking_level: str,
+    api_key: str,
+    _depth: int = 0,
+    _max_depth: int = 3,
+    _min_chars: int = 1500,
+) -> tuple[int, list[dict], tuple[int, int, int]]:
+    payload = {
+        "contents": [
+            {
+                "role": "user",
+                "parts": [{"text": f"{GENDIC_STAGE1_PROMPT}\n\n【日文轻小说片段 {idx}/{total_chunks}】\n{chunk}"}],
+            }
+        ],
+        "generationConfig": _gendic_gen_config(thinking_level, temperature=0.2),
+        "safetySettings": [
+            {"category": "HARM_CATEGORY_HARASSMENT", "threshold": "BLOCK_NONE"},
+            {"category": "HARM_CATEGORY_HATE_SPEECH", "threshold": "BLOCK_NONE"},
+            {"category": "HARM_CATEGORY_SEXUALLY_EXPLICIT", "threshold": "BLOCK_NONE"},
+            {"category": "HARM_CATEGORY_DANGEROUS_CONTENT", "threshold": "BLOCK_NONE"},
+        ],
+    }
+    try:
+        parsed, toks = _call_generate_content_with_retry(model, payload, api_key, timeout=300)
+    except GeminiContentBlockedError as exc:
+        if _depth < _max_depth and len(chunk) > _min_chars:
+            halves = _bisect_text_for_gendic(chunk)
+            if halves is not None:
+                left, right = halves
+                print(
+                    f"[GENDIC] Chunk {idx}/{total_chunks} blocked ({exc.reason}, {len(chunk):,} chars); "
+                    f"splitting in half (depth {_depth + 1}/{_max_depth})...",
+                    flush=True,
+                )
+                _, left_items, (lpi, lpo, lpt) = _extract_gendic_chunk(
+                    idx, total_chunks, left, model, thinking_level, api_key,
+                    _depth=_depth + 1, _max_depth=_max_depth, _min_chars=_min_chars,
+                )
+                _, right_items, (rpi, rpo, rpt) = _extract_gendic_chunk(
+                    idx, total_chunks, right, model, thinking_level, api_key,
+                    _depth=_depth + 1, _max_depth=_max_depth, _min_chars=_min_chars,
+                )
+                return idx, left_items + right_items, (lpi + rpi, lpo + rpo, lpt + rpt)
+        print(
+            f"[GENDIC] WARNING: Chunk {idx}/{total_chunks} segment ({len(chunk):,} chars) "
+            f"blocked ({exc.reason}); skipping this segment.",
+            flush=True,
+        )
+        return idx, [], (0, 0, 0)
+    items = parsed.get("entries") if isinstance(parsed, dict) else parsed
+    if not isinstance(items, list):
+        raise ValueError(f"Expected 'entries' list from gendic chunk {idx}, got: {type(items)}")
+    return idx, items, toks
+
+
+def _unify_gendic_batch_gemini(
+    cand_batch: list[dict],
+    locked_list: list[dict],
+    batch_label: str,
+    model: str,
+    stage2_thinking: str,
+    api_key: str,
+    _depth: int = 0,
+    _max_depth: int = 3,
+) -> tuple[list[dict], tuple[int, int, int]]:
+    stage2_input = {
+        "locked_entries": locked_list,
+        "candidates": cand_batch,
+    }
+    payload2 = {
+        "contents": [
+            {
+                "role": "user",
+                "parts": [
+                    {
+                        "text": (
+                            f"{GENDIC_STAGE2_PROMPT}\n\n【候选术语 JSON ({batch_label})】\n"
+                            + json.dumps(stage2_input, ensure_ascii=False)
+                        )
+                    }
+                ],
+            }
+        ],
+        "generationConfig": _gendic_gen_config(stage2_thinking, temperature=0.15),
+        "safetySettings": [
+            {"category": "HARM_CATEGORY_HARASSMENT", "threshold": "BLOCK_NONE"},
+            {"category": "HARM_CATEGORY_HATE_SPEECH", "threshold": "BLOCK_NONE"},
+            {"category": "HARM_CATEGORY_SEXUALLY_EXPLICIT", "threshold": "BLOCK_NONE"},
+            {"category": "HARM_CATEGORY_DANGEROUS_CONTENT", "threshold": "BLOCK_NONE"},
+        ],
+    }
+    try:
+        parsed2, toks = _call_generate_content_with_retry(model, payload2, api_key, timeout=300)
+    except GeminiContentBlockedError as exc:
+        if _depth < _max_depth and len(cand_batch) > 1:
+            mid = len(cand_batch) // 2
+            print(
+                f"[GENDIC] Stage 2 batch {batch_label} blocked ({exc.reason}, {len(cand_batch)} candidates); "
+                f"splitting in half (depth {_depth + 1}/{_max_depth})...",
+                flush=True,
+            )
+            left_items, (lpi, lpo, lpt) = _unify_gendic_batch_gemini(
+                cand_batch[:mid], locked_list, f"{batch_label}.a", model, stage2_thinking, api_key,
+                _depth=_depth + 1, _max_depth=_max_depth,
+            )
+            right_items, (rpi, rpo, rpt) = _unify_gendic_batch_gemini(
+                cand_batch[mid:], locked_list, f"{batch_label}.b", model, stage2_thinking, api_key,
+                _depth=_depth + 1, _max_depth=_max_depth,
+            )
+            return left_items + right_items, (lpi + rpi, lpo + rpo, lpt + rpt)
+        print(
+            f"[GENDIC] WARNING: Stage 2 batch {batch_label} ({len(cand_batch)} candidates) "
+            f"blocked ({exc.reason}); keeping top Stage 1 candidates as fallback.",
+            flush=True,
+        )
+        fallback_items: list[dict] = []
+        for cand in cand_batch:
+            jp = cand.get("jp")
+            cands = cand.get("cands") or []
+            if jp and cands:
+                top = cands[0]
+                fallback_items.append({
+                    "jp": jp,
+                    "zh": top.get("zh", ""),
+                    "category": top.get("cat", "术语"),
+                    "note": top.get("note", ""),
+                })
+        return fallback_items, (0, 0, 0)
+    items2 = parsed2.get("entries") if isinstance(parsed2, dict) else parsed2
+    if not isinstance(items2, list):
+        raise ValueError(f"Expected 'entries' list from gendic Stage 2, got: {type(items2)}")
+    return items2, toks
+
+
+THINK_BLOCK_RE = re.compile(r"<think>.*?</think>", flags=re.DOTALL | re.IGNORECASE)
+LOCAL_REASONING_EFFORTS = ("off", "low", "high", "xhigh")
+LOCAL_THINKING_CHOICES = ("off", "low", "high", "xhigh", "server", "on")
+
+LOCAL_TRANSLATE_SCHEMA: dict = {
+    "type": "object",
+    "properties": {
+        "translations": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "id": {"type": "integer"},
+                    "zh": {"type": "string"},
+                },
+                "required": ["id", "zh"],
+            },
+        }
+    },
+    "required": ["translations"],
+}
+
+LOCAL_GENDIC_SCHEMA: dict = {
+    "type": "object",
+    "properties": {
+        "entries": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "jp": {"type": "string"},
+                    "zh": {"type": "string"},
+                    "category": {"type": "string"},
+                    "note": {"type": "string"},
+                },
+                "required": ["jp", "zh", "category", "note"],
+            },
+        }
+    },
+    "required": ["entries"],
+}
+
+LOCAL_REVIEW_SCHEMA: dict = {
+    "type": "object",
+    "properties": {
+        "edits": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "id": {"type": "integer"},
+                    "zh": {"type": "string"},
+                    "reason": {"type": "string"},
+                },
+                "required": ["id", "zh", "reason"],
+            },
+        }
+    },
+    "required": ["edits"],
+}
+
+
+def _resolve_local_chat_url(api_base: str) -> str:
+    """Normalize an OpenAI-compatible base URL to .../chat/completions."""
+    base = (api_base or "").strip().rstrip("/") or "http://127.0.0.1:8080"
+    if base.endswith("/chat/completions"):
+        return base
+    if base.endswith("/v1"):
+        return f"{base}/chat/completions"
+    return f"{base}/v1/chat/completions"
+
+
+def _estimate_tokens(text: str) -> int:
+    """Conservative CJK/ASCII token count estimator for context budget planning."""
+    if not text:
+        return 16
+    ascii_cnt = sum(1 for ch in text if ord(ch) < 128)
+    non_ascii_cnt = len(text) - ascii_cnt
+    return int(non_ascii_cnt * 0.95 + ascii_cnt * 0.35) + 16
+
+
+def _extract_json_from_llm_text(raw_text: str) -> dict | list:
+    """Strip <think> tags and code fences, then parse JSON object or array."""
+    cleaned = THINK_BLOCK_RE.sub("", str(raw_text or "")).strip()
+    if "<think>" in cleaned.lower():
+        raise RuntimeError(
+            "Model output truncated inside <think> block; increase --local-max-tokens or set --local-thinking off"
+        )
+    if not cleaned:
+        raise ValueError("Empty LLM response after stripping <think> block")
+
+    candidate = cleaned
+    if candidate.startswith("```"):
+        candidate = re.sub(r"^```(?:json)?\s*", "", candidate, flags=re.IGNORECASE)
+        candidate = re.sub(r"\s*```$", "", candidate)
+        candidate = candidate.strip()
+
+    try:
+        return json.loads(candidate)
+    except json.JSONDecodeError:
+        pass
+
+    fence_match = re.search(r"```(?:json)?\s*(.*?)\s*```", cleaned, flags=re.DOTALL | re.IGNORECASE)
+    if fence_match:
+        try:
+            return json.loads(fence_match.group(1).strip())
+        except json.JSONDecodeError:
+            pass
+
+    for open_ch, close_ch in (("{", "}"), ("[", "]")):
+        start = cleaned.find(open_ch)
+        end = cleaned.rfind(close_ch)
+        if start != -1 and end > start:
+            try:
+                return json.loads(cleaned[start : end + 1])
+            except json.JSONDecodeError:
+                continue
+
+    return json.loads(candidate)
+
+
+def _atomic_write_json(path: Path, data: dict | list) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    tmp.replace(path)
+
+
+class LocalLLMClient:
+    """OpenAI-compatible client for local LLMs (llama.cpp / vLLM / Ollama) with adaptive capability negotiation."""
+
+    def __init__(
+        self,
+        api_base: str = "http://127.0.0.1:8080/v1",
+        model: str = "qwen4-35b-a3b",
+        api_key: str = "",
+        context_length: int = 100000,
+        max_tokens: int = 16384,
+        thinking: str = "off",
+        temperature: float = 0.3,
+        presence_penalty: float = 0.15,
+        timeout: int = 600,
+    ) -> None:
+        self.api_base = (api_base or "http://127.0.0.1:8080/v1").strip()
+        self.model = (model or "qwen4-35b-a3b").strip()
+        self.api_key = (api_key or "").strip()
+        self.context_length = max(2048, int(context_length or 100000))
+        self.max_tokens = max(256, int(max_tokens or 16384))
+        self.thinking = str(thinking or "off").strip().lower()
+        if self.thinking == "on":
+            self.thinking = "low"
+        elif self.thinking not in ("off", "low", "high", "xhigh", "server"):
+            self.thinking = "off"
+        self.thinking_enabled = self.thinking in ("low", "high", "xhigh")
+        self.temperature = float(temperature)
+        self.presence_penalty = float(presence_penalty)
+        self.timeout = max(10, int(timeout or 600))
+
+        self._lock = threading.Lock()
+        # Avoid strict GBNF grammar conflicts when <think> reasoning tags are enabled
+        self._response_format_mode = "none" if self.thinking_enabled else "json_schema"
+        self._send_reasoning_effort = self.thinking in LOCAL_REASONING_EFFORTS
+        # For "off", also send chat_template_kwargs={"enable_thinking": False} for servers that ignore reasoning_effort;
+        # for low/high/xhigh, send reasoning_effort only so chat_template_kwargs cannot override the effort level.
+        self._send_template_kwargs = self.thinking == "off"
+
+    def call_json(
+        self,
+        system_prompt: str,
+        user_prompt: str,
+        json_schema: dict | None = None,
+        schema_name: str = "response",
+        temperature: float | None = None,
+        max_tokens: int | None = None,
+        max_retries: int = 3,
+    ) -> tuple[dict | list, tuple[int, int, int]]:
+        url = _resolve_local_chat_url(self.api_base)
+        headers = {"Content-Type": "application/json"}
+        if self.api_key:
+            headers["Authorization"] = f"Bearer {self.api_key}"
+
+        prompt_est = _estimate_tokens(system_prompt) + _estimate_tokens(user_prompt)
+        safe_cap = max(512, int(self.context_length * 0.95) - prompt_est)
+        base_max = self.max_tokens if max_tokens is None else int(max_tokens)
+        eff_max_tokens = max(256, min(base_max, safe_cap))
+
+        parse_retries = 0
+        transient_retries = 0
+        capability_downgrades = 0
+
+        while True:
+            with self._lock:
+                rf_mode = self._response_format_mode
+                send_reasoning = self._send_reasoning_effort
+                send_kwargs = self._send_template_kwargs
+
+            cur_temp = self.temperature if temperature is None else float(temperature)
+            if parse_retries > 0:
+                cur_temp = max(0.05, round(cur_temp - 0.1 * parse_retries, 3))
+
+            payload: dict = {
+                "model": self.model,
+                "messages": [
+                    {"role": "system", "content": system_prompt},
+                    {"role": "user", "content": user_prompt},
+                ],
+                "temperature": cur_temp,
+                "max_tokens": eff_max_tokens,
+            }
+            if self.presence_penalty != 0.0:
+                payload["presence_penalty"] = self.presence_penalty
+            if send_reasoning:
+                payload["reasoning_effort"] = self.thinking
+            if send_kwargs:
+                payload["chat_template_kwargs"] = {"enable_thinking": self.thinking_enabled}
+            if json_schema is not None and rf_mode == "json_schema":
+                payload["response_format"] = {
+                    "type": "json_schema",
+                    "json_schema": {
+                        "name": schema_name,
+                        "strict": True,
+                        "schema": json_schema,
+                    },
+                }
+            elif json_schema is not None and rf_mode == "json_object":
+                payload["response_format"] = {"type": "json_object"}
+
+            try:
+                _, _, body = _http_request(
+                    url,
+                    method="POST",
+                    headers=headers,
+                    data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+                    timeout=self.timeout,
+                )
+                resp_obj = json.loads(body.decode("utf-8"))
+                choices = resp_obj.get("choices") or []
+                if not choices:
+                    raise RuntimeError(f"Empty choices in local LLM response: {resp_obj}")
+                msg_obj = choices[0].get("message") or {}
+                raw_content = str(msg_obj.get("content") or "")
+                if not raw_content.strip():
+                    if str(msg_obj.get("reasoning_content") or "").strip():
+                        raise RuntimeError(
+                            "Model output truncated inside <think> / reasoning_content; "
+                            "increase --local-max-tokens or set --local-thinking off"
+                        )
+                    raise ValueError("Empty message content in local LLM response")
+
+                usage = resp_obj.get("usage") or {}
+                details = usage.get("completion_tokens_details") or {}
+                toks = (
+                    int(usage.get("prompt_tokens") or 0),
+                    int(usage.get("completion_tokens") or 0),
+                    int(details.get("reasoning_tokens") or 0),
+                )
+                parsed = _extract_json_from_llm_text(raw_content)
+                return parsed, toks
+            except Exception as exc:
+                msg = str(exc)
+                msg_lower = msg.lower()
+                is_400_422 = "http 400" in msg_lower or "http 422" in msg_lower
+
+                if is_400_422 and capability_downgrades < 5:
+                    mentions_kwargs = "chat_template_kwargs" in msg_lower
+                    mentions_reasoning = "reasoning_effort" in msg_lower or "reasoning" in msg_lower
+                    mentions_generic_extra = any(
+                        kw in msg_lower for kw in ("extra_fields", "unknown field", "unrecognized", "extra inputs")
+                    )
+                    if send_kwargs and mentions_kwargs:
+                        with self._lock:
+                            self._send_template_kwargs = False
+                        capability_downgrades += 1
+                        continue
+                    if send_reasoning and mentions_reasoning:
+                        with self._lock:
+                            self._send_reasoning_effort = False
+                            if self.thinking_enabled:
+                                self._send_template_kwargs = True
+                        capability_downgrades += 1
+                        continue
+                    if json_schema is not None and rf_mode != "none":
+                        next_mode = "json_object" if rf_mode == "json_schema" else "none"
+                        with self._lock:
+                            if self._response_format_mode == rf_mode:
+                                self._response_format_mode = next_mode
+                        capability_downgrades += 1
+                        continue
+                    if send_kwargs and (mentions_generic_extra or not send_reasoning):
+                        with self._lock:
+                            self._send_template_kwargs = False
+                        capability_downgrades += 1
+                        continue
+                    if send_reasoning:
+                        with self._lock:
+                            self._send_reasoning_effort = False
+                            if self.thinking_enabled and not send_kwargs:
+                                self._send_template_kwargs = True
+                        capability_downgrades += 1
+                        continue
+
+                is_parse_or_trunc = (
+                    isinstance(exc, (json.JSONDecodeError, ValueError))
+                    or "truncated inside <think>" in msg_lower
+                    or "empty message content" in msg_lower
+                )
+                is_transient = (
+                    isinstance(exc, TimeoutError)
+                    or "http 429" in msg_lower
+                    or "http 500" in msg_lower
+                    or "http 502" in msg_lower
+                    or "http 503" in msg_lower
+                    or "http 504" in msg_lower
+                    or "network error" in msg_lower
+                    or "timed out" in msg_lower
+                )
+
+                if is_parse_or_trunc and parse_retries < max_retries:
+                    parse_retries += 1
+                    time.sleep(min(8, 2 ** (parse_retries - 1)))
+                    continue
+                if is_transient and transient_retries < max_retries:
+                    transient_retries += 1
+                    time.sleep(min(16, 2 ** (transient_retries - 1)))
+                    continue
+                raise
+
+
+def _format_glossary_lines(terms: list[tuple[str, str, str]]) -> str:
+    lines = ["【术语表 Glossary（必须严格遵守）】"]
+    for jp, zh, note in terms:
+        lines.append(f"- {jp} -> {zh}" + (f" ({note})" if note else ""))
+    return "\n".join(lines)
+
+
+def _build_local_system_with_glossary(
+    base_system: str,
+    glossary: list[tuple[str, str, str]],
+    context_length: int,
+) -> tuple[str, bool]:
+    """Attach the full glossary to the system prompt for KV-cache prefix reuse when within budget."""
+    if not glossary:
+        return base_system, False
+    glossary_block = _format_glossary_lines(glossary)
+    if _estimate_tokens(glossary_block) <= min(int(context_length * 0.18), 18000):
+        return f"{base_system}\n\n{glossary_block}", True
+    return base_system, False
+
+
+def _fit_local_prompt_budget(
+    system_prompt: str,
+    matched_terms: list[tuple[str, str, str]],
+    ctx_lines: list[str],
+    items_block: str,
+    context_length: int,
+    max_tokens: int,
+    ctx_header: str,
+    thinking_on: bool = False,
+) -> tuple[str, int, int]:
+    """Trim oldest context lines if needed so prompt + output fit comfortably inside context_length."""
+    safe_total = max(2048, int(context_length * 0.95))
+    est_items_tok = _estimate_tokens(items_block)
+    min_output = min(max_tokens, max(1024, int(est_items_tok * (2.5 if thinking_on else 1.8))))
+    max_input = max(1024, safe_total - min_output)
+    sys_tok = _estimate_tokens(system_prompt)
+    trimmed_ctx = list(ctx_lines)
+
+    def _assemble(cur_ctx: list[str]) -> str:
+        parts: list[str] = []
+        if matched_terms:
+            parts.append(_format_glossary_lines(matched_terms))
+        if cur_ctx:
+            parts.append(f"{ctx_header}\n" + "\n".join(cur_ctx))
+        parts.append(items_block)
+        return "\n\n".join(parts)
+
+    user_prompt = _assemble(trimmed_ctx)
+    while trimmed_ctx and (sys_tok + _estimate_tokens(user_prompt) > max_input):
+        trimmed_ctx.pop(0)
+        user_prompt = _assemble(trimmed_ctx)
+
+    est_prompt_tok = sys_tok + _estimate_tokens(user_prompt)
+    effective_max_tokens = max(512, min(max_tokens, safe_total - est_prompt_tok))
+    return user_prompt, effective_max_tokens, est_prompt_tok
+
+
+def _extract_gendic_chunk_local(
+    idx: int,
+    total_chunks: int,
+    chunk: str,
+    local_client: "LocalLLMClient",
+) -> tuple[int, list[dict], tuple[int, int, int]]:
+    user_prompt = f"{GENDIC_STAGE1_PROMPT}\n\n【日文轻小说片段 {idx}/{total_chunks}】\n{chunk}"
+    parsed, toks = local_client.call_json(
+        system_prompt="你是一位资深的日文轻小说本地化编辑，擅长从日文原著中精确提取专有名词并严格按 JSON Schema 输出。",
+        user_prompt=user_prompt,
+        json_schema=LOCAL_GENDIC_SCHEMA,
+        schema_name="gendic_entries",
+        temperature=0.2,
+    )
+    items = parsed.get("entries") if isinstance(parsed, dict) else parsed
+    if not isinstance(items, list):
+        raise ValueError(f"Expected 'entries' list from local gendic chunk {idx}, got: {type(items)}")
+    return idx, items, toks
+
+
+def run_gendic(
+    jp_txt_path: Path | None,
+    gt_input_dir: Path,
+    dict_path: Path,
+    model: str,
+    thinking_level: str,
+    api_key: str,
+    force: bool = False,
+    chunk_chars: int = 0,
+    workers: int = 4,
+    local_client: "LocalLLMClient | None" = None,
+) -> dict:
+    """Two-stage Gendic: fine-grained chunk extraction + deterministic grounding + global unification."""
+    full_text = _load_full_jp_text(jp_txt_path, gt_input_dir)
+    if chunk_chars <= 0:
+        effective_chunk_chars = (
+            min(36000, max(6000, int(local_client.context_length * 0.36)))
+            if local_client is not None
+            else 18000
+        )
+    else:
+        effective_chunk_chars = chunk_chars
+    chunks = _split_text_for_gendic(full_text, max_chars=max(2000, effective_chunk_chars))
+    max_workers = min(max(1, workers), len(chunks))
+    mode_desc = (
+        f"provider=local, model={local_client.model}, ctx={local_client.context_length}, thinking={local_client.thinking}"
+        if local_client is not None
+        else f"model={model}, thinking={thinking_level}"
+    )
+    print(
+        f"[GENDIC] Stage 1: {len(full_text):,} chars -> {len(chunks)} chunk(s) "
+        f"(chunk_chars={effective_chunk_chars:,}, workers={max_workers}, {mode_desc})",
+        flush=True,
+    )
+
+    locked_entries: dict[str, tuple[str, str]] = {}
+    if not force and dict_path.is_file():
+        for jp, zh, note in load_glossary(dict_path):
+            locked_entries[jp] = (zh, note)
+
+    total_in_tok = 0
+    total_out_tok = 0
+    total_thought_tok = 0
+
+    # Stage 1: Fine-grained chunk extraction
+    raw_candidates: dict[str, list[dict]] = {}
+    seen_cand_keys: dict[str, set[tuple[str, str]]] = {}
+
+    def _collect_items(items: list[dict]):
+        for entry in items:
+            if not isinstance(entry, dict):
+                continue
+            jp = str(entry.get("jp") or "").replace("\t", " ").replace("\n", " ").strip()
+            zh = str(entry.get("zh") or "").replace("\t", " ").replace("\n", " ").strip()
+            cat = _normalize_category(str(entry.get("category") or ""))
+            note = str(entry.get("note") or "").replace("\t", " ").replace("\n", " ").strip()
+            if not jp or not zh:
+                continue
+            sig = (zh, cat)
+            if jp not in seen_cand_keys:
+                seen_cand_keys[jp] = set()
+                raw_candidates[jp] = []
+            if sig not in seen_cand_keys[jp]:
+                seen_cand_keys[jp].add(sig)
+                raw_candidates[jp].append({"zh": zh, "cat": cat, "note": note})
+
+    def _run_stage1_chunk(idx: int, chunk: str):
+        if local_client is not None:
+            return _extract_gendic_chunk_local(idx, len(chunks), chunk, local_client)
+        return _extract_gendic_chunk(idx, len(chunks), chunk, model, thinking_level, api_key)
+
+    if max_workers == 1:
+        for idx, chunk in enumerate(chunks, start=1):
+            print(f"[GENDIC] Extracting chunk {idx}/{len(chunks)} ({len(chunk):,} chars)...", flush=True)
+            _, items, (pi, po, pt) = _run_stage1_chunk(idx, chunk)
+            total_in_tok += pi
+            total_out_tok += po
+            total_thought_tok += pt
+            _collect_items(items)
+    else:
+        with ThreadPoolExecutor(max_workers=max_workers) as pool:
+            futs = {
+                pool.submit(_run_stage1_chunk, idx, chunk): idx
+                for idx, chunk in enumerate(chunks, start=1)
+            }
+            done_cnt = 0
+            for fut in as_completed(futs):
+                idx, items, (pi, po, pt) = fut.result()
+                done_cnt += 1
+                total_in_tok += pi
+                total_out_tok += po
+                total_thought_tok += pt
+                _collect_items(items)
+                print(
+                    f"[GENDIC] Chunk {idx}/{len(chunks)} done ({done_cnt}/{len(chunks)}, raw={len(raw_candidates)})",
+                    flush=True,
+                )
+
+    # Deterministic grounding & frequency counting
+    grounded_candidates: list[dict] = []
+    dropped_ungrounded = 0
+    for jp, cands in raw_candidates.items():
+        freq = full_text.count(jp)
+        if freq <= 0:
+            dropped_ungrounded += 1
+            continue
+        grounded_candidates.append({
+            "jp": jp,
+            "freq": freq,
+            "cands": cands[:4],
+        })
+    grounded_candidates.sort(key=lambda x: (-x["freq"], -len(x["jp"]), x["jp"]))
+    print(
+        f"[GENDIC] Grounding: {len(raw_candidates)} raw -> {len(grounded_candidates)} verified in text "
+        f"(dropped {dropped_ungrounded} ungrounded)",
+        flush=True,
+    )
+
+    # Stage 2: Global unification & variant alignment
+    stage2_thinking = "medium" if thinking_level.strip().lower() == "low" else thinking_level.strip()
+    locked_list = [
+        {"jp": jp, "zh": zh, "note": note, "freq": full_text.count(jp)}
+        for jp, (zh, note) in locked_entries.items()
+    ]
+
+    unified_map: dict[str, tuple[str, str, str, int]] = {}  # jp -> (zh, cat, note, freq)
+    if grounded_candidates:
+        if local_client is not None:
+            # Dynamically pack candidate batches to fit local context budget (up to 900 per call)
+            max_stage2_tok = max(2048, int(local_client.context_length * 0.55))
+            base_overhead = _estimate_tokens(GENDIC_STAGE2_PROMPT) + _estimate_tokens(
+                json.dumps(locked_list, ensure_ascii=False)
+            )
+            cand_batches: list[list[dict]] = []
+            cur_batch: list[dict] = []
+            cur_tok = base_overhead
+            for cand in grounded_candidates:
+                cand_tok = _estimate_tokens(json.dumps(cand, ensure_ascii=False))
+                if cur_batch and (len(cur_batch) >= 900 or cur_tok + cand_tok > max_stage2_tok):
+                    cand_batches.append(cur_batch)
+                    cur_batch = []
+                    cur_tok = base_overhead
+                cur_batch.append(cand)
+                cur_tok += cand_tok
+            if cur_batch:
+                cand_batches.append(cur_batch)
+            stage2_desc = f"local={local_client.model}, ctx={local_client.context_length}"
+        else:
+            batch_limit = 900
+            cand_batches = [
+                grounded_candidates[i : i + batch_limit]
+                for i in range(0, len(grounded_candidates), batch_limit)
+            ]
+            stage2_desc = f"thinking={stage2_thinking}"
+        print(
+            f"[GENDIC] Stage 2: Global unification across {len(cand_batches)} call(s) ({stage2_desc})...",
+            flush=True,
+        )
+        for b_idx, cand_batch in enumerate(cand_batches, start=1):
+            stage2_input = {
+                "locked_entries": locked_list,
+                "candidates": cand_batch,
+            }
+            if local_client is not None:
+                parsed2, (pi, po, pt) = local_client.call_json(
+                    system_prompt="你是一位资深的日文轻小说本地化主编，请严格按 JSON Schema 输出统一后的术语表。",
+                    user_prompt=(
+                        f"{GENDIC_STAGE2_PROMPT}\n\n【候选术语 JSON ({b_idx}/{len(cand_batches)})】\n"
+                        + json.dumps(stage2_input, ensure_ascii=False)
+                    ),
+                    json_schema=LOCAL_GENDIC_SCHEMA,
+                    schema_name="gendic_entries",
+                    temperature=0.15,
+                )
+                items2 = parsed2.get("entries") if isinstance(parsed2, dict) else parsed2
+                if not isinstance(items2, list):
+                    raise ValueError(f"Expected 'entries' list from gendic Stage 2, got: {type(items2)}")
+            else:
+                items2, (pi, po, pt) = _unify_gendic_batch_gemini(
+                    cand_batch=cand_batch,
+                    locked_list=locked_list,
+                    batch_label=f"{b_idx}/{len(cand_batches)}",
+                    model=model,
+                    stage2_thinking=stage2_thinking,
+                    api_key=api_key,
+                )
+            total_in_tok += pi
+            total_out_tok += po
+            total_thought_tok += pt
+
+            for entry in items2:
+                if not isinstance(entry, dict):
+                    continue
+                jp = str(entry.get("jp") or "").replace("\t", " ").replace("\n", " ").strip()
+                zh = str(entry.get("zh") or "").replace("\t", " ").replace("\n", " ").strip()
+                cat = _normalize_category(str(entry.get("category") or ""))
+                note = str(entry.get("note") or "").replace("\t", " ").replace("\n", " ").strip()
+                if not jp or not zh:
+                    continue
+                freq = full_text.count(jp)
+                if freq <= 0 and jp not in locked_entries:
+                    continue
+                if jp not in unified_map:
+                    unified_map[jp] = (zh, cat, note, freq)
+
+    # Preserve locked manual entries verbatim while keeping Stage 2 category if detected
+    preserved_count = 0
+    for jp, (zh, note) in locked_entries.items():
+        cat = unified_map[jp][1] if jp in unified_map else "术语"
+        freq = full_text.count(jp)
+        unified_map[jp] = (zh, cat, note, freq)
+        preserved_count += 1
+    newly_added = max(0, len(unified_map) - preserved_count)
+
+    # Group by category and sort by frequency descending
+    grouped: dict[str, list[tuple[str, str, str, int]]] = {c: [] for c in GENDIC_CATEGORIES}
+    for jp, (zh, cat, note, freq) in unified_map.items():
+        grouped[_normalize_category(cat)].append((jp, zh, note, freq))
+
+    out_lines = [
+        "# 格式为 日文[Tab]中文[Tab]解释（两阶段精细提取 + 全局统一，按类别与原文频次降序排列）",
+    ]
+    cat_counts: dict[str, int] = {}
+    for cat in GENDIC_CATEGORIES:
+        rows = sorted(grouped[cat], key=lambda r: (-r[3], -len(r[0]), r[0]))
+        cat_counts[cat] = len(rows)
+        if not rows:
+            continue
+        out_lines.append("")
+        out_lines.append(f"----------↓{cat}↓----------")
+        for jp, zh, note, _freq in rows:
+            out_lines.append(f"{jp}\t{zh}\t{note}".rstrip("\t"))
+
+    dict_path.parent.mkdir(parents=True, exist_ok=True)
+    dict_path.write_text("\n".join(out_lines) + "\n", encoding="utf-8")
+    cat_summary = ", ".join(f"{c}={cat_counts[c]}" for c in GENDIC_CATEGORIES)
+    print(
+        f"[DONE] Wrote {len(unified_map)} glossary entries to {dict_path} "
+        f"(preserved={preserved_count}, added={newly_added} | {cat_summary})",
+        flush=True,
+    )
+    if total_in_tok or total_out_tok:
+        print(
+            f"[USAGE] prompt={total_in_tok:,}, output={total_out_tok:,}, thoughts={total_thought_tok:,}",
+            flush=True,
+        )
+    return {
+        "total": len(unified_map),
+        "preserved": preserved_count,
+        "added": newly_added,
+        "raw_candidates": len(raw_candidates),
+        "grounded_candidates": len(grounded_candidates),
+        "category_counts": cat_counts,
+        "dict_path": str(dict_path),
+    }
+
+
+REVIEW_SYSTEM_INSTRUCTION = """你是一位资深的日文轻小说汉化终审校对编辑。
+请逐条审校输入的简体中文轻小说段落（附带匹配的日文原文参考与术语表），重点检查并修正以下问题：
+1. 漏翻或残留的日文假名、乱码、错别字。
+2. 与术语表（Glossary）不一致的人名、地名、组织名、专有名词译名。
+3. 明显的机翻腔、语序不通、指代混乱、病句或标点符号错误。
+4. 对话口吻与角色身份不符的生硬译文。
+
+严格遵守以下输出规则：
+- 仅返回**确实需要修改**的段落！如果某段翻译已经通顺准确，**不要**将其放入 `edits` 数组。
+- 绝对不要合并、拆分或增删段落；保留原有的「」『』引号、`**` 标记与 `## ` 章节标题前缀。
+- 严格按 JSON Schema 输出 `{"edits": [{"id": <int>, "zh": "<修正后的完整段落>", "reason": "<简短修改原因>"}]}`。"""
+
+
+def _load_bilingual_jp_map(review_txt_path: Path) -> dict[str, str]:
+    """Load ZH -> JP lookup map from sibling `<title>_bilingual.txt` if present."""
+    stem = review_txt_path.stem
+    candidates = [review_txt_path.parent / f"{stem}_bilingual.txt"]
+    if stem.endswith("_reviewed"):
+        candidates.append(review_txt_path.parent / f"{stem[:-9]}_bilingual.txt")
+
+    bi_path = next((p for p in candidates if p.is_file()), None)
+    if not bi_path:
+        return {}
+
+    zh_to_jp: dict[str, str] = {}
+    cur_jp: str | None = None
+    for line in bi_path.read_text(encoding="utf-8", errors="replace").splitlines():
+        if line.startswith("JP: "):
+            cur_jp = line[4:].strip()
+        elif line.startswith("ZH: ") and cur_jp is not None:
+            zh_clean = line[4:].strip().lstrip("\u3000 \t")
+            if zh_clean and cur_jp:
+                zh_to_jp[zh_clean] = cur_jp
+            cur_jp = None
+    return zh_to_jp
+
+
+def build_review_batch_requests(
+    review_txt_path: Path,
+    review_output_path: Path,
+    review_report_path: Path,
+    glossary: list[tuple[str, str, str]],
+    model: str,
+    thinking_level: str,
+    chunk_size: int,
+    context_num: int,
+) -> tuple[list[dict], dict]:
+    """Build sparse-diff Gemini Batch review requests from a translated Chinese TXT."""
+    if not review_txt_path.is_file():
+        raise FileNotFoundError(f"Review TXT not found: {review_txt_path}")
+
+    jp_map = _load_bilingual_jp_map(review_txt_path)
+    raw_lines = review_txt_path.read_text(encoding="utf-8", errors="replace").splitlines()
+    illust_re = re.compile(r"^【插画[：:].+?】$")
+
+    items_to_review: list[dict] = []
+    for lineno, raw_line in enumerate(raw_lines, start=1):
+        stripped = raw_line.strip()
+        if not stripped or illust_re.match(stripped):
+            continue
+        indent_len = len(raw_line) - len(raw_line.lstrip("\u3000 \t"))
+        indent = raw_line[:indent_len]
+        matched_jp = jp_map.get(stripped, "")
+        items_to_review.append({
+            "lineno": lineno,
+            "indent": indent,
+            "orig_zh": stripped,
+            "jp": matched_jp,
+        })
+
+    step = max(1, chunk_size)
+    requests: list[dict] = []
+    chunk_map: dict[str, dict] = {}
+    rolling_ctx: list[str] = []
+
+    for chunk_idx, start in enumerate(range(0, len(items_to_review), step)):
+        chunk_items = items_to_review[start : start + step]
+        ctx_slice = rolling_ctx[-context_num:] if context_num > 0 else []
+
+        haystack = "\n".join(
+            ctx_slice + [it["orig_zh"] for it in chunk_items] + [it["jp"] for it in chunk_items if it["jp"]]
+        )
+        matched_terms = [
+            (jp, zh, note) for jp, zh, note in glossary if jp in haystack or zh in haystack
+        ][:120]
+
+        prompt_parts: list[str] = []
+        if matched_terms:
+            gl_lines = ["【术语表 Glossary（必须严格统一）】"]
+            for jp, zh, note in matched_terms:
+                gl_lines.append(f"- {jp} -> {zh}" + (f" ({note})" if note else ""))
+            prompt_parts.append("\n".join(gl_lines))
+
+        if ctx_slice:
+            prompt_parts.append("【前文中文参考 Context（仅供理解语境，勿修改）】\n" + "\n".join(ctx_slice))
+
+        payload_items = []
+        for rel_id, it in enumerate(chunk_items):
+            obj: dict = {"id": rel_id, "zh": it["orig_zh"]}
+            if it["jp"]:
+                obj["jp"] = it["jp"]
+            payload_items.append(obj)
+
+        prompt_parts.append(
+            "【待审校段落 Items（仅返回需要修正的 id 与修正后 zh）】\n"
+            + json.dumps(payload_items, ensure_ascii=False)
+        )
+
+        gen_cfg: dict = {
+            "temperature": 0.2,
+            "responseMimeType": "application/json",
+            "responseSchema": {
+                "type": "OBJECT",
+                "properties": {
+                    "edits": {
+                        "type": "ARRAY",
+                        "items": {
+                            "type": "OBJECT",
+                            "properties": {
+                                "id": {"type": "INTEGER"},
+                                "zh": {"type": "STRING"},
+                                "reason": {"type": "STRING"},
+                            },
+                            "required": ["id", "zh", "reason"],
+                        },
+                    }
+                },
+                "required": ["edits"],
+            },
+        }
+        tl = thinking_level.strip().lower()
+        if tl and tl not in ("off", "none", "disabled"):
+            gen_cfg["thinkingConfig"] = {"thinkingLevel": tl}
+
+        key = f"review::{chunk_idx}"
+        chunk_map[key] = {"items": chunk_items}
+        requests.append({
+            "key": key,
+            "request": {
+                "systemInstruction": {"parts": [{"text": REVIEW_SYSTEM_INSTRUCTION}]},
+                "contents": [{"role": "user", "parts": [{"text": "\n\n".join(prompt_parts)}]}],
+                "generationConfig": gen_cfg,
+                "safetySettings": [
+                    {"category": "HARM_CATEGORY_HARASSMENT", "threshold": "BLOCK_NONE"},
+                    {"category": "HARM_CATEGORY_HATE_SPEECH", "threshold": "BLOCK_NONE"},
+                    {"category": "HARM_CATEGORY_SEXUALLY_EXPLICIT", "threshold": "BLOCK_NONE"},
+                    {"category": "HARM_CATEGORY_DANGEROUS_CONTENT", "threshold": "BLOCK_NONE"},
+                ],
+            },
+        })
+
+        if context_num > 0:
+            rolling_ctx = (rolling_ctx + [it["orig_zh"] for it in chunk_items])[-context_num:]
+
+    meta = {
+        "kind": "review",
+        "model": model,
+        "thinking_level": thinking_level,
+        "review_txt_path": str(review_txt_path),
+        "review_output_path": str(review_output_path),
+        "review_report_path": str(review_report_path),
+        "bilingual_matched": sum(1 for it in items_to_review if it["jp"]),
+        "total_paras": len(items_to_review),
+        "total_requests": len(requests),
+        "chunk_map": chunk_map,
+    }
+    return requests, meta
+
+
+def assemble_review_responses_jsonl(responses_jsonl_path: Path, state: dict) -> dict:
+    """Apply sparse-diff AI reviewer edits onto the Chinese TXT and write review_audit.log."""
+    review_txt_path = Path(state["review_txt_path"])
+    review_output_path = Path(state["review_output_path"])
+    review_report_path = Path(state["review_report_path"])
+
+    lines = review_txt_path.read_text(encoding="utf-8", errors="replace").splitlines()
+    chunk_map: dict[str, dict] = state["chunk_map"]
+
+    total_in_tok = 0
+    total_out_tok = 0
+    total_thought_tok = 0
+    failed_chunks: list[str] = []
+    audit_entries: list[str] = []
+    edits_applied = 0
+
+    for line_no, raw_line in enumerate(
+        responses_jsonl_path.read_text(encoding="utf-8", errors="replace").splitlines(),
+        start=1,
+    ):
+        line = raw_line.strip()
+        if not line:
+            continue
+        rec = json.loads(line)
+        key = str(rec.get("key") or "")
+        if key not in chunk_map:
+            continue
+        citems = chunk_map[key]["items"]
+
+        if rec.get("error"):
+            failed_chunks.append(f"{key} (API error: {rec['error']})")
+            continue
+
+        resp_obj = rec.get("response") or {}
+        usage = resp_obj.get("usageMetadata") or {}
+        total_in_tok += int(usage.get("promptTokenCount") or 0)
+        total_out_tok += int(usage.get("candidatesTokenCount") or 0)
+        total_thought_tok += int(usage.get("thoughtsTokenCount") or 0)
+
+        raw_text = _extract_text_from_response(resp_obj)
+        if not raw_text:
+            failed_chunks.append(f"{key} (empty text at response line {line_no})")
+            continue
+
+        try:
+            cleaned = raw_text.strip()
+            if cleaned.startswith("```"):
+                cleaned = re.sub(r"^```(?:json)?\s*", "", cleaned)
+                cleaned = re.sub(r"\s*```$", "", cleaned)
+            parsed = json.loads(cleaned)
+            edits = parsed.get("edits") if isinstance(parsed, dict) else parsed
+            if not isinstance(edits, list):
+                raise ValueError("Expected 'edits' list in response JSON")
+        except Exception as exc:
+            failed_chunks.append(f"{key} (JSON parse error: {exc})")
+            continue
+
+        for edit in edits:
+            if not isinstance(edit, dict) or "id" not in edit or "zh" not in edit:
+                continue
+            rel_id = int(edit["id"])
+            if rel_id < 0 or rel_id >= len(citems):
+                continue
+            item = citems[rel_id]
+            orig_zh = item["orig_zh"]
+            new_zh = str(edit["zh"]).replace("\r", "").replace("\n", " ").strip()
+            reason = str(edit.get("reason") or "润色/修正").strip()
+            if not new_zh or new_zh == orig_zh:
+                continue
+
+            # Preserve explicit Markdown heading marker if original had it
+            m_hd = re.match(r"^(#{1,3}\s+)", orig_zh)
+            if m_hd and not re.match(r"^#{1,3}\s+", new_zh):
+                new_zh = m_hd.group(1) + new_zh
+
+            lineno = int(item["lineno"])
+            if 1 <= lineno <= len(lines):
+                lines[lineno - 1] = f"{item['indent']}{new_zh}"
+                edits_applied += 1
+                audit_entries.append(
+                    f"[L{lineno}] ({reason})\n  - 原译: {orig_zh}\n  + 修正: {new_zh}"
+                )
+
+    review_output_path.parent.mkdir(parents=True, exist_ok=True)
+    review_output_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+    report_header = [
+        f"# AI Reviewer Audit Log",
+        f"# Source : {review_txt_path}",
+        f"# Output : {review_output_path}",
+        f"# Model  : {state.get('model')} (thinking={state.get('thinking_level')})",
+        f"# Total paragraphs reviewed: {state.get('total_paras', 0)} | Edits applied: {edits_applied}",
+        "",
+    ]
+    if not audit_entries:
+        report_header.append("（未发现需要修改的段落）")
+    review_report_path.parent.mkdir(parents=True, exist_ok=True)
+    review_report_path.write_text(
+        "\n\n".join(report_header + audit_entries) + "\n",
+        encoding="utf-8",
+    )
+
+    return {
+        "edits_applied": edits_applied,
+        "total_paras": state.get("total_paras", 0),
+        "review_output_path": str(review_output_path),
+        "review_report_path": str(review_report_path),
+        "failed_chunks": failed_chunks,
+        "prompt_tokens": total_in_tok,
+        "output_tokens": total_out_tok,
+        "thought_tokens": total_thought_tok,
+    }
+
+
+def _format_bilingual_ctx_lines(pairs: list[tuple[str, str]]) -> list[str]:
+    lines: list[str] = []
+    for jp, zh in pairs:
+        jp_s = jp.strip()
+        zh_s = zh.strip()
+        if not jp_s:
+            continue
+        if zh_s:
+            lines.append(f"JP: {jp_s}\nZH: {zh_s}")
+        else:
+            lines.append(jp_s)
+    return lines
+
+
+def _translate_local_chunk_with_fallback(
+    client: LocalLLMClient,
+    system_prompt: str,
+    glossary_in_system: bool,
+    glossary: list[tuple[str, str, str]],
+    ctx_lines: list[str],
+    chunk_texts: list[str],
+    ctx_header: str,
+) -> tuple[dict[int, str], tuple[int, int, int], list[str]]:
+    """Translate one chunk with targeted mini-retry for missing IDs and recursive bisect fallback."""
+    matched_terms: list[tuple[str, str, str]] = []
+    if not glossary_in_system and glossary:
+        haystack = "\n".join(ctx_lines + chunk_texts)
+        matched_terms = [(jp, zh, note) for jp, zh, note in glossary if jp in haystack][:300]
+
+    items_payload = [{"id": i, "jp": txt} for i, txt in enumerate(chunk_texts)]
+    items_block = (
+        "【待翻译正文 Items（请逐条翻译并按 id 原样返回）】\n"
+        + json.dumps(items_payload, ensure_ascii=False)
+    )
+    user_prompt, eff_max_tokens, _ = _fit_local_prompt_budget(
+        system_prompt=system_prompt,
+        matched_terms=matched_terms,
+        ctx_lines=ctx_lines,
+        items_block=items_block,
+        context_length=client.context_length,
+        max_tokens=client.max_tokens,
+        ctx_header=ctx_header,
+        thinking_on=client.thinking_enabled,
+    )
+
+    tot_in = 0
+    tot_out = 0
+    tot_reason = 0
+    call_err: Exception | None = None
+    id_to_zh: dict[int, str] = {}
+
+    try:
+        parsed, (pi, po, pr) = client.call_json(
+            system_prompt=system_prompt,
+            user_prompt=user_prompt,
+            json_schema=LOCAL_TRANSLATE_SCHEMA,
+            schema_name="novel_translations",
+            max_tokens=eff_max_tokens,
+        )
+        tot_in += pi
+        tot_out += po
+        tot_reason += pr
+        id_to_zh = _extract_translations_map(parsed)
+    except Exception as exc:
+        call_err = exc
+
+    if call_err is None:
+        missing = [
+            i for i, txt in enumerate(chunk_texts)
+            if txt.strip() and (i not in id_to_zh or not str(id_to_zh[i]).strip())
+        ]
+        # Empty/whitespace source lines can pass through untouched
+        for i, txt in enumerate(chunk_texts):
+            if not txt.strip() and i not in id_to_zh:
+                id_to_zh[i] = txt
+
+        if not missing:
+            return id_to_zh, (tot_in, tot_out, tot_reason), []
+
+        if len(missing) <= max(1, len(chunk_texts) // 2):
+            mini_payload = [{"id": i, "jp": chunk_texts[i]} for i in missing]
+            mini_block = (
+                "【待补全漏翻条目 Items（请仅翻译这些缺失 id 并按原 id 返回）】\n"
+                + json.dumps(mini_payload, ensure_ascii=False)
+            )
+            mini_prompt, mini_max_tok, _ = _fit_local_prompt_budget(
+                system_prompt=system_prompt,
+                matched_terms=matched_terms,
+                ctx_lines=ctx_lines,
+                items_block=mini_block,
+                context_length=client.context_length,
+                max_tokens=client.max_tokens,
+                ctx_header=ctx_header,
+                thinking_on=client.thinking_enabled,
+            )
+            try:
+                parsed2, (pi2, po2, pr2) = client.call_json(
+                    system_prompt=system_prompt,
+                    user_prompt=mini_prompt,
+                    json_schema=LOCAL_TRANSLATE_SCHEMA,
+                    schema_name="novel_translations",
+                    max_tokens=mini_max_tok,
+                )
+                tot_in += pi2
+                tot_out += po2
+                tot_reason += pr2
+                mini_map = _extract_translations_map(parsed2)
+                for idx_m in missing:
+                    if idx_m in mini_map and str(mini_map[idx_m]).strip():
+                        id_to_zh[idx_m] = mini_map[idx_m]
+            except Exception as exc2:
+                still_missing = [i for i in missing if i not in id_to_zh or not str(id_to_zh[i]).strip()]
+                return id_to_zh, (tot_in, tot_out, tot_reason), [
+                    f"mini-retry failed for ids {still_missing}: {exc2}"
+                ]
+
+            still_missing = [i for i in missing if i not in id_to_zh or not str(id_to_zh[i]).strip()]
+            if not still_missing:
+                return id_to_zh, (tot_in, tot_out, tot_reason), []
+            return id_to_zh, (tot_in, tot_out, tot_reason), [
+                f"missing ids after mini-retry: {still_missing}"
+            ]
+
+    # Bisect fallback when the whole chunk failed or >50% of IDs were lost
+    if len(chunk_texts) > 1:
+        mid = len(chunk_texts) // 2
+        left_texts = chunk_texts[:mid]
+        right_texts = chunk_texts[mid:]
+
+        left_map, (li, lo, lr), left_fails = _translate_local_chunk_with_fallback(
+            client=client,
+            system_prompt=system_prompt,
+            glossary_in_system=glossary_in_system,
+            glossary=glossary,
+            ctx_lines=ctx_lines,
+            chunk_texts=left_texts,
+            ctx_header=ctx_header,
+        )
+        right_ctx_lines = list(ctx_lines) + _format_bilingual_ctx_lines(
+            [(left_texts[i], left_map.get(i, "")) for i in range(len(left_texts))]
+        )
+        right_map, (ri, ro, rr), right_fails = _translate_local_chunk_with_fallback(
+            client=client,
+            system_prompt=system_prompt,
+            glossary_in_system=glossary_in_system,
+            glossary=glossary,
+            ctx_lines=right_ctx_lines,
+            chunk_texts=right_texts,
+            ctx_header=ctx_header,
+        )
+        merged: dict[int, str] = {}
+        merged.update(left_map)
+        for k, v in right_map.items():
+            merged[mid + k] = v
+        return (
+            merged,
+            (tot_in + li + ri, tot_out + lo + ro, tot_reason + lr + rr),
+            left_fails + right_fails,
+        )
+
+    reason = str(call_err) if call_err is not None else "missing translation for single-item chunk"
+    return id_to_zh, (tot_in, tot_out, tot_reason), [reason]
+
+
+def run_local_translate(
+    gt_input_dir: Path,
+    gt_output_dir: Path,
+    state_file: Path,
+    glossary: list[tuple[str, str, str]],
+    client: LocalLLMClient,
+    chunk_size: int = 20,
+    context_num: int = 5,
+    limit_files: int = 0,
+    force: bool = False,
+    workers: int = 1,
+    dry_run: bool = False,
+) -> dict:
+    """Translate gt_input/*.json synchronously/concurrently using a local OpenAI-compatible LLM."""
+    if not gt_input_dir.is_dir():
+        raise FileNotFoundError(f"gt_input directory not found: {gt_input_dir}")
+
+    json_files = sorted(
+        [p for p in gt_input_dir.iterdir() if p.is_file() and p.suffix.lower() == ".json"],
+        key=lambda p: natural_key(p.name),
+    )
+    if limit_files > 0:
+        json_files = json_files[:limit_files]
+
+    system_prompt, glossary_in_system = _build_local_system_with_glossary(
+        SYSTEM_INSTRUCTION, glossary, client.context_length
+    )
+    step = max(1, int(chunk_size or 20))
+    ctx_n = max(0, int(context_num))
+    is_parallel = int(workers or 1) > 1
+    ctx_header = (
+        "【前文参考 Context（仅供理解语境，勿输出）】"
+        if is_parallel
+        else "【前文双语参考 Context（仅供理解人称、语气与剧情，勿翻译或输出）】"
+    )
+
+    if dry_run:
+        skipped_files = 0
+        pending_files = 0
+        pending_paras = 0
+        total_chunks = 0
+        max_est_prompt_tok = 0
+        total_est_in_tok = 0
+        total_est_out_tok = 0
+        rolling_pairs: list[tuple[str, str]] = []
+        rolling_jp: list[str] = []
+
+        for jf in json_files:
+            in_items = json.loads(jf.read_text(encoding="utf-8"))
+            if not isinstance(in_items, list):
+                continue
+            texts = [extract_item_text(item) for item in in_items]
+            out_file = gt_output_dir / jf.name
+            if should_skip_output(in_items, out_file, force):
+                skipped_files += 1
+                if ctx_n > 0 and texts:
+                    if is_parallel:
+                        rolling_jp = (rolling_jp + texts)[-ctx_n:]
+                    else:
+                        out_items = json.loads(out_file.read_text(encoding="utf-8"))
+                        pairs = [(texts[i], extract_item_text(out_items[i])) for i in range(len(texts))]
+                        rolling_pairs = (rolling_pairs + pairs)[-ctx_n:]
+                continue
+
+            pending_files += 1
+            pending_paras += len(texts)
+            for start in range(0, len(texts), step):
+                chunk_texts = texts[start : start + step]
+                total_chunks += 1
+                ctx_lines = (
+                    [c.strip() for c in rolling_jp[-ctx_n:] if c.strip()]
+                    if is_parallel
+                    else _format_bilingual_ctx_lines(rolling_pairs[-ctx_n:])
+                ) if ctx_n > 0 else []
+                matched_terms = []
+                if not glossary_in_system and glossary:
+                    haystack = "\n".join(ctx_lines + chunk_texts)
+                    matched_terms = [(jp, zh, note) for jp, zh, note in glossary if jp in haystack][:300]
+                items_block = (
+                    "【待翻译正文 Items（请逐条翻译并按 id 原样返回）】\n"
+                    + json.dumps([{"id": i, "jp": txt} for i, txt in enumerate(chunk_texts)], ensure_ascii=False)
+                )
+                _, _, est_prompt_tok = _fit_local_prompt_budget(
+                    system_prompt=system_prompt,
+                    matched_terms=matched_terms,
+                    ctx_lines=ctx_lines,
+                    items_block=items_block,
+                    context_length=client.context_length,
+                    max_tokens=client.max_tokens,
+                    ctx_header=ctx_header,
+                    thinking_on=client.thinking_enabled,
+                )
+                max_est_prompt_tok = max(max_est_prompt_tok, est_prompt_tok)
+                total_est_in_tok += est_prompt_tok
+                total_est_out_tok += int(sum(_estimate_tokens(t) for t in chunk_texts) * 0.9)
+                if ctx_n > 0:
+                    if is_parallel:
+                        rolling_jp = (rolling_jp + chunk_texts)[-ctx_n:]
+                    else:
+                        rolling_pairs = (rolling_pairs + [(t, "") for t in chunk_texts])[-ctx_n:]
+
+        glossary_mode = (
+            f"full-system KV-cache ({len(glossary)} entries)"
+            if glossary_in_system
+            else f"per-chunk matched ({len(glossary)} total)"
+        )
+        print(
+            f"[LOCAL DRY-RUN] Requests: {total_chunks} chunks ({pending_files} files, "
+            f"{pending_paras} paragraphs, skipped {skipped_files} files)",
+            flush=True,
+        )
+        print(
+            f"[LOCAL DRY-RUN] Endpoint: {client.api_base} | Model: {client.model} | "
+            f"Context: {client.context_length:,} | Thinking: {client.thinking} | Workers: {workers}",
+            flush=True,
+        )
+        print(
+            f"[LOCAL DRY-RUN] Glossary mode: {glossary_mode} | "
+            f"Max est. prompt: ~{max_est_prompt_tok:,} / {client.context_length:,} tokens",
+            flush=True,
+        )
+        if max_est_prompt_tok > int(client.context_length * 0.85):
+            print(
+                f"[WARN] Max estimated prompt ({max_est_prompt_tok:,} tokens) exceeds 85% of context_length ({client.context_length:,}); "
+                "consider lowering --chunk-size or --context-num.",
+                flush=True,
+            )
+        print(
+            f"[LOCAL DRY-RUN] Est. tokens: ~{total_est_in_tok:,} in / ~{total_est_out_tok:,} out | "
+            "Est. cost: $0.00 (local LLM)",
+            flush=True,
+        )
+        print("[DONE] Local dry-run complete. No API call was made.", flush=True)
+        return {
+            "total_chunks": total_chunks,
+            "pending_files": pending_files,
+            "skipped_files": skipped_files,
+            "pending_paras": pending_paras,
+            "max_est_prompt_tokens": max_est_prompt_tok,
+        }
+
+    # Load resumable checkpoint if compatible
+    completed_chunks: dict[str, dict[str, str]] = {}
+    completed_files: list[str] = []
+    if not force and state_file.is_file():
+        try:
+            prev_state = json.loads(state_file.read_text(encoding="utf-8"))
+            if (
+                isinstance(prev_state, dict)
+                and prev_state.get("provider") == "local"
+                and prev_state.get("gt_input_dir") == str(gt_input_dir)
+                and prev_state.get("gt_output_dir") == str(gt_output_dir)
+            ):
+                raw_cc = prev_state.get("completed_chunks")
+                if isinstance(raw_cc, dict):
+                    completed_chunks = {
+                        str(k): {str(ik): str(iv) for ik, iv in v.items()}
+                        for k, v in raw_cc.items()
+                        if isinstance(v, dict)
+                    }
+                raw_cf = prev_state.get("completed_files")
+                if isinstance(raw_cf, list):
+                    completed_files = [str(x) for x in raw_cf]
+        except Exception:
+            completed_chunks = {}
+
+    def _save_state() -> None:
+        _atomic_write_json(
+            state_file,
+            {
+                "provider": "local",
+                "model": client.model,
+                "api_base": client.api_base,
+                "context_length": client.context_length,
+                "gt_input_dir": str(gt_input_dir),
+                "gt_output_dir": str(gt_output_dir),
+                "completed_chunks": completed_chunks,
+                "completed_files": completed_files,
+                "updated_at": time.time(),
+            },
+        )
+
+    gt_output_dir.mkdir(parents=True, exist_ok=True)
+    stop_requested = False
+    prev_sigint = None
+    sigbreak = getattr(signal, "SIGBREAK", None)
+    prev_sigbreak = None
+    in_main_thread = threading.current_thread() is threading.main_thread()
+
+    def _on_sigint(signum, frame):
+        nonlocal stop_requested
+        stop_requested = True
+        print("\n[LOCAL] Stop requested; saving checkpoint and stopping after active chunk(s)...", flush=True)
+
+    if in_main_thread:
+        prev_sigint = signal.getsignal(signal.SIGINT)
+        signal.signal(signal.SIGINT, _on_sigint)
+        if sigbreak is not None:
+            prev_sigbreak = signal.getsignal(sigbreak)
+            signal.signal(sigbreak, _on_sigint)
+
+    t_start = time.time()
+    written_files = 0
+    translated_paras = 0
+    fallback_paras = 0
+    skipped_files = 0
+    total_in_tok = 0
+    total_out_tok = 0
+    total_reason_tok = 0
+    failed_chunks: list[str] = []
+
+    try:
+        glossary_mode = (
+            f"full-system KV-cache ({len(glossary)} entries)"
+            if glossary_in_system
+            else f"per-chunk matched ({len(glossary)} total)"
+        )
+        print(
+            f"[LOCAL] Endpoint: {client.api_base} | Model: {client.model} | "
+            f"Context: {client.context_length:,} | Thinking: {client.thinking} | "
+            f"Workers: {workers} | Glossary: {glossary_mode}",
+            flush=True,
+        )
+        if completed_chunks:
+            print(f"[LOCAL] Resuming from checkpoint ({len(completed_chunks)} cached chunk(s)).", flush=True)
+
+        if not is_parallel:
+            # Prepare file list and count total chunks for ETA
+            file_work: list[tuple[Path, list[str], list[list[str]]]] = []
+            rolling_pairs: list[tuple[str, str]] = []
+            total_pending_chunks = 0
+
+            for jf in json_files:
+                in_items = json.loads(jf.read_text(encoding="utf-8"))
+                if not isinstance(in_items, list):
+                    continue
+                texts = [extract_item_text(item) for item in in_items]
+                out_file = gt_output_dir / jf.name
+                if should_skip_output(in_items, out_file, force):
+                    skipped_files += 1
+                    if ctx_n > 0 and texts:
+                        out_items = json.loads(out_file.read_text(encoding="utf-8"))
+                        pairs = [(texts[i], extract_item_text(out_items[i])) for i in range(len(texts))]
+                        rolling_pairs = (rolling_pairs + pairs)[-ctx_n:]
+                    continue
+                chunks = [texts[start : start + step] for start in range(0, len(texts), step)]
+                total_pending_chunks += len(chunks)
+                file_work.append((jf, texts, chunks))
+
+            if not file_work:
+                print(
+                    f"[DONE] Nothing to translate (skipped {skipped_files} already-translated files).",
+                    flush=True,
+                )
+                return {
+                    "written_files": 0,
+                    "skipped_files": skipped_files,
+                    "translated_paras": 0,
+                    "fallback_paras": 0,
+                    "failed_chunks": [],
+                    "prompt_tokens": 0,
+                    "output_tokens": 0,
+                    "thought_tokens": 0,
+                }
+
+            done_chunks = 0
+            executed_chunks = 0
+            run_out_tokens = 0
+            exec_elapsed = 0.0
+
+            for jf, texts, chunks in file_work:
+                if stop_requested:
+                    break
+                file_translations: list[str] = list(texts)
+                file_flags: list[bool] = [False] * len(texts)
+                offset = 0
+                file_completed = True
+                file_had_total_chunk_fail = False
+
+                for chunk_idx, chunk_texts in enumerate(chunks):
+                    if stop_requested:
+                        file_completed = False
+                        break
+                    key = f"{jf.name}::{chunk_idx}"
+                    if key in completed_chunks:
+                        id_to_zh = {int(k): str(v) for k, v in completed_chunks[key].items()}
+                        for rel_i, src_txt in enumerate(chunk_texts):
+                            zh_val = id_to_zh.get(rel_i)
+                            if zh_val is not None and (zh_val.strip() or not src_txt.strip()):
+                                file_translations[offset + rel_i] = zh_val
+                                file_flags[offset + rel_i] = True
+                            if ctx_n > 0:
+                                rolling_pairs.append((src_txt, zh_val if zh_val is not None else src_txt))
+                        if ctx_n > 0:
+                            rolling_pairs = rolling_pairs[-ctx_n:]
+                        done_chunks += 1
+                        offset += len(chunk_texts)
+                        continue
+
+                    ctx_lines = _format_bilingual_ctx_lines(rolling_pairs[-ctx_n:]) if ctx_n > 0 else []
+                    print(
+                        f"[LOCAL {done_chunks + 1}/{total_pending_chunks}] Sending {jf.name} "
+                        f"chunk {chunk_idx + 1}/{len(chunks)} ({len(chunk_texts)} paras)...",
+                        flush=True,
+                    )
+                    c_t0 = time.time()
+                    id_to_zh, (pi, po, pr), chunk_fails = _translate_local_chunk_with_fallback(
+                        client=client,
+                        system_prompt=system_prompt,
+                        glossary_in_system=glossary_in_system,
+                        glossary=glossary,
+                        ctx_lines=ctx_lines,
+                        chunk_texts=chunk_texts,
+                        ctx_header=ctx_header,
+                    )
+                    c_dt = max(0.01, time.time() - c_t0)
+                    total_in_tok += pi
+                    total_out_tok += po
+                    total_reason_tok += pr
+                    run_out_tokens += po
+                    exec_elapsed += c_dt
+                    executed_chunks += 1
+                    done_chunks += 1
+
+                    if chunk_fails:
+                        failed_chunks.extend(f"{key} ({cf})" for cf in chunk_fails)
+
+                    has_non_empty_src = any(t.strip() for t in chunk_texts)
+                    ok_cnt = 0
+                    for rel_i, src_txt in enumerate(chunk_texts):
+                        zh_val = id_to_zh.get(rel_i)
+                        if zh_val is not None and (zh_val.strip() or not src_txt.strip()):
+                            file_translations[offset + rel_i] = zh_val
+                            file_flags[offset + rel_i] = True
+                            ok_cnt += 1
+                        if ctx_n > 0:
+                            rolling_pairs.append((src_txt, zh_val if zh_val is not None else src_txt))
+                    if ctx_n > 0:
+                        rolling_pairs = rolling_pairs[-ctx_n:]
+
+                    if has_non_empty_src and ok_cnt == 0:
+                        file_had_total_chunk_fail = True
+                    else:
+                        completed_chunks[key] = {str(k): v for k, v in id_to_zh.items()}
+                        _save_state()
+
+                    tps = po / c_dt if po > 0 else 0.0
+                    avg_dt = exec_elapsed / max(1, executed_chunks)
+                    eta_s = int(avg_dt * max(0, total_pending_chunks - done_chunks))
+                    print(
+                        f"[LOCAL {done_chunks}/{total_pending_chunks}] {jf.name} chunk {chunk_idx + 1}/{len(chunks)} "
+                        f"({ok_cnt}/{len(chunk_texts)} paras) | {c_dt:.1f}s | tok: {pi}/{po} ({tps:.1f} tok/s) | ETA {eta_s}s",
+                        flush=True,
+                    )
+                    offset += len(chunk_texts)
+
+                if file_completed and not file_had_total_chunk_fail:
+                    out_arr = [{"message": txt} for txt in file_translations]
+                    _atomic_write_json(gt_output_dir / jf.name, out_arr)
+                    written_files += 1
+                    t_cnt = sum(1 for f in file_flags if f)
+                    translated_paras += t_cnt
+                    fallback_paras += len(out_arr) - t_cnt
+                    prefix = f"{jf.name}::"
+                    for ck in [k for k in completed_chunks if k.startswith(prefix)]:
+                        completed_chunks.pop(ck, None)
+                    if jf.name not in completed_files:
+                        completed_files.append(jf.name)
+                    _save_state()
+                elif file_had_total_chunk_fail:
+                    _save_state()
+                    print(
+                        f"[WARN] Skipped writing {jf.name} to gt_output because at least one chunk failed completely; "
+                        "succeeded chunks are checkpointed for retry.",
+                        file=sys.stderr,
+                        flush=True,
+                    )
+        else:
+            # Concurrent path: pre-build pending tasks using Japanese-only rolling context
+            rolling_jp: list[str] = []
+            file_meta: dict[str, dict] = {}
+            tasks: list[dict] = []
+
+            for jf in json_files:
+                in_items = json.loads(jf.read_text(encoding="utf-8"))
+                if not isinstance(in_items, list):
+                    continue
+                texts = [extract_item_text(item) for item in in_items]
+                out_file = gt_output_dir / jf.name
+                if should_skip_output(in_items, out_file, force):
+                    skipped_files += 1
+                    if ctx_n > 0 and texts:
+                        rolling_jp = (rolling_jp + texts)[-ctx_n:]
+                    continue
+
+                chunks = [texts[start : start + step] for start in range(0, len(texts), step)]
+                file_meta[jf.name] = {
+                    "texts": texts,
+                    "num_chunks": len(chunks),
+                    "chunk_results": {},
+                }
+                for chunk_idx, chunk_texts in enumerate(chunks):
+                    key = f"{jf.name}::{chunk_idx}"
+                    ctx_lines = [c.strip() for c in rolling_jp[-ctx_n:] if c.strip()] if ctx_n > 0 else []
+                    if key in completed_chunks:
+                        file_meta[jf.name]["chunk_results"][chunk_idx] = {
+                            int(k): str(v) for k, v in completed_chunks[key].items()
+                        }
+                    else:
+                        tasks.append({
+                            "key": key,
+                            "fname": jf.name,
+                            "chunk_idx": chunk_idx,
+                            "num_chunks": len(chunks),
+                            "chunk_texts": chunk_texts,
+                            "ctx_lines": ctx_lines,
+                        })
+                    if ctx_n > 0:
+                        rolling_jp = (rolling_jp + chunk_texts)[-ctx_n:]
+
+            if not file_meta:
+                print(
+                    f"[DONE] Nothing to translate (skipped {skipped_files} already-translated files).",
+                    flush=True,
+                )
+                return {
+                    "written_files": 0,
+                    "skipped_files": skipped_files,
+                    "translated_paras": 0,
+                    "fallback_paras": 0,
+                    "failed_chunks": [],
+                    "prompt_tokens": 0,
+                    "output_tokens": 0,
+                    "thought_tokens": 0,
+                }
+
+            state_lock = threading.Lock()
+
+            def _flush_if_file_ready(fname: str) -> None:
+                nonlocal written_files, translated_paras, fallback_paras
+                fm = file_meta[fname]
+                if len(fm["chunk_results"]) < fm["num_chunks"]:
+                    return
+                texts = fm["texts"]
+                out_arr: list[dict] = []
+                t_cnt = 0
+                offset = 0
+                for c_idx in range(fm["num_chunks"]):
+                    c_len = min(step, len(texts) - offset)
+                    cmap = fm["chunk_results"].get(c_idx) or {}
+                    for rel_i in range(c_len):
+                        src_txt = texts[offset + rel_i]
+                        zh_val = cmap.get(rel_i)
+                        if zh_val is not None and (zh_val.strip() or not src_txt.strip()):
+                            out_arr.append({"message": zh_val})
+                            t_cnt += 1
+                        else:
+                            out_arr.append({"message": src_txt})
+                    offset += c_len
+                _atomic_write_json(gt_output_dir / fname, out_arr)
+                written_files += 1
+                translated_paras += t_cnt
+                fallback_paras += len(out_arr) - t_cnt
+                prefix = f"{fname}::"
+                for ck in [k for k in completed_chunks if k.startswith(prefix)]:
+                    completed_chunks.pop(ck, None)
+                if fname not in completed_files:
+                    completed_files.append(fname)
+                _save_state()
+
+            # Flush any files whose chunks were already 100% cached
+            for fname in sorted(file_meta.keys(), key=natural_key):
+                _flush_if_file_ready(fname)
+
+            total_tasks = len(tasks)
+            if total_tasks > 0:
+                def _run_one(task: dict):
+                    print(
+                        f"[LOCAL] Sending {task['fname']} chunk {task['chunk_idx'] + 1}/{task['num_chunks']} "
+                        f"({len(task['chunk_texts'])} paras)...",
+                        flush=True,
+                    )
+                    t0 = time.time()
+                    id_to_zh, toks, cfails = _translate_local_chunk_with_fallback(
+                        client=client,
+                        system_prompt=system_prompt,
+                        glossary_in_system=glossary_in_system,
+                        glossary=glossary,
+                        ctx_lines=task["ctx_lines"],
+                        chunk_texts=task["chunk_texts"],
+                        ctx_header=ctx_header,
+                    )
+                    return task, id_to_zh, toks, cfails, max(0.01, time.time() - t0)
+
+                done_cnt = 0
+                with ThreadPoolExecutor(max_workers=int(workers)) as pool:
+                    fut_map = {pool.submit(_run_one, tsk): tsk for tsk in tasks}
+                    for fut in as_completed(fut_map):
+                        if stop_requested:
+                            for pending_fut in fut_map:
+                                pending_fut.cancel()
+                            break
+                        task, id_to_zh, (pi, po, pr), cfails, c_dt = fut.result()
+                        with state_lock:
+                            done_cnt += 1
+                            total_in_tok += pi
+                            total_out_tok += po
+                            total_reason_tok += pr
+                            if cfails:
+                                failed_chunks.extend(f"{task['key']} ({cf})" for cf in cfails)
+                            has_non_empty_src = any(t.strip() for t in task["chunk_texts"])
+                            ok_cnt = sum(
+                                1 for rel_i, src_txt in enumerate(task["chunk_texts"])
+                                if rel_i in id_to_zh and (str(id_to_zh[rel_i]).strip() or not src_txt.strip())
+                            )
+                            if not (has_non_empty_src and ok_cnt == 0):
+                                file_meta[task["fname"]]["chunk_results"][task["chunk_idx"]] = id_to_zh
+                                completed_chunks[task["key"]] = {str(k): v for k, v in id_to_zh.items()}
+                            _save_state()
+                            _flush_if_file_ready(task["fname"])
+                            tps = po / c_dt if po > 0 else 0.0
+                            print(
+                                f"[LOCAL {done_cnt}/{total_tasks}] {task['fname']} chunk "
+                                f"{task['chunk_idx'] + 1}/{task['num_chunks']} | {c_dt:.1f}s | tok: {pi}/{po} ({tps:.1f} tok/s)",
+                                flush=True,
+                            )
+    finally:
+        if in_main_thread and prev_sigint is not None:
+            signal.signal(signal.SIGINT, prev_sigint)
+        if in_main_thread and sigbreak is not None and prev_sigbreak is not None:
+            signal.signal(sigbreak, prev_sigbreak)
+
+    elapsed = max(0.01, time.time() - t_start)
+    avg_tps = total_out_tok / elapsed if total_out_tok > 0 else 0.0
+    if stop_requested:
+        print(
+            f"[STOPPED] Checkpoint saved to {state_file} ({len(completed_chunks)} pending chunk(s) cached). "
+            f"Written {written_files} complete file(s).",
+            flush=True,
+        )
+    else:
+        print(
+            f"[DONE] Wrote {written_files} files to {gt_output_dir} (skipped={skipped_files}) | "
+            f"translated={translated_paras}, fallback={fallback_paras}",
+            flush=True,
+        )
+    if total_in_tok or total_out_tok:
+        print(
+            f"[USAGE] prompt={total_in_tok:,}, output={total_out_tok:,}, reasoning={total_reason_tok:,} | "
+            f"elapsed={elapsed:.1f}s ({avg_tps:.1f} tok/s)",
+            flush=True,
+        )
+    if failed_chunks:
+        print(f"[WARN] {len(failed_chunks)} chunk(s) had fallback/errors:", file=sys.stderr)
+        for fc in failed_chunks[:20]:
+            print(f"  - {fc}", file=sys.stderr)
+
+    return {
+        "written_files": written_files,
+        "skipped_files": skipped_files,
+        "translated_paras": translated_paras,
+        "fallback_paras": fallback_paras,
+        "failed_chunks": failed_chunks,
+        "prompt_tokens": total_in_tok,
+        "output_tokens": total_out_tok,
+        "thought_tokens": total_reason_tok,
+        "stopped": stop_requested,
+    }
+
+
+def run_local_review(
+    review_txt_path: Path,
+    review_output_path: Path,
+    review_report_path: Path,
+    state_file: Path,
+    glossary: list[tuple[str, str, str]],
+    client: LocalLLMClient,
+    chunk_size: int = 40,
+    context_num: int = 5,
+    workers: int = 1,
+    dry_run: bool = False,
+) -> dict:
+    """AI-review translated Chinese TXT synchronously/concurrently via a local OpenAI-compatible LLM."""
+    if not review_txt_path.is_file():
+        raise FileNotFoundError(f"Review TXT not found: {review_txt_path}")
+
+    jp_map = _load_bilingual_jp_map(review_txt_path)
+    raw_lines = review_txt_path.read_text(encoding="utf-8", errors="replace").splitlines()
+    illust_re = re.compile(r"^【插画[：:].+?】$")
+
+    items_to_review: list[dict] = []
+    for lineno, raw_line in enumerate(raw_lines, start=1):
+        stripped = raw_line.strip()
+        if not stripped or illust_re.match(stripped):
+            continue
+        indent_len = len(raw_line) - len(raw_line.lstrip("\u3000 \t"))
+        indent = raw_line[:indent_len]
+        matched_jp = jp_map.get(stripped, "")
+        items_to_review.append({
+            "lineno": lineno,
+            "indent": indent,
+            "orig_zh": stripped,
+            "jp": matched_jp,
+        })
+
+    if not items_to_review:
+        print("[DONE] No paragraphs found to review.", flush=True)
+        return {"edits_applied": 0, "total_paras": 0, "failed_chunks": []}
+
+    system_prompt, glossary_in_system = _build_local_system_with_glossary(
+        REVIEW_SYSTEM_INSTRUCTION, glossary, client.context_length
+    )
+    step = max(1, int(chunk_size or 40))
+    ctx_n = max(0, int(context_num))
+    ctx_header = "【前文中文参考 Context（仅供理解语境，勿修改）】"
+    bilingual_matched = sum(1 for it in items_to_review if it["jp"])
+
+    chunk_specs: list[dict] = []
+    rolling_ctx: list[str] = []
+    max_est_prompt_tok = 0
+    total_est_in_tok = 0
+
+    for chunk_idx, start in enumerate(range(0, len(items_to_review), step)):
+        chunk_items = items_to_review[start : start + step]
+        ctx_slice = rolling_ctx[-ctx_n:] if ctx_n > 0 else []
+        matched_terms = []
+        if not glossary_in_system and glossary:
+            haystack = "\n".join(
+                ctx_slice + [it["orig_zh"] for it in chunk_items] + [it["jp"] for it in chunk_items if it["jp"]]
+            )
+            matched_terms = [(jp, zh, note) for jp, zh, note in glossary if jp in haystack or zh in haystack][:300]
+
+        payload_items = []
+        for rel_id, it in enumerate(chunk_items):
+            obj: dict = {"id": rel_id, "zh": it["orig_zh"]}
+            if it["jp"]:
+                obj["jp"] = it["jp"]
+            payload_items.append(obj)
+
+        items_block = (
+            "【待审校段落 Items（仅返回需要修正的 id 与修正后 zh）】\n"
+            + json.dumps(payload_items, ensure_ascii=False)
+        )
+        user_prompt, eff_max_tokens, est_prompt_tok = _fit_local_prompt_budget(
+            system_prompt=system_prompt,
+            matched_terms=matched_terms,
+            ctx_lines=ctx_slice,
+            items_block=items_block,
+            context_length=client.context_length,
+            max_tokens=client.max_tokens,
+            ctx_header=ctx_header,
+            thinking_on=client.thinking_enabled,
+        )
+        max_est_prompt_tok = max(max_est_prompt_tok, est_prompt_tok)
+        total_est_in_tok += est_prompt_tok
+        chunk_specs.append({
+            "key": f"review::{chunk_idx}",
+            "chunk_idx": chunk_idx,
+            "items": chunk_items,
+            "user_prompt": user_prompt,
+            "max_tokens": eff_max_tokens,
+            "est_prompt_tok": est_prompt_tok,
+        })
+        if ctx_n > 0:
+            rolling_ctx = (rolling_ctx + [it["orig_zh"] for it in chunk_items])[-ctx_n:]
+
+    if dry_run:
+        est_sparse_out = int(len(items_to_review) * 8)
+        print(
+            f"[LOCAL REVIEW DRY-RUN] Prepared {len(chunk_specs)} requests "
+            f"({len(items_to_review)} paragraphs, bilingual JP matched: {bilingual_matched})",
+            flush=True,
+        )
+        print(
+            f"[LOCAL REVIEW DRY-RUN] Output -> {review_output_path} | Audit -> {review_report_path}",
+            flush=True,
+        )
+        print(
+            f"[LOCAL REVIEW DRY-RUN] Endpoint: {client.api_base} | Model: {client.model} | "
+            f"Context: {client.context_length:,} | Max est. prompt: ~{max_est_prompt_tok:,}",
+            flush=True,
+        )
+        print(
+            f"[LOCAL REVIEW DRY-RUN] Est. tokens: ~{total_est_in_tok:,} in / ~{est_sparse_out:,} sparse out | "
+            "Est. cost: $0.00 (local LLM)",
+            flush=True,
+        )
+        print("[DONE] Local review dry-run complete. No API call was made.", flush=True)
+        return {
+            "total_requests": len(chunk_specs),
+            "total_paras": len(items_to_review),
+            "bilingual_matched": bilingual_matched,
+            "max_est_prompt_tokens": max_est_prompt_tok,
+        }
+
+    completed_chunks: dict[str, list[dict]] = {}
+    if state_file.is_file():
+        try:
+            prev = json.loads(state_file.read_text(encoding="utf-8"))
+            if (
+                isinstance(prev, dict)
+                and prev.get("kind") == "local_review"
+                and prev.get("review_txt_path") == str(review_txt_path)
+            ):
+                raw_cc = prev.get("completed_chunks")
+                if isinstance(raw_cc, dict):
+                    completed_chunks = {
+                        str(k): list(v) for k, v in raw_cc.items() if isinstance(v, list)
+                    }
+        except Exception:
+            completed_chunks = {}
+
+    def _save_review_state() -> None:
+        _atomic_write_json(
+            state_file,
+            {
+                "kind": "local_review",
+                "provider": "local",
+                "model": client.model,
+                "api_base": client.api_base,
+                "review_txt_path": str(review_txt_path),
+                "review_output_path": str(review_output_path),
+                "review_report_path": str(review_report_path),
+                "completed_chunks": completed_chunks,
+                "updated_at": time.time(),
+            },
+        )
+
+    stop_requested = False
+    prev_sigint = None
+    sigbreak = getattr(signal, "SIGBREAK", None)
+    prev_sigbreak = None
+    in_main_thread = threading.current_thread() is threading.main_thread()
+
+    def _on_sigint(signum, frame):
+        nonlocal stop_requested
+        stop_requested = True
+        print("\n[LOCAL REVIEW] Stop requested; saving checkpoint...", flush=True)
+
+    if in_main_thread:
+        prev_sigint = signal.getsignal(signal.SIGINT)
+        signal.signal(signal.SIGINT, _on_sigint)
+        if sigbreak is not None:
+            prev_sigbreak = signal.getsignal(sigbreak)
+            signal.signal(sigbreak, _on_sigint)
+
+    total_in_tok = 0
+    total_out_tok = 0
+    total_reason_tok = 0
+    failed_chunks: list[str] = []
+    t_start = time.time()
+
+    def _run_review_chunk(spec: dict):
+        t0 = time.time()
+        parsed, toks = client.call_json(
+            system_prompt=system_prompt,
+            user_prompt=spec["user_prompt"],
+            json_schema=LOCAL_REVIEW_SCHEMA,
+            schema_name="review_edits",
+            temperature=0.2,
+            max_tokens=spec["max_tokens"],
+        )
+        edits = parsed.get("edits") if isinstance(parsed, dict) else parsed
+        if not isinstance(edits, list):
+            raise ValueError("Expected 'edits' list in response JSON")
+        return spec, edits, toks, max(0.01, time.time() - t0)
+
+    try:
+        glossary_mode = (
+            f"full-system KV-cache ({len(glossary)} entries)"
+            if glossary_in_system
+            else f"per-chunk matched ({len(glossary)} total)"
+        )
+        print(
+            f"[LOCAL REVIEW] Endpoint: {client.api_base} | Model: {client.model} | "
+            f"Context: {client.context_length:,} | Thinking: {client.thinking} | "
+            f"Workers: {workers} | Glossary: {glossary_mode} | "
+            f"Requests: {len(chunk_specs)} ({len(items_to_review)} paras, bilingual JP matched: {bilingual_matched})",
+            flush=True,
+        )
+        pending_specs = [s for s in chunk_specs if s["key"] not in completed_chunks]
+        if completed_chunks:
+            print(
+                f"[LOCAL REVIEW] Resuming from checkpoint ({len(completed_chunks)}/{len(chunk_specs)} chunk(s) cached).",
+                flush=True,
+            )
+
+        if int(workers or 1) <= 1:
+            for idx_p, spec in enumerate(pending_specs, start=1):
+                if stop_requested:
+                    break
+                print(
+                    f"[LOCAL REVIEW {idx_p}/{len(pending_specs)}] Sending {spec['key']} "
+                    f"({len(spec['items'])} paras, ~{spec['est_prompt_tok']:,} est. prompt tok)...",
+                    flush=True,
+                )
+                try:
+                    _, edits, (pi, po, pr), c_dt = _run_review_chunk(spec)
+                    total_in_tok += pi
+                    total_out_tok += po
+                    total_reason_tok += pr
+                    completed_chunks[spec["key"]] = edits
+                    _save_review_state()
+                    print(
+                        f"[LOCAL REVIEW {idx_p}/{len(pending_specs)}] {spec['key']} "
+                        f"({len(edits)} edit(s)) | {c_dt:.1f}s | tok: {pi}/{po}",
+                        flush=True,
+                    )
+                except Exception as exc:
+                    print(f"[WARN] {spec['key']} failed: {exc}", file=sys.stderr, flush=True)
+                    failed_chunks.append(f"{spec['key']} ({exc})")
+        else:
+            state_lock = threading.Lock()
+            done_cnt = 0
+
+            def _run_review_chunk_logged(spec: dict):
+                print(
+                    f"[LOCAL REVIEW] Sending {spec['key']} "
+                    f"({len(spec['items'])} paras, ~{spec['est_prompt_tok']:,} est. prompt tok)...",
+                    flush=True,
+                )
+                return _run_review_chunk(spec)
+
+            with ThreadPoolExecutor(max_workers=int(workers)) as pool:
+                fut_map = {pool.submit(_run_review_chunk_logged, s): s for s in pending_specs}
+                for fut in as_completed(fut_map):
+                    if stop_requested:
+                        for pf in fut_map:
+                            pf.cancel()
+                        break
+                    spec_orig = fut_map[fut]
+                    try:
+                        spec, edits, (pi, po, pr), c_dt = fut.result()
+                        with state_lock:
+                            done_cnt += 1
+                            total_in_tok += pi
+                            total_out_tok += po
+                            total_reason_tok += pr
+                            completed_chunks[spec["key"]] = edits
+                            _save_review_state()
+                            print(
+                                f"[LOCAL REVIEW {done_cnt}/{len(pending_specs)}] {spec['key']} "
+                                f"({len(edits)} edit(s)) | {c_dt:.1f}s | tok: {pi}/{po}",
+                                flush=True,
+                            )
+                    except Exception as exc:
+                        with state_lock:
+                            print(f"[WARN] {spec_orig['key']} failed: {exc}", file=sys.stderr, flush=True)
+                            failed_chunks.append(f"{spec_orig['key']} ({exc})")
+    finally:
+        if in_main_thread and prev_sigint is not None:
+            signal.signal(signal.SIGINT, prev_sigint)
+        if in_main_thread and sigbreak is not None and prev_sigbreak is not None:
+            signal.signal(sigbreak, prev_sigbreak)
+
+    if stop_requested and len(completed_chunks) < len(chunk_specs):
+        print(
+            f"[STOPPED] Review checkpoint saved ({len(completed_chunks)}/{len(chunk_specs)} chunk(s)) to {state_file}.",
+            flush=True,
+        )
+        return {
+            "edits_applied": 0,
+            "total_paras": len(items_to_review),
+            "stopped": True,
+            "failed_chunks": failed_chunks,
+        }
+
+    # Apply edits onto TXT lines (matching assemble_review_responses_jsonl)
+    lines = list(raw_lines)
+    audit_entries: list[str] = []
+    edits_applied = 0
+    for spec in chunk_specs:
+        citems = spec["items"]
+        edits = completed_chunks.get(spec["key"]) or []
+        for edit in edits:
+            if not isinstance(edit, dict) or "id" not in edit or "zh" not in edit:
+                continue
+            try:
+                rel_id = int(edit["id"])
+            except (TypeError, ValueError):
+                continue
+            if rel_id < 0 or rel_id >= len(citems):
+                continue
+            item = citems[rel_id]
+            orig_zh = item["orig_zh"]
+            new_zh = str(edit["zh"]).replace("\r", "").replace("\n", " ").strip()
+            reason = str(edit.get("reason") or "润色/修正").strip()
+            if not new_zh or new_zh == orig_zh:
+                continue
+            m_hd = re.match(r"^(#{1,3}\s+)", orig_zh)
+            if m_hd and not re.match(r"^#{1,3}\s+", new_zh):
+                new_zh = m_hd.group(1) + new_zh
+            lineno = int(item["lineno"])
+            if 1 <= lineno <= len(lines):
+                lines[lineno - 1] = f"{item['indent']}{new_zh}"
+                edits_applied += 1
+                audit_entries.append(
+                    f"[L{lineno}] ({reason})\n  - 原译: {orig_zh}\n  + 修正: {new_zh}"
+                )
+
+    review_output_path.parent.mkdir(parents=True, exist_ok=True)
+    review_output_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+    report_header = [
+        "# AI Reviewer Audit Log",
+        f"# Source : {review_txt_path}",
+        f"# Output : {review_output_path}",
+        f"# Model  : local:{client.model} (ctx={client.context_length}, thinking={client.thinking})",
+        f"# Total paragraphs reviewed: {len(items_to_review)} | Edits applied: {edits_applied}",
+        "",
+    ]
+    if not audit_entries:
+        report_header.append("（未发现需要修改的段落）")
+    review_report_path.parent.mkdir(parents=True, exist_ok=True)
+    review_report_path.write_text(
+        "\n\n".join(report_header + audit_entries) + "\n",
+        encoding="utf-8",
+    )
+
+    elapsed = max(0.01, time.time() - t_start)
+    print(
+        f"[DONE] Review complete: {edits_applied} edits applied across {len(items_to_review)} paragraphs.\n"
+        f"[DONE] Reviewed TXT: {review_output_path}\n"
+        f"[DONE] Audit Log   : {review_report_path}",
+        flush=True,
+    )
+    if total_in_tok or total_out_tok:
+        print(
+            f"[USAGE] prompt={total_in_tok:,}, output={total_out_tok:,}, reasoning={total_reason_tok:,} | elapsed={elapsed:.1f}s",
+            flush=True,
+        )
+    if failed_chunks:
+        print(f"[WARN] {len(failed_chunks)} review chunk(s) failed:", file=sys.stderr)
+        for fc in failed_chunks[:20]:
+            print(f"  - {fc}", file=sys.stderr)
+
+    return {
+        "edits_applied": edits_applied,
+        "total_paras": len(items_to_review),
+        "review_output_path": str(review_output_path),
+        "review_report_path": str(review_report_path),
+        "failed_chunks": failed_chunks,
+        "prompt_tokens": total_in_tok,
+        "output_tokens": total_out_tok,
+        "thought_tokens": total_reason_tok,
+    }
+
+
+def main():
+    parser = argparse.ArgumentParser(
+        description="Translate, extract glossary, or AI-review novel text via Gemini Batch API or local OpenAI-compatible LLM."
+    )
+    parser.add_argument(
+        "--mode",
+        choices=[
+            "dry-run", "submit", "status", "run", "gendic",
+            "review-dry-run", "review-submit", "review-status", "review-run",
+        ],
+        default="run",
+    )
+    parser.add_argument("--provider", choices=["gemini", "local"], default="gemini")
+    parser.add_argument("--gt-input-dir", default="galtransl_project/gt_input")
+    parser.add_argument("--gt-output-dir", default="galtransl_project/gt_output")
+    parser.add_argument("--dict-file", default="")
+    parser.add_argument("--jp-txt", default="")
+    parser.add_argument("--review-txt", default="")
+    parser.add_argument("--review-output", default="")
+    parser.add_argument("--review-report", default="work/review_audit.log")
+    parser.add_argument("--state-file", default="work/batch_state.json")
+    parser.add_argument("--model", default="gemini-4-helium")
+    parser.add_argument("--thinking-level", default="low")
+    parser.add_argument("--chunk-size", type=int, default=20)
+    parser.add_argument("--context-num", type=int, default=5)
+    parser.add_argument("--limit-files", type=int, default=0)
+    parser.add_argument("--poll-interval", type=int, default=20)
+    parser.add_argument("--gendic-workers", type=int, default=4)
+    parser.add_argument("--gendic-chunk-chars", type=int, default=0)
+    parser.add_argument("--batch-name", default="")
+    parser.add_argument("--force", action="store_true")
+    parser.add_argument("--api-key", default="")
+    parser.add_argument("--local-api-base", default="http://127.0.0.1:8080/v1")
+    parser.add_argument("--local-api-key", default="")
+    parser.add_argument("--local-context-length", type=int, default=100000)
+    parser.add_argument("--local-max-tokens", type=int, default=16384)
+    parser.add_argument("--local-thinking", choices=list(LOCAL_THINKING_CHOICES), default="off")
+    parser.add_argument("--local-temperature", type=float, default=0.3)
+    parser.add_argument("--local-presence-penalty", type=float, default=0.15)
+    parser.add_argument("--local-workers", type=int, default=1)
+    parser.add_argument("--local-timeout", type=int, default=600)
+    args = parser.parse_args()
+
+    state_file = Path(args.state_file)
+    state_dir = state_file.parent
+    state_dir.mkdir(parents=True, exist_ok=True)
+    is_review_mode = args.mode.startswith("review-")
+    jsonl_path = state_dir / ("review_requests.jsonl" if is_review_mode else "batch_requests.jsonl")
+    responses_path = state_dir / ("review_responses.jsonl" if is_review_mode else "batch_responses.jsonl")
+
+    if args.provider == "local":
+        if args.mode in ("submit", "status", "review-submit", "review-status"):
+            print(
+                f"[ERROR] Mode '--mode {args.mode}' is only supported for Gemini async Batch API; "
+                "use 'run', 'dry-run', 'gendic', 'review-run', or 'review-dry-run' with --provider local.",
+                file=sys.stderr,
+            )
+            sys.exit(1)
+
+        local_model = args.model.strip()
+        if not local_model or local_model in ("gemini-4-helium", "gemini-4-hydrogen"):
+            local_model = "qwen4-35b-a3b"
+        local_key = (args.local_api_key or os.environ.get("LOCAL_LLM_API_KEY") or "").strip()
+        local_client = LocalLLMClient(
+            api_base=args.local_api_base,
+            model=local_model,
+            api_key=local_key,
+            context_length=args.local_context_length,
+            max_tokens=args.local_max_tokens,
+            thinking=args.local_thinking,
+            temperature=args.local_temperature,
+            presence_penalty=args.local_presence_penalty,
+            timeout=args.local_timeout,
+        )
+
+        if args.mode == "gendic":
+            gt_in_dir = Path(args.gt_input_dir)
+            dict_path = Path(args.dict_file) if args.dict_file else (gt_in_dir.parent / "项目GPT字典.txt")
+            jp_txt_path = Path(args.jp_txt) if args.jp_txt else None
+            run_gendic(
+                jp_txt_path=jp_txt_path,
+                gt_input_dir=gt_in_dir,
+                dict_path=dict_path,
+                model=local_model,
+                thinking_level=args.local_thinking,
+                api_key="",
+                force=args.force,
+                chunk_chars=args.gendic_chunk_chars,
+                workers=max(1, args.local_workers),
+                local_client=local_client,
+            )
+            return
+
+        if args.mode in ("review-dry-run", "review-run"):
+            if not args.review_txt.strip():
+                print("[ERROR] --review-txt is required for review mode.", file=sys.stderr)
+                sys.exit(1)
+            review_txt_path = Path(args.review_txt.strip())
+            raw_rev_out = args.review_output.strip()
+            if not raw_rev_out or raw_rev_out.lower() == "auto":
+                review_output_path = review_txt_path.with_name(f"{review_txt_path.stem}_reviewed.txt")
+            else:
+                review_output_path = Path(raw_rev_out)
+            review_report_path = Path(args.review_report.strip() or "work/review_audit.log")
+            dict_path = Path(args.dict_file) if args.dict_file else None
+            glossary = load_glossary(dict_path)
+            print(f"[LOCAL REVIEW] Loaded {len(glossary)} glossary entries from: {dict_path or '(none)'}", flush=True)
+            run_local_review(
+                review_txt_path=review_txt_path,
+                review_output_path=review_output_path,
+                review_report_path=review_report_path,
+                state_file=state_file,
+                glossary=glossary,
+                client=local_client,
+                chunk_size=args.chunk_size,
+                context_num=args.context_num,
+                workers=args.local_workers,
+                dry_run=(args.mode == "review-dry-run"),
+            )
+            return
+
+        gt_in_dir = Path(args.gt_input_dir)
+        gt_out_dir = Path(args.gt_output_dir)
+        dict_path = Path(args.dict_file) if args.dict_file else None
+        glossary = load_glossary(dict_path)
+        print(f"[LOCAL] Loaded {len(glossary)} glossary entries from: {dict_path or '(none)'}", flush=True)
+        run_local_translate(
+            gt_input_dir=gt_in_dir,
+            gt_output_dir=gt_out_dir,
+            state_file=state_file,
+            glossary=glossary,
+            client=local_client,
+            chunk_size=args.chunk_size,
+            context_num=args.context_num,
+            limit_files=args.limit_files,
+            force=args.force,
+            workers=args.local_workers,
+            dry_run=(args.mode == "dry-run"),
+        )
+        return
+
+    api_key = (args.api_key or os.environ.get("GEMINI_API_KEY") or "").strip()
+
+    def _require_key() -> str:
+        if not api_key:
+            print("[ERROR] GEMINI_API_KEY is not set. Provide it in the GUI field or environment.", file=sys.stderr)
+            sys.exit(1)
+        return api_key
+
+    if args.mode == "gendic":
+        key = _require_key()
+        gt_in_dir = Path(args.gt_input_dir)
+        dict_path = Path(args.dict_file) if args.dict_file else (gt_in_dir.parent / "项目GPT字典.txt")
+        jp_txt_path = Path(args.jp_txt) if args.jp_txt else None
+        run_gendic(
+            jp_txt_path=jp_txt_path,
+            gt_input_dir=gt_in_dir,
+            dict_path=dict_path,
+            model=args.model.strip(),
+            thinking_level=args.thinking_level.strip(),
+            api_key=key,
+            force=args.force,
+            chunk_chars=args.gendic_chunk_chars,
+            workers=args.gendic_workers,
+        )
+        return
+
+    if args.mode in ("review-dry-run", "review-submit", "review-run"):
+        if not args.review_txt.strip():
+            print("[ERROR] --review-txt is required for review mode.", file=sys.stderr)
+            sys.exit(1)
+        review_txt_path = Path(args.review_txt.strip())
+        raw_rev_out = args.review_output.strip()
+        if not raw_rev_out or raw_rev_out.lower() == "auto":
+            review_output_path = review_txt_path.with_name(f"{review_txt_path.stem}_reviewed.txt")
+        else:
+            review_output_path = Path(raw_rev_out)
+        review_report_path = Path(args.review_report.strip() or "work/review_audit.log")
+        dict_path = Path(args.dict_file) if args.dict_file else None
+        glossary = load_glossary(dict_path)
+        print(f"[REVIEW] Loaded {len(glossary)} glossary entries from: {dict_path or '(none)'}", flush=True)
+
+        requests, meta = build_review_batch_requests(
+            review_txt_path=review_txt_path,
+            review_output_path=review_output_path,
+            review_report_path=review_report_path,
+            glossary=glossary,
+            model=args.model.strip(),
+            thinking_level=args.thinking_level.strip(),
+            chunk_size=args.chunk_size,
+            context_num=args.context_num,
+        )
+        if not requests:
+            print("[DONE] No paragraphs found to review.", flush=True)
+            return
+
+        with jsonl_path.open("w", encoding="utf-8") as f:
+            for req in requests:
+                f.write(json.dumps(req, ensure_ascii=False) + "\n")
+
+        est = estimate_cost(jsonl_path, meta["total_paras"], args.model.strip())
+        # Sparse review outputs only modified lines (typically ~10-20% of full text)
+        est_sparse_out = int(meta["total_paras"] * 8)
+        est_sparse_usd = (est["est_input_tokens"] / 1_000_000) * est["in_rate"] + (est_sparse_out / 1_000_000) * est["out_rate"]
+        print(
+            f"[REVIEW] Prepared {meta['total_requests']} requests "
+            f"({meta['total_paras']} paragraphs, bilingual JP matched: {meta['bilingual_matched']})",
+            flush=True,
+        )
+        print(
+            f"[REVIEW] Output -> {review_output_path} | Audit -> {review_report_path}",
+            flush=True,
+        )
+        print(
+            f"[REVIEW] JSONL: {jsonl_path} ({est['jsonl_bytes'] / 1024:.1f} KB) | "
+            f"Model: {args.model} (thinking={args.thinking_level})",
+            flush=True,
+        )
+        print(
+            f"[REVIEW] Est. tokens: ~{est['est_input_tokens']:,} in / ~{est_sparse_out:,} sparse out | "
+            f"Batch rate (${est['in_rate']}/${est['out_rate']} per 1M): ~${est_sparse_usd:.2f} USD",
+            flush=True,
+        )
+
+        state_file.write_text(json.dumps(meta, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        if args.mode == "review-dry-run":
+            print("[DONE] Review dry-run complete. No API call was made.", flush=True)
+            return
+
+        key = _require_key()
+        display_name = f"review_{review_txt_path.stem}_{int(time.time())}"
+        print("[REVIEW] Uploading JSONL via Gemini Files API...", flush=True)
+        uploaded_name = upload_jsonl_file(jsonl_path, key, display_name)
+        print(f"[REVIEW] Uploaded: {uploaded_name}", flush=True)
+
+        print(f"[REVIEW] Submitting batchGenerateContent to {args.model}...", flush=True)
+        job = submit_batch_job(args.model.strip(), uploaded_name, key, display_name)
+        batch_name = str(job.get("name") or "")
+        if not batch_name:
+            raise RuntimeError(f"Batch submit did not return job name: {job}")
+
+        meta["uploaded_file"] = uploaded_name
+        meta["batch_name"] = batch_name
+        meta["submitted_at"] = time.time()
+        state_file.write_text(json.dumps(meta, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        print(f"[REVIEW] Job submitted: {batch_name}", flush=True)
+
+        if args.mode == "review-submit":
+            print(f"[DONE] Saved state to {state_file}. Check later with --mode review-status.", flush=True)
+            return
+    elif args.mode in ("dry-run", "submit", "run"):
+        gt_in_dir = Path(args.gt_input_dir)
+        gt_out_dir = Path(args.gt_output_dir)
+        dict_path = Path(args.dict_file) if args.dict_file else None
+        glossary = load_glossary(dict_path)
+        print(f"[BATCH] Loaded {len(glossary)} glossary entries from: {dict_path or '(none)'}", flush=True)
+
+        requests, meta = build_batch_requests(
+            gt_input_dir=gt_in_dir,
+            gt_output_dir=gt_out_dir,
+            glossary=glossary,
+            model=args.model.strip(),
+            thinking_level=args.thinking_level.strip(),
+            chunk_size=args.chunk_size,
+            context_num=args.context_num,
+            limit_files=args.limit_files,
+            force=args.force,
+        )
+        if not requests:
+            print(f"[DONE] Nothing to translate (skipped {meta['skipped_files']} already-translated files).", flush=True)
+            return
+
+        with jsonl_path.open("w", encoding="utf-8") as f:
+            for req in requests:
+                f.write(json.dumps(req, ensure_ascii=False) + "\n")
+
+        est = estimate_cost(jsonl_path, meta["total_paras"], args.model.strip())
+        print(
+            f"[BATCH] Prepared {meta['total_requests']} requests "
+            f"({meta['total_files']} files, {meta['total_paras']} paragraphs, skipped {meta['skipped_files']} files)",
+            flush=True,
+        )
+        print(
+            f"[BATCH] JSONL: {jsonl_path} ({est['jsonl_bytes'] / 1024:.1f} KB) | "
+            f"Model: {args.model} (thinking={args.thinking_level})",
+            flush=True,
+        )
+        print(
+            f"[BATCH] Est. tokens: ~{est['est_input_tokens']:,} in / ~{est['est_output_tokens']:,} out | "
+            f"Batch rate (${est['in_rate']}/${est['out_rate']} per 1M): ~${est['est_usd']:.2f} USD "
+            f"(excl. thinking tokens)",
+            flush=True,
+        )
+
+        state_file.write_text(json.dumps(meta, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        if args.mode == "dry-run":
+            print("[DONE] Dry-run complete. No API call was made.", flush=True)
+            return
+
+        key = _require_key()
+        display_name = f"novel_{gt_in_dir.parent.name}_{int(time.time())}"
+        print("[BATCH] Uploading JSONL via Gemini Files API...", flush=True)
+        uploaded_name = upload_jsonl_file(jsonl_path, key, display_name)
+        print(f"[BATCH] Uploaded: {uploaded_name}", flush=True)
+
+        print(f"[BATCH] Submitting batchGenerateContent to {args.model}...", flush=True)
+        job = submit_batch_job(args.model.strip(), uploaded_name, key, display_name)
+        batch_name = str(job.get("name") or "")
+        if not batch_name:
+            raise RuntimeError(f"Batch submit did not return job name: {job}")
+
+        meta["uploaded_file"] = uploaded_name
+        meta["batch_name"] = batch_name
+        meta["submitted_at"] = time.time()
+        state_file.write_text(json.dumps(meta, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        print(f"[BATCH] Job submitted: {batch_name}", flush=True)
+
+        if args.mode == "submit":
+            print(f"[DONE] Saved state to {state_file}. Check later with --mode status.", flush=True)
+            return
+    else:
+        key = _require_key()
+        if not state_file.is_file():
+            print(f"[ERROR] State file not found: {state_file}", file=sys.stderr)
+            sys.exit(1)
+        meta = json.loads(state_file.read_text(encoding="utf-8"))
+        batch_name = (args.batch_name or meta.get("batch_name") or "").strip()
+        if not batch_name:
+            print("[ERROR] No batch_name recorded in state file and none provided.", file=sys.stderr)
+            sys.exit(1)
+
+    stop_polling = False
+
+    def _on_sigint(signum, frame):
+        nonlocal stop_polling
+        stop_polling = True
+        print("\n[BATCH] Stop requested; exiting local poll loop (cloud batch job continues running).", flush=True)
+
+    signal.signal(signal.SIGINT, _on_sigint)
+    sigbreak = getattr(signal, "SIGBREAK", None)
+    if sigbreak is not None:
+        signal.signal(sigbreak, _on_sigint)
+
+    while True:
+        job_data = get_batch_status(batch_name, key)
+        job_state, out_file = _extract_batch_state_and_output(job_data)
+        print(f"[BATCH] {batch_name} -> {job_state}", flush=True)
+
+        if job_state in ("JOB_STATE_SUCCEEDED", "BATCH_STATE_SUCCEEDED", "SUCCEEDED") or job_state.endswith("_SUCCEEDED"):
+            if out_file:
+                print(f"[BATCH] Downloading results: {out_file}", flush=True)
+                download_responses_file(out_file, responses_path, key)
+            else:
+                inlined = _extract_inlined_responses(job_data)
+                if not inlined:
+                    raise RuntimeError(f"Job succeeded without responsesFile or inlinedResponses: {job_data}")
+                print(f"[BATCH] Writing {len(inlined)} inlined responses to {responses_path}", flush=True)
+                responses_path.parent.mkdir(parents=True, exist_ok=True)
+                with responses_path.open("w", encoding="utf-8") as rf:
+                    for item in inlined:
+                        item_key = item.get("key") or (item.get("metadata") or {}).get("key") or ""
+                        line_obj = {
+                            "key": item_key,
+                            "response": item.get("response") if "response" in item else item,
+                        }
+                        if item.get("error"):
+                            line_obj["error"] = item["error"]
+                        rf.write(json.dumps(line_obj, ensure_ascii=False) + "\n")
+            if meta.get("kind") == "review":
+                summary = assemble_review_responses_jsonl(responses_path, meta)
+                print(
+                    f"[DONE] Review complete: {summary['edits_applied']} edits applied across {summary['total_paras']} paragraphs.\n"
+                    f"[DONE] Reviewed TXT: {summary['review_output_path']}\n"
+                    f"[DONE] Audit Log   : {summary['review_report_path']}",
+                    flush=True,
+                )
+            else:
+                summary = assemble_responses_jsonl(responses_path, meta)
+                print(
+                    f"[DONE] Wrote {summary['written_files']} files to {meta['gt_output_dir']} | "
+                    f"translated={summary['translated_paras']}, fallback={summary['fallback_paras']}",
+                    flush=True,
+                )
+            if summary["prompt_tokens"] or summary["output_tokens"]:
+                print(
+                    f"[USAGE] prompt={summary['prompt_tokens']:,}, "
+                    f"output={summary['output_tokens']:,}, thoughts={summary['thought_tokens']:,}",
+                    flush=True,
+                )
+            if summary["failed_chunks"]:
+                print(f"[WARN] {len(summary['failed_chunks'])} chunk(s) had errors/skipped:", file=sys.stderr)
+                for fc in summary["failed_chunks"][:20]:
+                    print(f"  - {fc}", file=sys.stderr)
+            return
+
+        if any(job_state.endswith(s) for s in ("_FAILED", "_CANCELLED", "_EXPIRED")) or job_state in ("FAILED", "CANCELLED", "EXPIRED"):
+            print(f"[ERROR] Batch job ended with state {job_state}: {json.dumps(job_data, ensure_ascii=False)}", file=sys.stderr)
+            sys.exit(1)
+
+        if args.mode in ("status", "review-status"):
+            print("[INFO] Batch job is still running on Google servers. Check again later.", flush=True)
+            return
+
+        if stop_polling:
+            return
+        for _ in range(max(1, args.poll_interval)):
+            if stop_polling:
+                return
+            time.sleep(1)
+
+
+if __name__ == "__main__":
+    main()
