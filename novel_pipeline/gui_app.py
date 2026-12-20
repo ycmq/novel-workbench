@@ -2601,7 +2601,6 @@ HTML_PAGE = r"""<!DOCTYPE html>
                 <option value="qwen3.8-27b"></option>
               </datalist>
               <button class="btn sm" type="button" onclick="fetchLocalModels()" data-i18n="btnFetchLocalModels">拉取模型</button>
-              <button class="btn sm primary" type="button" onclick="applyLocalQwen100kPreset()" data-i18n="btnQwen100kPreset">Qwen4-35B 100k 预设</button>
             </div>
           </div>
           <div class="field" data-provider="local" style="display:none;">
@@ -3096,7 +3095,6 @@ const I18N = {
     btnSyncOcrAddr: "同步 OCR 地址",
     lblLocalModel: "本地模型名 (--model)",
     btnFetchLocalModels: "拉取模型",
-    btnQwen100kPreset: "Qwen4-35B 100k 预设",
     lblLocalApiKey: "本地 API Key（可选，留空读取 LOCAL_LLM_API_KEY）",
     lblLocalCtxLen: "上下文长度 (--local-context-length)",
     lblLocalMaxTok: "单次最大输出 Tokens (--local-max-tokens)",
@@ -3378,7 +3376,6 @@ const I18N = {
     msgNoLocalModels: "接口未返回可用模型列表。",
     msgFetchedGeminiModels: (n, preview) => `已拉取 ${n} 个 Gemini 模型：${preview}`,
     msgNoGeminiModels: "Gemini 接口未返回可用模型列表。",
-    msgAppliedQwen100k: "已应用 qwen4-35b-a3b (100k 上下文) 推荐参数。",
     tabImages: "6. 图像工作台",
     wbTitle: "图像工作台 & 交互式剪裁",
     wbDesc: "集中查看原截图与已裁剪插画，支持在画布上框选重裁并保存到 work/illustrations/，同时管理译文 TXT 中的【插画：...】位置。",
@@ -3441,7 +3438,6 @@ const I18N = {
     btnSyncOcrAddr: "Sync from OCR",
     lblLocalModel: "Local Model Name (--model)",
     btnFetchLocalModels: "Fetch Models",
-    btnQwen100kPreset: "Qwen4-35B 100k Preset",
     lblLocalApiKey: "Local API Key (optional; blank uses LOCAL_LLM_API_KEY env)",
     lblLocalCtxLen: "Context Length (--local-context-length)",
     lblLocalMaxTok: "Max Output Tokens (--local-max-tokens)",
@@ -3723,7 +3719,6 @@ const I18N = {
     msgNoLocalModels: "No models returned by the local endpoint.",
     msgFetchedGeminiModels: (n, preview) => `Fetched ${n} Gemini model(s): ${preview}`,
     msgNoGeminiModels: "No models returned by the Gemini API.",
-    msgAppliedQwen100k: "Applied qwen4-35b-a3b (100k context) preset.",
     tabImages: "6. Image Workbench",
     wbTitle: "Image Workbench & Interactive Cropper",
     wbDesc: "Browse screenshots and cropped illustrations, drag-crop regions on canvas into work/illustrations/, and manage illustration tags inside the translated TXT.",
@@ -4897,22 +4892,6 @@ async function fetchLocalModels() {
   } catch (err) {
     alert(err.message);
   }
-}
-
-function applyLocalQwen100kPreset() {
-  document.getElementById("local_model").value = "qwen4-35b-a3b";
-  document.getElementById("local_context_length").value = "100000";
-  document.getElementById("local_max_tokens").value = "16384";
-  document.getElementById("local_thinking").value = "off";
-  document.getElementById("local_temperature").value = "0.3";
-  document.getElementById("local_presence_penalty").value = "0.15";
-  document.getElementById("local_workers").value = "4";
-  document.getElementById("local_timeout").value = "600";
-  document.getElementById("batch_chunk_size").value = "40";
-  document.getElementById("batch_context_num").value = "30";
-  document.getElementById("rev_chunk_size").value = "60";
-  saveGuiSettingsDebounced();
-  showToast(t("msgAppliedQwen100k"));
 }
 
 function getLocalLlmParams() {

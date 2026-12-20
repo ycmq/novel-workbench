@@ -235,6 +235,10 @@ class TestEnglishI18nAndPlaceholders(unittest.TestCase):
         for forbidden in ("GATE 奇幻自卫队", "万能鉴定士", "gate_vol2", "gate_s2", "平安夜"):
             self.assertNotIn(forbidden, gui_app.HTML_PAGE, f"Forbidden placeholder still present: {forbidden}")
 
+    def test_qwen_preset_button_removed(self):
+        self.assertNotIn("btnQwen100kPreset", gui_app.HTML_PAGE)
+        self.assertNotIn("applyLocalQwen100kPreset", gui_app.HTML_PAGE)
+
     def test_html_cjk_options_and_placeholders_have_i18n(self):
         from html.parser import HTMLParser
         import re

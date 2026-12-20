@@ -673,7 +673,6 @@ class TestGuiAppLocalLlm(unittest.TestCase):
         # HTML_PAGE inputs default to 4
         self.assertRegex(gui_app.HTML_PAGE, r'id="local_workers"\s+value="4"')
         self.assertRegex(gui_app.HTML_PAGE, r'id="ocr_workers"\s+value="4"')
-        self.assertIn('document.getElementById("local_workers").value = "4";', gui_app.HTML_PAGE)
 
     def test_fetch_local_models_openai_and_ollama(self):
         with self.assertRaises(ValueError):
