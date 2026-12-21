@@ -761,5 +761,128 @@ class TestGuiAppLocalLlm(unittest.TestCase):
         self.assertNotIn("gemini-4-hydrogen", gbt.BATCH_PRICING_PER_1M)
 
 
+class TestTargetLanguageSelection(unittest.TestCase):
+    def test_normalize_target_lang(self):
+        self.assertEqual(gbt.normalize_target_lang(None), "zh-CN")
+        self.assertEqual(gbt.normalize_target_lang(""), "zh-CN")
+        self.assertEqual(gbt.normalize_target_lang("en-US"), "en")
+        self.assertEqual(gbt.normalize_target_lang("zh_tw"), "zh-TW")
+        self.assertEqual(gbt.normalize_target_lang("kr"), "ko")
+        self.assertEqual(gbt.normalize_target_lang("Portuguese"), "Portuguese")
+
+    def test_translation_prompts(self):
+        self.assertEqual(gbt.get_translation_system_instruction("zh-CN"), gbt.SYSTEM_INSTRUCTION)
+        tw_prompt = gbt.get_translation_system_instruction("zh-TW")
+        self.assertIn("繁體中文", tw_prompt)
+        en_prompt = gbt.get_translation_system_instruction("en")
+        self.assertIn("English", en_prompt)
+        self.assertIn('"zh"', en_prompt)
+
+    def test_review_and_gendic_prompts(self):
+        en_review = gbt.get_review_system_instruction("en")
+        self.assertIn("English", en_review)
+        self.assertIn('"zh"', en_review)
+
+        s1, s2, ls1, ls2 = gbt.get_gendic_prompts("en")
+        for text in (s1, s2, ls1, ls2):
+            self.assertIn("English", text)
+        for text in (s1, s2, ls1):
+            self.assertIn("zh", text)
+        for cat in gbt.GENDIC_CATEGORIES:
+            self.assertIn(cat, s1)
+            self.assertIn(cat, s2)
+
+    def test_build_batch_and_review_requests_include_target_lang(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            gt_in = t / "gt_input"
+            gt_out = t / "gt_output"
+            gt_in.mkdir()
+            gt_out.mkdir()
+            (gt_in / "part_001.json").write_text(
+                json.dumps([{"message": "こんにちは"}], ensure_ascii=False),
+                encoding="utf-8",
+            )
+            reqs, meta = gbt.build_batch_requests(
+                gt_input_dir=gt_in,
+                gt_output_dir=gt_out,
+                glossary=[],
+                model="gemini-4-helium",
+                thinking_level="low",
+                chunk_size=10,
+                context_num=2,
+                limit_files=0,
+                force=True,
+                target_lang="en-US",
+            )
+            self.assertEqual(meta["target_lang"], "en")
+            sys_text = reqs[0]["request"]["systemInstruction"]["parts"][0]["text"]
+            self.assertIn("English", sys_text)
+
+            rev_txt = t / "book_en.txt"
+            rev_txt.write_text("Hello world.\n", encoding="utf-8")
+            r_reqs, r_meta = gbt.build_review_batch_requests(
+                review_txt_path=rev_txt,
+                review_output_path=t / "book_en_reviewed.txt",
+                review_report_path=t / "review.log",
+                glossary=[],
+                model="gemini-4-helium",
+                thinking_level="low",
+                chunk_size=10,
+                context_num=2,
+                target_lang="en",
+            )
+            self.assertEqual(r_meta["target_lang"], "en")
+            r_sys = r_reqs[0]["request"]["systemInstruction"]["parts"][0]["text"]
+            self.assertIn("English", r_sys)
+
+    def test_run_local_translate_uses_target_lang_system_prompt(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            gt_in = t / "gt_input"
+            gt_out = t / "gt_output"
+            gt_in.mkdir()
+            gt_out.mkdir()
+            (gt_in / "part_001.json").write_text(
+                json.dumps([{"message": "おはようございます"}], ensure_ascii=False),
+                encoding="utf-8",
+            )
+            client = gbt.LocalLLMClient(model="qwen4-35b-a3b", context_length=100000)
+            captured: list[str] = []
+
+            def fake_call_json(**kwargs):
+                captured.append(kwargs["system_prompt"])
+                return {"translations": [{"id": 0, "zh": "Good morning."}]}, (10, 5, 0)
+
+            with mock.patch.object(client, "call_json", side_effect=fake_call_json):
+                gbt.run_local_translate(
+                    gt_input_dir=gt_in,
+                    gt_output_dir=gt_out,
+                    state_file=t / "state.json",
+                    glossary=[],
+                    client=client,
+                    chunk_size=10,
+                    context_num=2,
+                    force=True,
+                    workers=1,
+                    target_lang="en",
+                )
+            self.assertTrue(captured)
+            self.assertIn("English", captured[0])
+            out_items = json.loads((gt_out / "part_001.json").read_text(encoding="utf-8"))
+            self.assertEqual(out_items[0]["message"], "Good morning.")
+
+    def test_gui_target_lang_wiring(self):
+        self.assertIn("batch_target_lang", gui_app.ALLOWED_SETTING_KEYS)
+        self.assertIn('id="batch_target_lang"', gui_app.HTML_PAGE)
+        self.assertIn('"batch_target_lang"', gui_app.HTML_PAGE)
+
+        cmd_default, _ = gui_app.build_command_for_action("gemini_batch", {"mode": "dry-run"})
+        self.assertEqual(cmd_default[cmd_default.index("--target-lang") + 1], "zh-CN")
+
+        cmd_en, _ = gui_app.build_command_for_action("gemini_batch", {"mode": "dry-run", "target_lang": "en"})
+        self.assertEqual(cmd_en[cmd_en.index("--target-lang") + 1], "en")
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -43,6 +43,207 @@ SYSTEM_INSTRUCTION = """你是一位专业的日文轻小说汉化译者，擅�
 4. 仅翻译 `items` 数组中的条目；`context` 仅供理解前文语境，绝对不要翻译或输出 `context` 的内容。
 5. 只输出符合 JSON Schema 的 JSON 对象 `{"translations": [{"id": ..., "zh": "..."}]}`，不要输出任何额外解释。"""
 
+DEFAULT_TARGET_LANG = "zh-CN"
+
+TARGET_LANGUAGE_SPECS: dict[str, dict[str, str]] = {
+    "zh-CN": {"code": "zh-CN", "en_name": "Simplified Chinese", "native_name": "简体中文"},
+    "zh-TW": {"code": "zh-TW", "en_name": "Traditional Chinese", "native_name": "繁體中文"},
+    "en": {"code": "en", "en_name": "English", "native_name": "English"},
+    "ko": {"code": "ko", "en_name": "Korean", "native_name": "한국어"},
+    "ja": {"code": "ja", "en_name": "Japanese", "native_name": "日本語"},
+    "fr": {"code": "fr", "en_name": "French", "native_name": "Français"},
+    "es": {"code": "es", "en_name": "Spanish", "native_name": "Español"},
+    "de": {"code": "de", "en_name": "German", "native_name": "Deutsch"},
+    "ru": {"code": "ru", "en_name": "Russian", "native_name": "Русский"},
+    "vi": {"code": "vi", "en_name": "Vietnamese", "native_name": "Tiếng Việt"},
+    "th": {"code": "th", "en_name": "Thai", "native_name": "ภาษาไทย"},
+    "id": {"code": "id", "en_name": "Indonesian", "native_name": "Bahasa Indonesia"},
+}
+
+_TARGET_LANG_ALIASES: dict[str, str] = {
+    "zh": "zh-CN",
+    "zh-cn": "zh-CN",
+    "zh_cn": "zh-CN",
+    "zh-hans": "zh-CN",
+    "cn": "zh-CN",
+    "simplified chinese": "zh-CN",
+    "zh-tw": "zh-TW",
+    "zh_tw": "zh-TW",
+    "zh-hant": "zh-TW",
+    "zh-hk": "zh-TW",
+    "tw": "zh-TW",
+    "traditional chinese": "zh-TW",
+    "en": "en",
+    "en-us": "en",
+    "en-gb": "en",
+    "english": "en",
+    "ko": "ko",
+    "kr": "ko",
+    "ko-kr": "ko",
+    "korean": "ko",
+    "ja": "ja",
+    "jp": "ja",
+    "ja-jp": "ja",
+    "japanese": "ja",
+    "fr": "fr",
+    "fr-fr": "fr",
+    "french": "fr",
+    "es": "es",
+    "es-es": "es",
+    "spanish": "es",
+    "de": "de",
+    "de-de": "de",
+    "german": "de",
+    "ru": "ru",
+    "ru-ru": "ru",
+    "russian": "ru",
+    "vi": "vi",
+    "vi-vn": "vi",
+    "vietnamese": "vi",
+    "th": "th",
+    "th-th": "th",
+    "thai": "th",
+    "id": "id",
+    "id-id": "id",
+    "indonesian": "id",
+}
+
+
+def normalize_target_lang(raw: str | None) -> str:
+    """Normalize a target language code/name while permitting arbitrary custom values."""
+    val = str(raw or "").strip()
+    if not val:
+        return DEFAULT_TARGET_LANG
+    return _TARGET_LANG_ALIASES.get(val.lower(), val)
+
+
+def _target_lang_display(target_lang: str) -> tuple[str, str]:
+    code = normalize_target_lang(target_lang)
+    spec = TARGET_LANGUAGE_SPECS.get(code)
+    if not spec:
+        return code, code
+    en_name = spec["en_name"]
+    native_name = spec["native_name"]
+    label = en_name if en_name.lower() == native_name.lower() else f"{en_name} ({native_name})"
+    return code, label
+
+
+def get_translation_system_instruction(target_lang: str = DEFAULT_TARGET_LANG) -> str:
+    code, label = _target_lang_display(target_lang)
+    if code == "zh-CN":
+        return SYSTEM_INSTRUCTION
+    if code == "zh-TW":
+        return """你是一位專業的日文輕小說本地化譯者，擅長將日文輕小說精準、自然地翻譯為符合繁體中文輕小說出版習慣的繁體中文。
+嚴格遵守以下規則：
+1. 必須按輸入陣列中的 `id` 逐條一一對應翻譯，絕對不能合併、拆分、遺漏或增刪條目。
+2. 保留原有的對話引號風格（「」『』）與特殊標記（如 ** 等），不要自行改寫結構。
+3. 若提供了術語表（Glossary），人名、地名、組織名與專有名詞必須嚴格按術語表翻譯。
+4. 僅翻譯 `items` 陣列中的條目；`context` 僅供理解前文語境，絕對不要翻譯或輸出 `context` 的內容。
+5. 只輸出符合 JSON Schema 的 JSON 物件 `{"translations": [{"id": ..., "zh": "..."}]}`（保留欄位名 `zh`），不要輸出任何額外解釋。"""
+    return (
+        f"You are a professional Japanese light-novel translator specializing in accurate, natural, "
+        f"publication-quality {label} translations.\n"
+        f"Follow these rules strictly:\n"
+        f"1. Translate every entry in the input `items` array 1-to-1 matching its exact `id`. "
+        f"Never merge, split, omit, add, or reorder entries.\n"
+        f"2. Preserve special formatting markers (e.g., `**`) and use natural dialogue punctuation for {label}.\n"
+        f"3. If a Glossary is provided, strictly follow it for character names, places, organizations, and proper nouns.\n"
+        f"4. Translate ONLY entries in `items`; `context` is read-only reference for continuity and must never be translated or output.\n"
+        f'5. Output ONLY valid JSON matching the schema `{{"translations": [{{"id": ..., "zh": "..."}}]}}` '
+        f'(keep the JSON key name `"zh"` for the translated {label} text as required by the schema), with no extra commentary.'
+    )
+
+
+def get_review_system_instruction(target_lang: str = DEFAULT_TARGET_LANG) -> str:
+    code, label = _target_lang_display(target_lang)
+    if code == "zh-CN":
+        return REVIEW_SYSTEM_INSTRUCTION
+    if code == "zh-TW":
+        return """你是一位資深的日文輕小說本地化終審校對編輯。
+請逐條審校輸入的繁體中文輕小說段落（附帶匹配的日文原文參考與術語表），重點檢查並修正以下問題：
+1. 漏翻或殘留的日文假名、亂碼、錯別字，以及簡繁轉換錯誤。
+2. 與術語表（Glossary）不一致的人名、地名、組織名、專有名詞譯名。
+3. 明顯的機翻腔、語序不通、指代混亂、病句或標點符號錯誤。
+4. 對話口吻與角色身分不符的生硬譯文。
+
+嚴格遵守以下輸出規則：
+- 僅返回**確實需要修改**的段落！如果某段翻譯已經通順準確，**不要**將其放入 `edits` 陣列。
+- 絕對不要合併、拆分或增刪段落；保留原有的「」『』引號、`**` 標記與 `## ` 章節標題前綴。
+- 嚴格按 JSON Schema 輸出 `{"edits": [{"id": <int>, "zh": "<修正後的完整段落>", "reason": "<簡短修改原因>"}]}`（保留欄位名 `zh`）。"""
+    return (
+        f"You are a senior light-novel localization proofreader and copyeditor.\n"
+        f"Review each {label} paragraph carefully (with optional Japanese source reference and Glossary), "
+        f"focusing on:\n"
+        f"1. Untranslated Japanese remnants, garbled characters, spelling mistakes, or typos.\n"
+        f"2. Inconsistencies with the Glossary for character names, places, organizations, and terms.\n"
+        f"3. Awkward literal phrasing, broken grammar, unclear pronouns, or punctuation errors.\n"
+        f"4. Dialogue tone or register that does not fit the character.\n\n"
+        f"Strict output rules:\n"
+        f"- Return ONLY paragraphs that genuinely need edits! If a paragraph is already accurate and natural, do NOT include it in `edits`.\n"
+        f"- Never merge, split, add, or remove paragraphs; preserve existing formatting markers (`**`) and `## ` heading prefixes.\n"
+        f'- Output ONLY valid JSON matching `{{"edits": [{{"id": <int>, "zh": "<revised {label} paragraph>", "reason": "<brief reason>"}}]}}` '
+        f'(keep the JSON key name `"zh"` as required by the schema).'
+    )
+
+
+def get_gendic_prompts(target_lang: str = DEFAULT_TARGET_LANG) -> tuple[str, str, str, str]:
+    """Return (stage1_prompt, stage2_prompt, local_stage1_sys, local_stage2_sys) for target_lang."""
+    code, label = _target_lang_display(target_lang)
+    if code == "zh-CN":
+        return (
+            GENDIC_STAGE1_PROMPT,
+            GENDIC_STAGE2_PROMPT,
+            "你是一位资深的日文轻小说本地化编辑，擅长从日文原著中精确提取专有名词并严格按 JSON Schema 输出。",
+            "你是一位资深的日文轻小说本地化主编，请严格按 JSON Schema 输出统一后的术语表。",
+        )
+    if code == "zh-TW":
+        note = "\n\n注意：所有詞條的 `zh` 譯名與 `note` 備註必須使用繁體中文（台灣/香港輕小說常用譯法）。"
+        return (
+            GENDIC_STAGE1_PROMPT + note,
+            GENDIC_STAGE2_PROMPT + note,
+            "你是一位資深的日文輕小說本地化編輯，擅長從日文原著中精確提取專有名詞並嚴格按 JSON Schema 輸出繁體中文術語表。",
+            "你是一位資深的日文輕小說本地化主編，請嚴格按 JSON Schema 輸出統一後的繁體中文術語表。",
+        )
+    cats = ", ".join(f"`{c}`" for c in GENDIC_CATEGORIES)
+    stage1 = (
+        f"Carefully read the following Japanese light-novel excerpt and exhaustively extract proper nouns "
+        f"and recurring titles/terms to build a {label} translation glossary:\n"
+        f"1. Names: full names, standalone family/given names, kana variants, and OCR typos/variant spellings "
+        f"(list each variant as its own entry!).\n"
+        f"2. Titles/Appellations: nicknames, callsigns, honorifics, and recurring ranks/titles.\n"
+        f"3. Places: countries, cities, streets, islands, seas, landmarks, and bases.\n"
+        f"4. Organizations: military units, agencies, companies, factions, and magic/religious orders.\n"
+        f"5. Terms: races, ship/vehicle/weapon classes, spells, artifacts, and world-specific concepts.\n\n"
+        f"Strict requirements:\n"
+        f"- Copy each `jp` verbatim from the source text.\n"
+        f"- Write every `zh` translation and `note` in natural {label} (keep the JSON key name `\"zh\"`).\n"
+        f"- Skip ordinary verbs, adjectives, and common everyday vocabulary.\n"
+        f"- Set `category` strictly to one of the schema enum values: {cats} (use `人名` for names, "
+        f"`称呼` for titles/appellations, `地名` for places, `组织` for organizations, `术语` for terms).\n"
+        f'- Output strictly according to JSON Schema: `{{"entries": [{{"jp": "...", "zh": "...", "category": "...", "note": "..."}}]}}`.'
+    )
+    stage2 = (
+        f"You are a senior light-novel localization editor. Below is a list of candidate glossary entries "
+        f"extracted from across the book (with occurrence `freq` and candidate {label} translations `cands`).\n"
+        f"Perform global disambiguation, denoising, and unification:\n"
+        f"1. Unify spelling variants & OCR typos to the exact same standard {label} translation in `zh`, "
+        f"keeping each variant `jp` as a separate entry.\n"
+        f"2. Keep full names and standalone family/given names consistent.\n"
+        f"3. Remove ordinary non-proper-noun words, pure numbers, or broken fragments.\n"
+        f"4. Respect `locked_entries`: keep their existing `zh` values unchanged and align related variants to them.\n"
+        f"5. Set `category` strictly to one of: {cats}, and write concise `note` descriptions in {label}.\n"
+        f'- Output strictly according to JSON Schema: `{{"entries": [{{"jp": "...", "zh": "...", "category": "...", "note": "..."}}]}}`.'
+    )
+    local_s1_sys = (
+        f"You are a senior Japanese light-novel localization editor. Extract proper nouns accurately into "
+        f"{label} translations (in JSON field `zh`) and strictly follow the JSON Schema."
+    )
+    local_s2_sys = (
+        f"You are a senior Japanese light-novel localization chief editor. Output the unified {label} "
+        f"glossary strictly according to the JSON Schema."
+    )
+    return stage1, stage2, local_s1_sys, local_s2_sys
+
 
 def natural_key(name: str):
     return [int(t) if t.isdigit() else t.lower() for t in re.split(r"(\d+)", name)]
@@ -93,10 +294,14 @@ def build_batch_requests(
     context_num: int,
     limit_files: int,
     force: bool,
+    target_lang: str = DEFAULT_TARGET_LANG,
 ) -> tuple[list[dict], dict]:
     """Build JSONL request records and chunk metadata map for reassembly."""
     if not gt_input_dir.is_dir():
         raise FileNotFoundError(f"gt_input directory not found: {gt_input_dir}")
+
+    norm_lang = normalize_target_lang(target_lang)
+    sys_instruction = get_translation_system_instruction(norm_lang)
 
     json_files = sorted(
         [p for p in gt_input_dir.iterdir() if p.is_file() and p.suffix.lower() == ".json"],
@@ -193,7 +398,7 @@ def build_batch_requests(
             requests.append({
                 "key": key,
                 "request": {
-                    "systemInstruction": {"parts": [{"text": SYSTEM_INSTRUCTION}]},
+                    "systemInstruction": {"parts": [{"text": sys_instruction}]},
                     "contents": [{"role": "user", "parts": [{"text": "\n\n".join(prompt_parts)}]}],
                     "generationConfig": gen_cfg,
                     "safetySettings": [
@@ -211,6 +416,7 @@ def build_batch_requests(
     meta = {
         "model": model,
         "thinking_level": thinking_level,
+        "target_lang": norm_lang,
         "gt_input_dir": str(gt_input_dir),
         "gt_output_dir": str(gt_output_dir),
         "total_files": len(file_records),
@@ -756,12 +962,13 @@ def _extract_gendic_chunk(
     _depth: int = 0,
     _max_depth: int = 3,
     _min_chars: int = 1500,
+    stage1_prompt: str = GENDIC_STAGE1_PROMPT,
 ) -> tuple[int, list[dict], tuple[int, int, int]]:
     payload = {
         "contents": [
             {
                 "role": "user",
-                "parts": [{"text": f"{GENDIC_STAGE1_PROMPT}\n\n【日文轻小说片段 {idx}/{total_chunks}】\n{chunk}"}],
+                "parts": [{"text": f"{stage1_prompt}\n\n【日文轻小说片段 {idx}/{total_chunks}】\n{chunk}"}],
             }
         ],
         "generationConfig": _gendic_gen_config(thinking_level, temperature=0.2),
@@ -787,10 +994,12 @@ def _extract_gendic_chunk(
                 _, left_items, (lpi, lpo, lpt) = _extract_gendic_chunk(
                     idx, total_chunks, left, model, thinking_level, api_key,
                     _depth=_depth + 1, _max_depth=_max_depth, _min_chars=_min_chars,
+                    stage1_prompt=stage1_prompt,
                 )
                 _, right_items, (rpi, rpo, rpt) = _extract_gendic_chunk(
                     idx, total_chunks, right, model, thinking_level, api_key,
                     _depth=_depth + 1, _max_depth=_max_depth, _min_chars=_min_chars,
+                    stage1_prompt=stage1_prompt,
                 )
                 return idx, left_items + right_items, (lpi + rpi, lpo + rpo, lpt + rpt)
         print(
@@ -814,6 +1023,7 @@ def _unify_gendic_batch_gemini(
     api_key: str,
     _depth: int = 0,
     _max_depth: int = 3,
+    stage2_prompt: str = GENDIC_STAGE2_PROMPT,
 ) -> tuple[list[dict], tuple[int, int, int]]:
     stage2_input = {
         "locked_entries": locked_list,
@@ -826,7 +1036,7 @@ def _unify_gendic_batch_gemini(
                 "parts": [
                     {
                         "text": (
-                            f"{GENDIC_STAGE2_PROMPT}\n\n【候选术语 JSON ({batch_label})】\n"
+                            f"{stage2_prompt}\n\n【候选术语 JSON ({batch_label})】\n"
                             + json.dumps(stage2_input, ensure_ascii=False)
                         )
                     }
@@ -853,11 +1063,11 @@ def _unify_gendic_batch_gemini(
             )
             left_items, (lpi, lpo, lpt) = _unify_gendic_batch_gemini(
                 cand_batch[:mid], locked_list, f"{batch_label}.a", model, stage2_thinking, api_key,
-                _depth=_depth + 1, _max_depth=_max_depth,
+                _depth=_depth + 1, _max_depth=_max_depth, stage2_prompt=stage2_prompt,
             )
             right_items, (rpi, rpo, rpt) = _unify_gendic_batch_gemini(
                 cand_batch[mid:], locked_list, f"{batch_label}.b", model, stage2_thinking, api_key,
-                _depth=_depth + 1, _max_depth=_max_depth,
+                _depth=_depth + 1, _max_depth=_max_depth, stage2_prompt=stage2_prompt,
             )
             return left_items + right_items, (lpi + rpi, lpo + rpo, lpt + rpt)
         print(
@@ -1275,10 +1485,12 @@ def _extract_gendic_chunk_local(
     total_chunks: int,
     chunk: str,
     local_client: "LocalLLMClient",
+    stage1_prompt: str = GENDIC_STAGE1_PROMPT,
+    system_prompt: str = "你是一位资深的日文轻小说本地化编辑，擅长从日文原著中精确提取专有名词并严格按 JSON Schema 输出。",
 ) -> tuple[int, list[dict], tuple[int, int, int]]:
-    user_prompt = f"{GENDIC_STAGE1_PROMPT}\n\n【日文轻小说片段 {idx}/{total_chunks}】\n{chunk}"
+    user_prompt = f"{stage1_prompt}\n\n【日文轻小说片段 {idx}/{total_chunks}】\n{chunk}"
     parsed, toks = local_client.call_json(
-        system_prompt="你是一位资深的日文轻小说本地化编辑，擅长从日文原著中精确提取专有名词并严格按 JSON Schema 输出。",
+        system_prompt=system_prompt,
         user_prompt=user_prompt,
         json_schema=LOCAL_GENDIC_SCHEMA,
         schema_name="gendic_entries",
@@ -1301,8 +1513,11 @@ def run_gendic(
     chunk_chars: int = 0,
     workers: int = 4,
     local_client: "LocalLLMClient | None" = None,
+    target_lang: str = DEFAULT_TARGET_LANG,
 ) -> dict:
     """Two-stage Gendic: fine-grained chunk extraction + deterministic grounding + global unification."""
+    norm_lang = normalize_target_lang(target_lang)
+    stage1_prompt, stage2_prompt, local_s1_sys, local_s2_sys = get_gendic_prompts(norm_lang)
     full_text = _load_full_jp_text(jp_txt_path, gt_input_dir)
     if chunk_chars <= 0:
         effective_chunk_chars = (
@@ -1358,8 +1573,14 @@ def run_gendic(
 
     def _run_stage1_chunk(idx: int, chunk: str):
         if local_client is not None:
-            return _extract_gendic_chunk_local(idx, len(chunks), chunk, local_client)
-        return _extract_gendic_chunk(idx, len(chunks), chunk, model, thinking_level, api_key)
+            return _extract_gendic_chunk_local(
+                idx, len(chunks), chunk, local_client,
+                stage1_prompt=stage1_prompt, system_prompt=local_s1_sys,
+            )
+        return _extract_gendic_chunk(
+            idx, len(chunks), chunk, model, thinking_level, api_key,
+            stage1_prompt=stage1_prompt,
+        )
 
     if max_workers == 1:
         for idx, chunk in enumerate(chunks, start=1):
@@ -1420,7 +1641,7 @@ def run_gendic(
         if local_client is not None:
             # Dynamically pack candidate batches to fit local context budget (up to 900 per call)
             max_stage2_tok = max(2048, int(local_client.context_length * 0.55))
-            base_overhead = _estimate_tokens(GENDIC_STAGE2_PROMPT) + _estimate_tokens(
+            base_overhead = _estimate_tokens(stage2_prompt) + _estimate_tokens(
                 json.dumps(locked_list, ensure_ascii=False)
             )
             cand_batches: list[list[dict]] = []
@@ -1455,9 +1676,9 @@ def run_gendic(
             }
             if local_client is not None:
                 parsed2, (pi, po, pt) = local_client.call_json(
-                    system_prompt="你是一位资深的日文轻小说本地化主编，请严格按 JSON Schema 输出统一后的术语表。",
+                    system_prompt=local_s2_sys,
                     user_prompt=(
-                        f"{GENDIC_STAGE2_PROMPT}\n\n【候选术语 JSON ({b_idx}/{len(cand_batches)})】\n"
+                        f"{stage2_prompt}\n\n【候选术语 JSON ({b_idx}/{len(cand_batches)})】\n"
                         + json.dumps(stage2_input, ensure_ascii=False)
                     ),
                     json_schema=LOCAL_GENDIC_SCHEMA,
@@ -1475,6 +1696,7 @@ def run_gendic(
                     model=model,
                     stage2_thinking=stage2_thinking,
                     api_key=api_key,
+                    stage2_prompt=stage2_prompt,
                 )
             total_in_tok += pi
             total_out_tok += po
@@ -1593,10 +1815,14 @@ def build_review_batch_requests(
     thinking_level: str,
     chunk_size: int,
     context_num: int,
+    target_lang: str = DEFAULT_TARGET_LANG,
 ) -> tuple[list[dict], dict]:
-    """Build sparse-diff Gemini Batch review requests from a translated Chinese TXT."""
+    """Build sparse-diff Gemini Batch review requests from a translated TXT."""
     if not review_txt_path.is_file():
         raise FileNotFoundError(f"Review TXT not found: {review_txt_path}")
+
+    norm_lang = normalize_target_lang(target_lang)
+    review_sys_instruction = get_review_system_instruction(norm_lang)
 
     jp_map = _load_bilingual_jp_map(review_txt_path)
     raw_lines = review_txt_path.read_text(encoding="utf-8", errors="replace").splitlines()
@@ -1686,7 +1912,7 @@ def build_review_batch_requests(
         requests.append({
             "key": key,
             "request": {
-                "systemInstruction": {"parts": [{"text": REVIEW_SYSTEM_INSTRUCTION}]},
+                "systemInstruction": {"parts": [{"text": review_sys_instruction}]},
                 "contents": [{"role": "user", "parts": [{"text": "\n\n".join(prompt_parts)}]}],
                 "generationConfig": gen_cfg,
                 "safetySettings": [
@@ -1705,6 +1931,7 @@ def build_review_batch_requests(
         "kind": "review",
         "model": model,
         "thinking_level": thinking_level,
+        "target_lang": norm_lang,
         "review_txt_path": str(review_txt_path),
         "review_output_path": str(review_output_path),
         "review_report_path": str(review_report_path),
@@ -2006,11 +2233,13 @@ def run_local_translate(
     force: bool = False,
     workers: int = 1,
     dry_run: bool = False,
+    target_lang: str = DEFAULT_TARGET_LANG,
 ) -> dict:
     """Translate gt_input/*.json synchronously/concurrently using a local OpenAI-compatible LLM."""
     if not gt_input_dir.is_dir():
         raise FileNotFoundError(f"gt_input directory not found: {gt_input_dir}")
 
+    norm_lang = normalize_target_lang(target_lang)
     json_files = sorted(
         [p for p in gt_input_dir.iterdir() if p.is_file() and p.suffix.lower() == ".json"],
         key=lambda p: natural_key(p.name),
@@ -2019,7 +2248,7 @@ def run_local_translate(
         json_files = json_files[:limit_files]
 
     system_prompt, glossary_in_system = _build_local_system_with_glossary(
-        SYSTEM_INSTRUCTION, glossary, client.context_length
+        get_translation_system_instruction(norm_lang), glossary, client.context_length
     )
     step = max(1, int(chunk_size or 20))
     ctx_n = max(0, int(context_num))
@@ -2107,7 +2336,7 @@ def run_local_translate(
         )
         print(
             f"[LOCAL DRY-RUN] Endpoint: {client.api_base} | Model: {client.model} | "
-            f"Context: {client.context_length:,} | Thinking: {client.thinking} | Workers: {workers}",
+            f"TargetLang: {norm_lang} | Context: {client.context_length:,} | Thinking: {client.thinking} | Workers: {workers}",
             flush=True,
         )
         print(
@@ -2166,6 +2395,7 @@ def run_local_translate(
             {
                 "provider": "local",
                 "model": client.model,
+                "target_lang": norm_lang,
                 "api_base": client.api_base,
                 "context_length": client.context_length,
                 "gt_input_dir": str(gt_input_dir),
@@ -2213,7 +2443,7 @@ def run_local_translate(
         )
         print(
             f"[LOCAL] Endpoint: {client.api_base} | Model: {client.model} | "
-            f"Context: {client.context_length:,} | Thinking: {client.thinking} | "
+            f"TargetLang: {norm_lang} | Context: {client.context_length:,} | Thinking: {client.thinking} | "
             f"Workers: {workers} | Glossary: {glossary_mode}",
             flush=True,
         )
@@ -2575,10 +2805,13 @@ def run_local_review(
     context_num: int = 5,
     workers: int = 1,
     dry_run: bool = False,
+    target_lang: str = DEFAULT_TARGET_LANG,
 ) -> dict:
-    """AI-review translated Chinese TXT synchronously/concurrently via a local OpenAI-compatible LLM."""
+    """AI-review translated TXT synchronously/concurrently via a local OpenAI-compatible LLM."""
     if not review_txt_path.is_file():
         raise FileNotFoundError(f"Review TXT not found: {review_txt_path}")
+
+    norm_lang = normalize_target_lang(target_lang)
 
     jp_map = _load_bilingual_jp_map(review_txt_path)
     raw_lines = review_txt_path.read_text(encoding="utf-8", errors="replace").splitlines()
@@ -2604,7 +2837,7 @@ def run_local_review(
         return {"edits_applied": 0, "total_paras": 0, "failed_chunks": []}
 
     system_prompt, glossary_in_system = _build_local_system_with_glossary(
-        REVIEW_SYSTEM_INSTRUCTION, glossary, client.context_length
+        get_review_system_instruction(norm_lang), glossary, client.context_length
     )
     step = max(1, int(chunk_size or 40))
     ctx_n = max(0, int(context_num))
@@ -2713,6 +2946,7 @@ def run_local_review(
                 "kind": "local_review",
                 "provider": "local",
                 "model": client.model,
+                "target_lang": norm_lang,
                 "api_base": client.api_base,
                 "review_txt_path": str(review_txt_path),
                 "review_output_path": str(review_output_path),
@@ -2983,6 +3217,11 @@ def main():
     parser.add_argument("--local-presence-penalty", type=float, default=0.15)
     parser.add_argument("--local-workers", type=int, default=1)
     parser.add_argument("--local-timeout", type=int, default=600)
+    parser.add_argument(
+        "--target-lang",
+        default=DEFAULT_TARGET_LANG,
+        help="Target translation language code/name (default: zh-CN)",
+    )
     args = parser.parse_args()
 
     state_file = Path(args.state_file)
@@ -3032,6 +3271,7 @@ def main():
                 chunk_chars=args.gendic_chunk_chars,
                 workers=max(1, args.local_workers),
                 local_client=local_client,
+                target_lang=args.target_lang,
             )
             return
 
@@ -3060,6 +3300,7 @@ def main():
                 context_num=args.context_num,
                 workers=args.local_workers,
                 dry_run=(args.mode == "review-dry-run"),
+                target_lang=args.target_lang,
             )
             return
 
@@ -3080,6 +3321,7 @@ def main():
             force=args.force,
             workers=args.local_workers,
             dry_run=(args.mode == "dry-run"),
+            target_lang=args.target_lang,
         )
         return
 
@@ -3106,6 +3348,7 @@ def main():
             force=args.force,
             chunk_chars=args.gendic_chunk_chars,
             workers=args.gendic_workers,
+            target_lang=args.target_lang,
         )
         return
 
@@ -3133,6 +3376,7 @@ def main():
             thinking_level=args.thinking_level.strip(),
             chunk_size=args.chunk_size,
             context_num=args.context_num,
+            target_lang=args.target_lang,
         )
         if not requests:
             print("[DONE] No paragraphs found to review.", flush=True)
@@ -3209,6 +3453,7 @@ def main():
             context_num=args.context_num,
             limit_files=args.limit_files,
             force=args.force,
+            target_lang=args.target_lang,
         )
         if not requests:
             print(f"[DONE] Nothing to translate (skipped {meta['skipped_files']} already-translated files).", flush=True)

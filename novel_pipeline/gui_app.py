@@ -112,6 +112,7 @@ ALLOWED_SETTING_KEYS = {
     "gt_keep_pgnum",
     "batch_model",
     "batch_provider",
+    "batch_target_lang",
     "batch_thinking",
     "batch_chunk_size",
     "batch_context_num",
@@ -1538,11 +1539,14 @@ def build_command_for_action(action: str, params: dict) -> tuple[list[str], Path
         else:
             model_val = str(params.get("model") or "gemini-4-helium").strip()
 
+        target_lang = str(params.get("target_lang") or "zh-CN").strip() or "zh-CN"
         cmd = [
             sys.executable,
             str(PIPELINE_DIR / "gemini_batch_translate.py"),
             "--provider",
             provider,
+            "--target-lang",
+            target_lang,
             "--mode",
             mode,
             "--gt-input-dir",
@@ -2559,6 +2563,23 @@ HTML_PAGE = r"""<!DOCTYPE html>
               <option value="local" data-i18n="optProviderLocal">本地 LLM（OpenAI 兼容 / qwen4-35b-a3b 100k）</option>
             </select>
           </div>
+          <div class="field full">
+            <label data-i18n="lblBatchTargetLang">目标翻译语言 (--target-lang)</label>
+            <select id="batch_target_lang">
+              <option value="zh-CN" data-i18n="optLangZhCN">简体中文 (zh-CN)</option>
+              <option value="zh-TW" data-i18n="optLangZhTW">繁體中文 (zh-TW)</option>
+              <option value="en" data-i18n="optLangEn">英语 (English)</option>
+              <option value="ko" data-i18n="optLangKo">韩语 (한국어)</option>
+              <option value="ja" data-i18n="optLangJa">日语 (日本語)</option>
+              <option value="fr" data-i18n="optLangFr">法语 (Français)</option>
+              <option value="es" data-i18n="optLangEs">西班牙语 (Español)</option>
+              <option value="de" data-i18n="optLangDe">德语 (Deutsch)</option>
+              <option value="ru" data-i18n="optLangRu">俄语 (Русский)</option>
+              <option value="vi" data-i18n="optLangVi">越南语 (Tiếng Việt)</option>
+              <option value="th" data-i18n="optLangTh">泰语 (ภาษาไทย)</option>
+              <option value="id" data-i18n="optLangId">印尼语 (Bahasa Indonesia)</option>
+            </select>
+          </div>
           <div class="field" data-provider="gemini">
             <label data-i18n="lblBatchApiKey">Gemini API Key（仅注入进程环境变量，不保存不打印）</label>
             <input type="password" id="batch_api_key" data-i18n-ph="phBatchApiKey" placeholder="留空则读取服务端 GEMINI_API_KEY 环境变量"/>
@@ -3089,6 +3110,19 @@ const I18N = {
     localBatchTitle: "本地 LLM 同步/并发翻译 (qwen4-35b-a3b / 100k 上下文)",
     localBatchDesc: "直连本地 OpenAI 兼容接口（llama.cpp / vLLM / Ollama）按章节顺序翻译并写回 gt_output/，支持 KV-cache 全量术语表前缀复用、双语滑窗与断点续传。",
     lblBatchProvider: "翻译 / 审校引擎 (--provider)",
+    lblBatchTargetLang: "目标翻译语言 (--target-lang)",
+    optLangZhCN: "简体中文 (zh-CN)",
+    optLangZhTW: "繁體中文 (zh-TW)",
+    optLangEn: "英语 (English)",
+    optLangKo: "韩语 (한국어)",
+    optLangJa: "日语 (日本語)",
+    optLangFr: "法语 (Français)",
+    optLangEs: "西班牙语 (Español)",
+    optLangDe: "德语 (Deutsch)",
+    optLangRu: "俄语 (Русский)",
+    optLangVi: "越南语 (Tiếng Việt)",
+    optLangTh: "泰语 (ภาษาไทย)",
+    optLangId: "印尼语 (Bahasa Indonesia)",
     optProviderGemini: "Gemini Batch API（云端 50% 折扣异步）",
     optProviderLocal: "本地 LLM（OpenAI 兼容 / qwen4-35b-a3b 100k）",
     lblLocalApiBase: "本地 OpenAI 兼容接口地址 (--local-api-base)",
@@ -3432,6 +3466,19 @@ const I18N = {
     localBatchTitle: "Local LLM Translator (qwen4-35b-a3b / 100k Context)",
     localBatchDesc: "Calls a local OpenAI-compatible server (llama.cpp / vLLM / Ollama) sequentially or concurrently, reusing a KV-cache glossary system prefix and bilingual context with checkpoint resume.",
     lblBatchProvider: "Translation / Review Provider (--provider)",
+    lblBatchTargetLang: "Target Translation Language (--target-lang)",
+    optLangZhCN: "Simplified Chinese (zh-CN)",
+    optLangZhTW: "Traditional Chinese (zh-TW)",
+    optLangEn: "English (en)",
+    optLangKo: "Korean (ko)",
+    optLangJa: "Japanese (ja)",
+    optLangFr: "French (fr)",
+    optLangEs: "Spanish (es)",
+    optLangDe: "German (de)",
+    optLangRu: "Russian (ru)",
+    optLangVi: "Vietnamese (vi)",
+    optLangTh: "Thai (th)",
+    optLangId: "Indonesian (id)",
     optProviderGemini: "Gemini Batch API (Cloud 50% Off Async)",
     optProviderLocal: "Local LLM (OpenAI-Compatible / qwen4-35b-a3b 100k)",
     lblLocalApiBase: "Local OpenAI-Compatible Base URL (--local-api-base)",
@@ -4916,6 +4963,7 @@ function runGeminiBatch(mode) {
   startTask("gemini_batch", {
     mode,
     ...localParams,
+    target_lang: document.getElementById("batch_target_lang").value || "zh-CN",
     api_key: document.getElementById("batch_api_key").value,
     model: isLocal ? localParams.local_model : document.getElementById("batch_model").value,
     thinking_level: document.getElementById("batch_thinking").value,
@@ -4946,6 +4994,7 @@ function runGeminiReview(mode) {
   startTask("gemini_batch", {
     mode,
     ...localParams,
+    target_lang: document.getElementById("batch_target_lang").value || "zh-CN",
     api_key: document.getElementById("batch_api_key").value,
     model: isLocal ? localParams.local_model : document.getElementById("batch_model").value,
     thinking_level: document.getElementById("batch_thinking").value,
@@ -5432,7 +5481,7 @@ const PERSIST_IDS = [
   "ocr_retry_failed", "ocr_force", "ocr_no_kwargs",
   "gt_max_paras", "gt_max_merge", "gt_chapter_regex",
   "gt_cross_only", "gt_no_split", "gt_keep_indent", "gt_keep_pgnum",
-  "batch_provider", "batch_model", "batch_thinking", "batch_chunk_size", "batch_context_num",
+  "batch_provider", "batch_target_lang", "batch_model", "batch_thinking", "batch_chunk_size", "batch_context_num",
   "batch_limit_files", "batch_poll_interval",
   "local_api_base", "local_model", "local_api_key", "local_context_length", "local_max_tokens",
   "local_thinking", "local_temperature", "local_presence_penalty", "local_workers", "local_timeout",
