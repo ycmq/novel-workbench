@@ -1582,7 +1582,7 @@ def build_command_for_action(action: str, params: dict) -> tuple[list[str], Path
             local_thinking = str(params.get("local_thinking") or "off").strip().lower()
             if local_thinking == "on":
                 local_thinking = "low"
-            elif local_thinking not in ("off", "low", "high", "xhigh", "server"):
+            elif local_thinking not in ("off", "low", "medium", "high", "xhigh", "server"):
                 local_thinking = "off"
             cmd.extend([
                 "--local-api-base",
@@ -2669,6 +2669,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
             <select id="local_thinking">
               <option value="off" data-i18n="optLocalThinkOff">off（关闭思考，推荐初翻，最快最稳）</option>
               <option value="low" data-i18n="optLocalThinkLow">low（轻度思考，推荐审校 / 难句）</option>
+              <option value="medium" data-i18n="optLocalThinkMedium">medium（中等思考，推荐 Glimmer 等多语言推理）</option>
               <option value="high" data-i18n="optLocalThinkHigh">high（深度思考）</option>
               <option value="xhigh" data-i18n="optLocalThinkXhigh">xhigh（极深思考）</option>
               <option value="server" data-i18n="optLocalThinkServer">server（沿用服务端默认）</option>
@@ -3165,6 +3166,7 @@ const I18N = {
     lblLocalThinking: "本地思考力度 (reasoning_effort)",
     optLocalThinkOff: "off（关闭思考，推荐初翻，最快最稳）",
     optLocalThinkLow: "low（轻度思考，推荐审校 / 难句）",
+    optLocalThinkMedium: "medium（中等思考，推荐 Glimmer 等多语言推理）",
     optLocalThinkHigh: "high（深度思考）",
     optLocalThinkXhigh: "xhigh（极深思考）",
     optLocalThinkServer: "server（沿用服务端默认）",
@@ -3523,6 +3525,7 @@ const I18N = {
     lblLocalThinking: "Local Reasoning Effort (--local-thinking)",
     optLocalThinkOff: "off (disable thinking; fastest & strictest JSON)",
     optLocalThinkLow: "low (light reasoning; good for review / hard lines)",
+    optLocalThinkMedium: "medium (balanced reasoning; recommended for Glimmer)",
     optLocalThinkHigh: "high (deep reasoning)",
     optLocalThinkXhigh: "xhigh (extra-high reasoning)",
     optLocalThinkServer: "server (use server default)",

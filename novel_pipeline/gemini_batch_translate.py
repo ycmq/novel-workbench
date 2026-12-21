@@ -202,40 +202,43 @@ def get_review_system_instruction(
         src_label = _source_lang_phrase(norm_src, "zh-CN")
         return f"""你是一位资深的书籍与文档本地化终审校对编辑。
 请逐条审校输入的简体中文译文段落（附带可选的{src_label}原文参考与术语表），重点检查并修正以下问题：
-1. 漏翻或残留的{src_label}原文、乱码、错别字。
+1. 漏翻或残留的{src_label}原文、误译（含褒贬/情感倾向与说话人视角不符）、乱码、错别字。
 2. 与术语表（Glossary）不一致的人名、地名、组织名、专业术语译名。
-3. 明显的机翻腔、语序不通、指代混乱、病句或标点符号错误。
-4. 语气、风格与上下文不符的生硬译文。
+3. 翻译腔与生硬直译（包括欧化或外语倒装语序、中转译痕迹、多余的「的/了/被/进行/感到/看来是这样」等冗词，以及机械字面直译），务必改写为自然地道、符合中文母语出版习惯的流畅表达。
+4. 语序不通、指代混乱、病句，以及中文标点符号不规范（例如对话引号内漏缺句末句号等）。
+5. 语气、口吻与上下文不符的平淡或生硬译文：结合原文还原说话人的身份、情绪、敬语/古风/口语色彩，但不得擅自增删原意。
 
 严格遵守以下输出规则：
-- 仅返回**确实需要修改**的段落！如果某段翻译已经通顺准确，**不要**将其放入 `edits` 数组。
-- 绝对不要合并、拆分或增删段落；保留原有的标点结构、`**` 标记与 `## ` 章节标题前缀。
+- 仅返回**确实需要修改**的段落！如果某段翻译已经准确且自然地道、无翻译腔，**不要**将其放入 `edits` 数组。
+- 绝对不要合并、拆分或增删段落；保留原有的对话引号风格、`**` 标记与 `## ` 章节标题前缀，但可补全或修正引号内漏缺、错误的中文标点。
 - 严格按 JSON Schema 输出 `{{"edits": [{{"id": <int>, "zh": "<修正后的完整段落>", "reason": "<简短修改原因>"}}]}}`。"""
     if code == "zh-TW":
         src_label = "原文" if norm_src == "auto" else _source_lang_phrase(norm_src, "zh-TW")
         return f"""你是一位資深的書籍與文件本地化終審校對編輯。
 請逐條審校輸入的繁體中文譯文段落（附帶可選的{src_label}參考與術語表），重點檢查並修正以下問題：
-1. 漏翻或殘留的{src_label}、亂碼、錯別字，以及簡繁轉換錯誤。
+1. 漏翻或殘留的{src_label}、誤譯（含褒貶/情感傾向與說話人視角不符）、亂碼、錯別字，以及簡繁轉換錯誤。
 2. 與術語表（Glossary）不一致的人名、地名、組織名、專業術語譯名。
-3. 明顯的機翻腔、語序不通、指代混亂、病句或標點符號錯誤。
-4. 語氣、風格與上下文不符的生硬譯文。
+3. 翻譯腔與生硬直譯（包括歐化或外語倒裝語序、中轉譯痕跡、多餘的冗詞與機械字面直譯），務必改寫為自然道地、符合繁體中文母語出版習慣的流暢表達。
+4. 語序不通、指代混亂、病句，以及中文標點符號不規範（例如對話引號內漏缺句末句號等）。
+5. 語氣、口吻與上下文不符的平淡或生硬譯文：結合原文還原說話人的身分、情緒、敬語/古風/口語色彩，但不得擅自增刪原意。
 
 嚴格遵守以下輸出規則：
-- 僅返回**確實需要修改**的段落！如果某段翻譯已經通順準確，**不要**將其放入 `edits` 陣列。
-- 絕對不要合併、拆分或增刪段落；保留原有的標點結構、`**` 標記與 `## ` 章節標題前綴。
+- 僅返回**確實需要修改**的段落！如果某段翻譯已經準確且自然道地、無翻譯腔，**不要**將其放入 `edits` 陣列。
+- 絕對不要合併、拆分或增刪段落；保留原有的對話引號風格、`**` 標記與 `## ` 章節標題前綴，但可補全或修正引號內漏缺、錯誤的中文標點。
 - 嚴格按 JSON Schema 輸出 `{{"edits": [{{"id": <int>, "zh": "<修正後的完整段落>", "reason": "<簡短修改原因>"}}]}}`（保留欄位名 `zh`）。"""
     src_phrase = "source-language" if norm_src == "auto" else _source_lang_phrase(norm_src, "en")
     return (
         f"You are a senior book and document localization proofreader and copyeditor.\n"
         f"Review each {label} paragraph carefully (with optional {src_phrase} reference and Glossary), "
         f"focusing on:\n"
-        f"1. Untranslated {src_phrase} remnants, garbled characters, spelling mistakes, or typos.\n"
+        f"1. Untranslated {src_phrase} remnants, mistranslations (including sentiment or speaker-perspective mismatches), garbled characters, spelling mistakes, or typos.\n"
         f"2. Inconsistencies with the Glossary for names, places, organizations, and domain terms.\n"
-        f"3. Awkward literal phrasing, broken grammar, unclear pronouns, or punctuation errors.\n"
-        f"4. Tone, voice, or register that does not fit the context.\n\n"
+        f"3. Translationese and stiff literal phrasing (awkward source-language word order, pivot-language artifacts, redundant filler, or mechanical calques): rewrite into natural, idiomatic, publication-grade {label}.\n"
+        f"4. Broken grammar, unclear pronouns, or missing/incorrect {label} punctuation (such as missing closing punctuation inside dialogue quotes).\n"
+        f"5. Flat or mismatched tone, voice, or register: restore the speaker's nuance, formality, and rhythm from the source without adding or omitting meaning.\n\n"
         f"Strict output rules:\n"
-        f"- Return ONLY paragraphs that genuinely need edits! If a paragraph is already accurate and natural, do NOT include it in `edits`.\n"
-        f"- Never merge, split, add, or remove paragraphs; preserve existing formatting markers (`**`) and `## ` heading prefixes.\n"
+        f"- Return ONLY paragraphs that genuinely need edits! If a paragraph is already accurate, idiomatic, and free of translationese, do NOT include it in `edits`.\n"
+        f"- Never merge, split, add, or remove paragraphs; preserve existing quote styles, formatting markers (`**`), and `## ` heading prefixes while fixing missing or erroneous punctuation.\n"
         f'- Output ONLY valid JSON matching `{{"edits": [{{"id": <int>, "zh": "<revised {label} paragraph>", "reason": "<brief reason>"}}]}}` '
         f'(keep the JSON key name `"zh"` as required by the schema).'
     )
@@ -1167,8 +1170,15 @@ def _unify_gendic_batch_gemini(
 
 
 THINK_BLOCK_RE = re.compile(r"<think>.*?</think>", flags=re.DOTALL | re.IGNORECASE)
-LOCAL_REASONING_EFFORTS = ("off", "low", "high", "xhigh")
-LOCAL_THINKING_CHOICES = ("off", "low", "high", "xhigh", "server", "on")
+LOCAL_REASONING_EFFORTS = ("off", "low", "medium", "high", "xhigh")
+LOCAL_THINKING_CHOICES = ("off", "low", "medium", "high", "xhigh", "server", "on")
+FORCED_THINKING_MODEL_PATTERNS = ("muse-glimmer",)
+
+
+def _is_forced_thinking_model(model: str) -> bool:
+    """Return True for model families that always emit reasoning traces and break under response_format."""
+    low = (model or "").strip().lower()
+    return any(pat in low for pat in FORCED_THINKING_MODEL_PATTERNS)
 
 LOCAL_TRANSLATE_SCHEMA: dict = {
     "type": "object",
@@ -1317,19 +1327,23 @@ class LocalLLMClient:
         self.thinking = str(thinking or "off").strip().lower()
         if self.thinking == "on":
             self.thinking = "low"
-        elif self.thinking not in ("off", "low", "high", "xhigh", "server"):
+        elif self.thinking not in ("off", "low", "medium", "high", "xhigh", "server"):
             self.thinking = "off"
-        self.thinking_enabled = self.thinking in ("low", "high", "xhigh")
+        self.thinking_enabled = self.thinking in ("low", "medium", "high", "xhigh")
         self.temperature = float(temperature)
         self.presence_penalty = float(presence_penalty)
         self.timeout = max(10, int(timeout or 600))
 
         self._lock = threading.Lock()
-        # Avoid strict GBNF grammar conflicts when <think> reasoning tags are enabled
-        self._response_format_mode = "none" if self.thinking_enabled else "json_schema"
+        # Avoid strict GBNF/guided JSON grammar conflicts when reasoning is enabled or forced by the model
+        self._response_format_mode = (
+            "none"
+            if (self.thinking_enabled or _is_forced_thinking_model(self.model))
+            else "json_schema"
+        )
         self._send_reasoning_effort = self.thinking in LOCAL_REASONING_EFFORTS
         # For "off", also send chat_template_kwargs={"enable_thinking": False} for servers that ignore reasoning_effort;
-        # for low/high/xhigh, send reasoning_effort only so chat_template_kwargs cannot override the effort level.
+        # for low/medium/high/xhigh, send reasoning_effort only so chat_template_kwargs cannot override the effort level.
         self._send_template_kwargs = self.thinking == "off"
 
     def call_json(
@@ -1407,8 +1421,23 @@ class LocalLLMClient:
                     raise RuntimeError(f"Empty choices in local LLM response: {resp_obj}")
                 msg_obj = choices[0].get("message") or {}
                 raw_content = str(msg_obj.get("content") or "")
+                reasoning_text = str(
+                    msg_obj.get("reasoning_content") or msg_obj.get("reasoning") or ""
+                ).strip()
+                if reasoning_text and rf_mode != "none":
+                    # Server ignored enable_thinking=False and is still reasoning; disable guided JSON for future calls.
+                    with self._lock:
+                        if self._response_format_mode != "none":
+                            self._response_format_mode = "none"
                 if not raw_content.strip():
-                    if str(msg_obj.get("reasoning_content") or "").strip():
+                    if json_schema is not None and rf_mode != "none" and capability_downgrades < 5:
+                        # Forced-thinking models under json_schema/json_object often return whitespace-only content until max_tokens.
+                        with self._lock:
+                            if self._response_format_mode == rf_mode:
+                                self._response_format_mode = "none"
+                        capability_downgrades += 1
+                        continue
+                    if reasoning_text:
                         raise RuntimeError(
                             "Model output truncated inside <think> / reasoning_content; "
                             "increase --local-max-tokens or set --local-thinking off"
@@ -1422,7 +1451,16 @@ class LocalLLMClient:
                     int(usage.get("completion_tokens") or 0),
                     int(details.get("reasoning_tokens") or 0),
                 )
-                parsed = _extract_json_from_llm_text(raw_content)
+                try:
+                    parsed = _extract_json_from_llm_text(raw_content)
+                except (json.JSONDecodeError, ValueError):
+                    if json_schema is not None and rf_mode != "none" and capability_downgrades < 5:
+                        with self._lock:
+                            if self._response_format_mode == rf_mode:
+                                self._response_format_mode = "none"
+                        capability_downgrades += 1
+                        continue
+                    raise
                 return parsed, toks
             except Exception as exc:
                 msg = str(exc)
@@ -1845,14 +1883,15 @@ def run_gendic(
 
 REVIEW_SYSTEM_INSTRUCTION = """你是一位资深的书籍与文档本地化终审校对编辑。
 请逐条审校输入的简体中文译文段落（附带可选的原文参考与术语表），重点检查并修正以下问题：
-1. 漏翻或残留的原文词句、乱码、错别字。
+1. 漏翻或残留的原文词句、误译（含褒贬/情感倾向与说话人视角不符）、乱码、错别字。
 2. 与术语表（Glossary）不一致的人名、地名、组织名、专业术语译名。
-3. 明显的机翻腔、语序不通、指代混乱、病句或标点符号错误。
-4. 语气、风格与上下文不符的生硬译文。
+3. 翻译腔与生硬直译（包括欧化或外语倒装语序、中转译痕迹、多余的「的/了/被/进行/感到/看来是这样」等冗词，以及机械字面直译），务必改写为自然地道、符合中文母语出版习惯的流畅表达。
+4. 语序不通、指代混乱、病句，以及中文标点符号不规范（例如对话引号内漏缺句末句号等）。
+5. 语气、口吻与上下文不符的平淡或生硬译文：结合原文还原说话人的身份、情绪、敬语/古风/口语色彩，但不得擅自增删原意。
 
 严格遵守以下输出规则：
-- 仅返回**确实需要修改**的段落！如果某段翻译已经通顺准确，**不要**将其放入 `edits` 数组。
-- 绝对不要合并、拆分或增删段落；保留原有的标点结构、`**` 标记与 `## ` 章节标题前缀。
+- 仅返回**确实需要修改**的段落！如果某段翻译已经准确且自然地道、无翻译腔，**不要**将其放入 `edits` 数组。
+- 绝对不要合并、拆分或增删段落；保留原有的对话引号风格、`**` 标记与 `## ` 章节标题前缀，但可补全或修正引号内漏缺、错误的中文标点。
 - 严格按 JSON Schema 输出 `{"edits": [{"id": <int>, "zh": "<修正后的完整段落>", "reason": "<简短修改原因>"}]}`。"""
 
 

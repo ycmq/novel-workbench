@@ -108,7 +108,7 @@ class TestLocalLLMClientAdaptation(unittest.TestCase):
         self.assertEqual(client._response_format_mode, "none")
 
     def test_reasoning_effort_levels_and_fallback(self):
-        for level in ("low", "high", "xhigh"):
+        for level in ("low", "medium", "high", "xhigh"):
             client = gbt.LocalLLMClient(model="qwen4-35b-a3b", thinking=level)
             captured = {}
 
@@ -166,6 +166,76 @@ class TestLocalLLMClientAdaptation(unittest.TestCase):
 
         self.assertNotIn("reasoning_effort", srv_payload)
         self.assertNotIn("chat_template_kwargs", srv_payload)
+
+    def test_forced_thinking_model_skips_response_format_and_whitespace_downgrades(self):
+        # 1. Known forced-thinking model (muse-glimmer) skips response_format proactively even when thinking="off"
+        glimmer = gbt.LocalLLMClient(model="muse-glimmer-1.5-uncensored", thinking="off")
+        self.assertEqual(glimmer._response_format_mode, "none")
+        glimmer_payloads = []
+
+        def fake_glimmer(url, method="GET", headers=None, data=None, timeout=600):
+            glimmer_payloads.append(json.loads(data.decode("utf-8")))
+            resp = {
+                "choices": [{
+                    "message": {
+                        "content": '{"translations": [{"id": 0, "zh": "偷渡"}]}',
+                        "reasoning": "Japanese -> Chinese...",
+                    }
+                }],
+                "usage": {"prompt_tokens": 30, "completion_tokens": 40},
+            }
+            return 200, {}, json.dumps(resp).encode("utf-8")
+
+        with mock.patch.object(gbt, "_http_request", side_effect=fake_glimmer):
+            parsed, _ = glimmer.call_json("sys", "usr", json_schema=gbt.LOCAL_TRANSLATE_SCHEMA)
+
+        self.assertEqual(parsed["translations"][0]["zh"], "偷渡")
+        self.assertEqual(len(glimmer_payloads), 1)
+        self.assertNotIn("response_format", glimmer_payloads[0])
+
+        # 2. Unknown forced-thinking server returning HTTP 200 whitespace under json_schema auto-downgrades immediately
+        generic = gbt.LocalLLMClient(model="custom-forced-thinker", thinking="off")
+        self.assertEqual(generic._response_format_mode, "json_schema")
+        generic_payloads = []
+
+        def fake_whitespace_then_ok(url, method="GET", headers=None, data=None, timeout=600):
+            p = json.loads(data.decode("utf-8"))
+            generic_payloads.append(p)
+            if "response_format" in p:
+                resp = {
+                    "choices": [{"finish_reason": "length", "message": {"content": "\n" + " " * 200}}],
+                    "usage": {"prompt_tokens": 20, "completion_tokens": 256},
+                }
+            else:
+                resp = {
+                    "choices": [{"finish_reason": "stop", "message": {"content": '{"translations": [{"id": 0, "zh": "恢复成功"}]}'}}],
+                    "usage": {"prompt_tokens": 20, "completion_tokens": 25},
+                }
+            return 200, {}, json.dumps(resp).encode("utf-8")
+
+        with mock.patch.object(gbt, "_http_request", side_effect=fake_whitespace_then_ok):
+            parsed2, _ = generic.call_json("sys", "usr", json_schema=gbt.LOCAL_TRANSLATE_SCHEMA)
+
+        self.assertEqual(parsed2["translations"][0]["zh"], "恢复成功")
+        self.assertEqual(len(generic_payloads), 2)
+        self.assertIn("response_format", generic_payloads[0])
+        self.assertNotIn("response_format", generic_payloads[1])
+        self.assertEqual(generic._response_format_mode, "none")
+
+        # 3. msg.reasoning (without reasoning_content) with empty content under rf_mode="none" reports truncation
+        trunc_client = gbt.LocalLLMClient(model="muse-glimmer-1.5-uncensored", thinking="low")
+
+        def fake_reasoning_trunc(url, method="GET", headers=None, data=None, timeout=600):
+            resp = {
+                "choices": [{"finish_reason": "length", "message": {"content": "", "reasoning": "still thinking..."}}],
+                "usage": {"prompt_tokens": 20, "completion_tokens": 256},
+            }
+            return 200, {}, json.dumps(resp).encode("utf-8")
+
+        with mock.patch.object(gbt, "_http_request", side_effect=fake_reasoning_trunc):
+            with self.assertRaises(RuntimeError) as ctx:
+                trunc_client.call_json("sys", "usr", json_schema=gbt.LOCAL_TRANSLATE_SCHEMA, max_retries=0)
+        self.assertIn("truncated inside <think>", str(ctx.exception))
 
 
 class TestContextBudgetAndKvCache(unittest.TestCase):
@@ -633,7 +703,15 @@ class TestGuiAppLocalLlm(unittest.TestCase):
             gui_app.build_command_for_action("gemini_batch", {"provider": "local", "mode": "review-status"})
 
         # Reasoning effort levels + legacy "on" -> "low" normalization
-        for raw_val, exp_val in (("off", "off"), ("low", "low"), ("high", "high"), ("xhigh", "xhigh"), ("server", "server"), ("on", "low")):
+        for raw_val, exp_val in (
+            ("off", "off"),
+            ("low", "low"),
+            ("medium", "medium"),
+            ("high", "high"),
+            ("xhigh", "xhigh"),
+            ("server", "server"),
+            ("on", "low"),
+        ):
             cmd_t, _ = gui_app.build_command_for_action("gemini_batch", {
                 "provider": "local",
                 "mode": "run",
@@ -800,7 +878,11 @@ class TestTargetLanguageSelection(unittest.TestCase):
         self.assertIn("English", en_review)
         self.assertIn("Simplified Chinese", en_review)
         self.assertIn('"zh"', en_review)
+        self.assertIn("translationese", en_review.lower())
         self.assertNotIn("light-novel", en_review.lower())
+        self.assertIn("翻译腔", gbt.REVIEW_SYSTEM_INSTRUCTION)
+        self.assertIn("翻译腔", gbt.get_review_system_instruction("zh-CN", "ja"))
+        self.assertIn("翻譯腔", gbt.get_review_system_instruction("zh-TW", "ja"))
         self.assertNotIn("轻小说", gbt.REVIEW_SYSTEM_INSTRUCTION)
 
         s1, s2, ls1, ls2 = gbt.get_gendic_prompts("fr", "ko")
