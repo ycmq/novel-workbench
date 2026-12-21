@@ -2,7 +2,7 @@
 
 # BookWalker Novel Workbench
 
-A cross-platform (**Linux / WSL / Windows**) workbench for capturing Japanese light novels, running batch OCR, cleaning and splitting text, translating with glossaries, proofreading, and packaging EPUB 3 books.
+A cross-platform (**macOS / Linux / WSL / Windows**) workbench for capturing Japanese light novels, running batch OCR, cleaning and splitting text, translating with glossaries, proofreading, and packaging EPUB 3 books.
 
 ## Pipeline Overview
 
@@ -24,6 +24,20 @@ python -m venv venv
 pip install -r requirements.txt
 python novel_pipeline\gui_app.py
 ```
+
+### macOS
+
+```bash
+# Optional: if Python 3.10+ is not installed
+brew install python
+
+python3 -m venv venv
+source venv/bin/activate
+pip install -r requirements.txt
+python3 novel_pipeline/gui_app.py
+```
+
+Installed Chromium-based browsers in `/Applications` (Google Chrome, Microsoft Edge, Brave Browser, or Chromium) are auto-detected for Stage 1 CDP capture.
 
 ### Linux / WSL
 

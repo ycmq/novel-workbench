@@ -2,7 +2,7 @@
 
 # BookWalker Novel Workbench (小说工作台)
 
-跨平台（**Linux / WSL / Windows**）的轻小说抓图、OCR、清洗切分、批量翻译、校对与 EPUB 3 生成工作台。
+跨平台（**macOS / Linux / WSL / Windows**）的轻小说抓图、OCR、清洗切分、批量翻译、校对与 EPUB 3 生成工作台。
 
 ## 流程概览
 
@@ -24,6 +24,20 @@ python -m venv venv
 pip install -r requirements.txt
 python novel_pipeline\gui_app.py
 ```
+
+### macOS
+
+```bash
+# 可选：若尚未安装 Python 3.10+
+brew install python
+
+python3 -m venv venv
+source venv/bin/activate
+pip install -r requirements.txt
+python3 novel_pipeline/gui_app.py
+```
+
+阶段 1 CDP 抓图会自动检测 `/Applications` 下已安装的 Chromium 内核浏览器（Google Chrome、Microsoft Edge、Brave Browser、Chromium）。
 
 ### Linux / WSL
 
