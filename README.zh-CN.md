@@ -2,15 +2,15 @@
 
 # BookWalker Novel Workbench (小说工作台)
 
-跨平台（**macOS / Linux / WSL / Windows**）的轻小说抓图、OCR、清洗切分、批量翻译、校对与 EPUB 3 生成工作台。
+跨平台（**macOS / Linux / WSL / Windows**）的多语言书籍与文档抓图、OCR、清洗切分、互译、校对与 EPUB 3 生成工作台。
 
 ## 流程概览
 
 1. **抓图（Capture）**：通过 Playwright CDP 控制本地浏览器翻页截图（[capture_bookwalker.py](capture_bookwalker.py)）
-2. **批量 OCR**：调用兼容 OpenAI 的视觉模型逐页提取日文正文（[ocr_extract.py](novel_pipeline/ocr_extract.py)）
+2. **批量 OCR**：调用兼容 OpenAI 的视觉模型逐页提取任意语言正文（[ocr_extract.py](novel_pipeline/ocr_extract.py)）
 3. **清洗与切分**：跨页段落合并并生成 GalTransl JSON 与插画标记（[text_to_galtransl.py](novel_pipeline/text_to_galtransl.py)）
-4. **翻译与术语表**：支持 Gemini Batch / 本地 OpenAI 兼容接口（vLLM、llama.cpp、Ollama 等）（[gemini_batch_translate.py](novel_pipeline/gemini_batch_translate.py)）
-5. **回填、校对与打包**：重组译文并导出 EPUB 3（[galtransl_to_txt.py](novel_pipeline/galtransl_to_txt.py)、[txt_to_epub.py](novel_pipeline/txt_to_epub.py)）
+4. **多语言翻译与术语表**：支持任意原文/目标语言互译（`--source-lang` / `--target-lang`），适配 Gemini Batch 与本地 OpenAI 兼容接口（vLLM、llama.cpp、Ollama 等）（[gemini_batch_translate.py](novel_pipeline/gemini_batch_translate.py)）
+5. **回填、校对与打包**：重组译文并导出支持自定义 `--lang` 元数据的 EPUB 3（[galtransl_to_txt.py](novel_pipeline/galtransl_to_txt.py)、[txt_to_epub.py](novel_pipeline/txt_to_epub.py)）
 
 Web GUI（零第三方依赖标准库）入口：[novel_pipeline/gui_app.py](novel_pipeline/gui_app.py)
 

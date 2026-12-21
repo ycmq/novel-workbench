@@ -410,11 +410,13 @@ def build_epub(
     images_dir: Path | None,
     cover_path: Path | None,
     illustrations_dir: Path | None = None,
+    lang: str = "zh-CN",
 ):
     book_id = f"urn:uuid:{uuid.uuid4()}"
     modified_utc = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     safe_title = xml_clean(title)
     safe_author = xml_clean(author)
+    safe_lang = html.escape(str(lang or "zh-CN").strip() or "zh-CN")
     epub_path.parent.mkdir(parents=True, exist_ok=True)
 
     manifest_items: list[str] = []
@@ -442,7 +444,7 @@ def build_epub(
         cover_meta_tag = '    <meta name="cover" content="cover-image"/>'
         cover_xhtml = f"""<?xml version="1.0" encoding="utf-8"?>
 <!DOCTYPE html>
-<html xmlns="http://www.w3.org/1999/xhtml" xml:lang="zh-CN" lang="zh-CN">
+<html xmlns="http://www.w3.org/1999/xhtml" xml:lang="{safe_lang}" lang="{safe_lang}">
 <head>
   <meta charset="utf-8"/>
   <title>封面</title>
@@ -541,7 +543,7 @@ def build_epub(
 
         ch_xhtml = f"""<?xml version="1.0" encoding="utf-8"?>
 <!DOCTYPE html>
-<html xmlns="http://www.w3.org/1999/xhtml" xml:lang="zh-CN" lang="zh-CN">
+<html xmlns="http://www.w3.org/1999/xhtml" xml:lang="{safe_lang}" lang="{safe_lang}">
 <head>
   <meta charset="utf-8"/>
   <title>{html.escape(ch_title)}</title>
@@ -591,7 +593,7 @@ div.illust img { max-width: 100%; height: auto; }
 
     nav_xhtml = f"""<?xml version="1.0" encoding="utf-8"?>
 <!DOCTYPE html>
-<html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops" xml:lang="zh-CN" lang="zh-CN">
+<html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops" xml:lang="{safe_lang}" lang="{safe_lang}">
 <head>
   <meta charset="utf-8"/>
   <title>目录</title>
@@ -631,12 +633,12 @@ div.illust img { max-width: 100%; height: auto; }
   </guide>"""
 
     opf = f"""<?xml version="1.0" encoding="utf-8"?>
-<package xmlns="http://www.idpf.org/2007/opf" version="3.0" unique-identifier="BookId" xml:lang="zh-CN">
+<package xmlns="http://www.idpf.org/2007/opf" version="3.0" unique-identifier="BookId" xml:lang="{safe_lang}">
   <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
     <dc:identifier id="BookId">{book_id}</dc:identifier>
     <dc:title>{html.escape(safe_title)}</dc:title>
     <dc:creator>{html.escape(safe_author)}</dc:creator>
-    <dc:language>zh-CN</dc:language>
+    <dc:language>{safe_lang}</dc:language>
     <meta property="dcterms:modified">{modified_utc}</meta>
 {cover_meta_tag}
   </metadata>
@@ -678,12 +680,13 @@ div.illust img { max-width: 100%; height: auto; }
 
 def main():
     parser = argparse.ArgumentParser(
-        description="Standalone Chinese TXT -> EPUB 3 converter with automatic TOC-to-chapter mapping."
+        description="Standalone TXT -> EPUB 3 converter with automatic TOC-to-chapter mapping."
     )
-    parser.add_argument("input_txt", help="Input Chinese .txt file")
+    parser.add_argument("input_txt", help="Input .txt file")
     parser.add_argument("--output", default="", help="Output .epub path or directory (defaults to <title>.epub next to input_txt)")
     parser.add_argument("--title", default="", help="Book title (defaults to input TXT filename stem)")
     parser.add_argument("--author", default="Unknown", help="Author name for EPUB metadata")
+    parser.add_argument("--lang", default="zh-CN", help="EPUB language code (BCP 47, default: zh-CN)")
     parser.add_argument("--images-dir", default="", help="Screenshots directory for cover (first image) & embedded illustrations")
     parser.add_argument("--illustrations-dir", default="", help="Optional cropped illustrations directory (defaults to <input_txt_dir>/illustrations)")
     parser.add_argument("--cover", default="", help="Explicit cover image path (overrides first image in --images-dir)")
@@ -745,7 +748,7 @@ def main():
     if not illustrations_dir.is_dir():
         illustrations_dir = None
     cover_path = find_cover_image(args.cover, images_dir)
-    build_epub(epub_path, title, args.author, chapters, images_dir, cover_path, illustrations_dir=illustrations_dir)
+    build_epub(epub_path, title, args.author, chapters, images_dir, cover_path, illustrations_dir=illustrations_dir, lang=args.lang)
     cover_info = cover_path.name if cover_path else "None"
     print(f"[DONE] Exported EPUB 3: {epub_path} ({len(chapters)} chapters, cover={cover_info})")
 

@@ -112,6 +112,7 @@ ALLOWED_SETTING_KEYS = {
     "gt_keep_pgnum",
     "batch_model",
     "batch_provider",
+    "batch_source_lang",
     "batch_target_lang",
     "batch_thinking",
     "batch_chunk_size",
@@ -1368,6 +1369,8 @@ def build_command_for_action(action: str, params: dict) -> tuple[list[str], Path
             str(int(params.get("limit") or 0)),
             "--max-image-side",
             str(int(params.get("max_image_side") or 0)),
+            "--source-lang",
+            str(params.get("source_lang") or "auto").strip() or "auto",
         ]
         crop = str(params.get("crop") or "").strip()
         if crop:
@@ -1433,6 +1436,8 @@ def build_command_for_action(action: str, params: dict) -> tuple[list[str], Path
             str(params.get("author") or "Unknown").strip(),
             "--quote-style",
             "cn" if params.get("quote_style") == "cn" else "keep",
+            "--lang",
+            str(params.get("lang") or "zh-CN").strip() or "zh-CN",
         ]
         out_val = str(params.get("output") or "auto").strip()
         if out_val.lower() != "auto":
@@ -1488,6 +1493,8 @@ def build_command_for_action(action: str, params: dict) -> tuple[list[str], Path
         author = str(params.get("author") or "Unknown").strip()
         if author:
             cmd.extend(["--author", author])
+        lang_val = str(params.get("lang") or "zh-CN").strip() or "zh-CN"
+        cmd.extend(["--lang", lang_val])
         out_val = str(params.get("output") or "").strip()
         if out_val:
             cmd.extend(["--output", to_pipeline_rel(resolve_safe_path(out_val))])
@@ -1539,12 +1546,15 @@ def build_command_for_action(action: str, params: dict) -> tuple[list[str], Path
         else:
             model_val = str(params.get("model") or "gemini-4-helium").strip()
 
+        source_lang = str(params.get("source_lang") or "auto").strip() or "auto"
         target_lang = str(params.get("target_lang") or "zh-CN").strip() or "zh-CN"
         cmd = [
             sys.executable,
             str(PIPELINE_DIR / "gemini_batch_translate.py"),
             "--provider",
             provider,
+            "--source-lang",
+            source_lang,
             "--target-lang",
             target_lang,
             "--mode",
@@ -2563,7 +2573,25 @@ HTML_PAGE = r"""<!DOCTYPE html>
               <option value="local" data-i18n="optProviderLocal">本地 LLM（OpenAI 兼容 / qwen4-35b-a3b 100k）</option>
             </select>
           </div>
-          <div class="field full">
+          <div class="field">
+            <label data-i18n="lblBatchSourceLang">原文语言 (--source-lang)</label>
+            <select id="batch_source_lang">
+              <option value="auto" data-i18n="optLangAuto">自动检测 (auto)</option>
+              <option value="ja" data-i18n="optLangJa">日语 (日本語)</option>
+              <option value="en" data-i18n="optLangEn">英语 (English)</option>
+              <option value="zh-CN" data-i18n="optLangZhCN">简体中文 (zh-CN)</option>
+              <option value="zh-TW" data-i18n="optLangZhTW">繁體中文 (zh-TW)</option>
+              <option value="ko" data-i18n="optLangKo">韩语 (한국어)</option>
+              <option value="fr" data-i18n="optLangFr">法语 (Français)</option>
+              <option value="es" data-i18n="optLangEs">西班牙语 (Español)</option>
+              <option value="de" data-i18n="optLangDe">德语 (Deutsch)</option>
+              <option value="ru" data-i18n="optLangRu">俄语 (Русский)</option>
+              <option value="vi" data-i18n="optLangVi">越南语 (Tiếng Việt)</option>
+              <option value="th" data-i18n="optLangTh">泰语 (ภาษาไทย)</option>
+              <option value="id" data-i18n="optLangId">印尼语 (Bahasa Indonesia)</option>
+            </select>
+          </div>
+          <div class="field">
             <label data-i18n="lblBatchTargetLang">目标翻译语言 (--target-lang)</label>
             <select id="batch_target_lang">
               <option value="zh-CN" data-i18n="optLangZhCN">简体中文 (zh-CN)</option>
@@ -3096,7 +3124,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
 <script>
 const I18N = {
   zh: {
-    appTitle: "BookWalker 轻小说自动化汉化工作台",
+    appTitle: "多语言书籍与文档翻译工作台",
     btnRefresh: "刷新资产",
     tabProjects: "0. 项目管理",
     tabCapture: "1. 截图采集",
@@ -3110,6 +3138,8 @@ const I18N = {
     localBatchTitle: "本地 LLM 同步/并发翻译 (qwen4-35b-a3b / 100k 上下文)",
     localBatchDesc: "直连本地 OpenAI 兼容接口（llama.cpp / vLLM / Ollama）按章节顺序翻译并写回 gt_output/，支持 KV-cache 全量术语表前缀复用、双语滑窗与断点续传。",
     lblBatchProvider: "翻译 / 审校引擎 (--provider)",
+    lblBatchSourceLang: "原文语言 (--source-lang)",
+    optLangAuto: "自动检测 (auto)",
     lblBatchTargetLang: "目标翻译语言 (--target-lang)",
     optLangZhCN: "简体中文 (zh-CN)",
     optLangZhTW: "繁體中文 (zh-TW)",
@@ -3169,11 +3199,11 @@ const I18N = {
     btnBatchStatus: "查询进度 / 拉取译文",
     btnBatchStopPoll: "停止本地轮询 (云端继续)",
     revTitle: "AI Reviewer：翻译后 TXT 异步审校 (Batch API)",
-    revDesc: "将翻译完的中文 TXT 发送给 Batch API 过一遍（自动匹配同目录 *_bilingual.txt 中的日文原文与项目字典），仅输出需修改的段落并生成对比审校日志（共用左侧 Key 与模型设置）。",
+    revDesc: "将翻译完的 TXT 发送给 Batch API 过一遍（自动匹配同目录 *_bilingual.txt 中的原文与项目字典），仅输出需修改的段落并生成对比审校日志（共用左侧 Key 与模型设置）。",
     localRevTitle: "AI Reviewer：本地 LLM 译后审校",
-    localRevDesc: "使用左侧配置的本地 LLM 逐批审校中文 TXT（自动匹配同目录 *_bilingual.txt 中的日文原文与项目字典），仅输出需修改的段落并生成对比审校日志（支持断点续传）。",
+    localRevDesc: "使用左侧配置的本地 LLM 逐批审校译文 TXT（自动匹配同目录 *_bilingual.txt 中的原文与项目字典），仅输出需修改的段落并生成对比审校日志（支持断点续传）。",
     btnLocalRevRun: "开始本地 LLM 审校",
-    lblRevInputTxt: "待审校的中文 TXT (--review-txt)",
+    lblRevInputTxt: "待审校的译文 TXT (--review-txt)",
     lblRevOutputTxt: "审校后输出 TXT（auto = <原名>_reviewed.txt，填原路径则覆盖）",
     lblRevReport: "审校修改对比日志 (--review-report)",
     lblRevState: "审校状态文件 (--state-file)",
@@ -3270,7 +3300,7 @@ const I18N = {
     btnStartCapture: "开始采集截图",
     btnStopJob: "安全停止任务 (SIGINT)",
     ocrTitle: "本地批量 OCR 提取 (llama.cpp / vLLM)",
-    ocrDesc: "逐页调用 OpenAI 兼容视觉接口识别竖排/横排日文正文，强制关闭思考模式，自动跳过振假名与页眉页码，支持断点续传。",
+    ocrDesc: "逐页调用 OpenAI 兼容视觉接口识别竖排/横排书籍或文档正文，强制关闭思考模式，自动跳过注音与页眉页码，支持断点续传。",
     lblInputImgDir: "截图输入目录",
     lblOcrOutput: "OCR 缓存输出 JSON",
     lblApiBase: "OpenAI 兼容接口地址 (--api-base)",
@@ -3288,9 +3318,9 @@ const I18N = {
     chkNoKwargs: "不发送 chat_template_kwargs",
     btnStartOcr: "开始批量 OCR",
     gtPrepTitle: "阶段二：跨页合行清洗 & 转换 GalTransl JSON",
-    gtPrepDesc: "自动合并同页折行与跨页断句（带防失控引号熔断保护），拆分句首粘连的对话+旁白，导出全书日文 TXT 与 GalTransl 原生 JSON。",
+    gtPrepDesc: "自动合并同页折行与跨页断句（带防失控引号熔断保护），拆分句首粘连的对话+旁白，导出全书原文 TXT 与 GalTransl 原生 JSON。",
     lblGtSource: "OCR 输入源 (ocr_pages.json / 原始 .txt / 文件夹)",
-    lblJpTxt: "输出纯净日文 TXT",
+    lblJpTxt: "输出纯净原文 TXT",
     lblGtJsonDir: "输出 GalTransl JSON 目录",
     lblManifest: "Manifest 路径",
     lblMergeLog: "合行审计日志路径",
@@ -3305,9 +3335,9 @@ const I18N = {
     btnRunToGt: "执行清洗并生成 JSON",
     btnCopyDictPrompt: "复制术语表提取 Prompt",
     gtFilesTitle: "辅助查看与编辑（合行日志 / 字典 / GalTransl 配置）",
-    gtFilesDesc: "可直接查看合行审计日志、编辑 galtransl_config.yaml、浏览任意工作目录文件，或粘贴「项目GPT字典.txt」（日文\\t中文\\t备注）。",
+    gtFilesDesc: "可直接查看合行审计日志、编辑 galtransl_config.yaml、浏览任意工作目录文件，或粘贴「项目GPT字典.txt」（原文\\t译文\\t备注）。",
     btnLoadMergeLog: "合行审计日志",
-    btnLoadJpClean: "纯净日文 TXT",
+    btnLoadJpClean: "纯净原文 TXT",
     btnLoadProjConfig: "项目 config.yaml",
     btnLoadConfig: "模板 galtransl_config.yaml",
     btnLoadDict: "项目GPT字典.txt",
@@ -3329,7 +3359,7 @@ const I18N = {
     lblQuoteStyle: "引号风格 (--quote-style)",
     optQuoteKeep: "保留 「」『』",
     optQuoteCn: "转为中文 “”‘’",
-    lblTxtOut: "中文 TXT 输出 (auto = work/<书名>.txt)",
+    lblTxtOut: "译文 TXT 输出 (auto = work/<书名>.txt)",
     lblBiOut: "双语 TXT 输出 (留空不生成)",
     lblEpubOut: "EPUB 3 输出 (auto = work/<书名>.epub)",
     lblImgDirCov: "插画与封面截图目录 (--images-dir)",
@@ -3338,10 +3368,10 @@ const I18N = {
     chkNoBlank: "取消段落间空行",
     btnRunReconstruct: "还原 TXT & 生成 EPUB",
     downloadsTitle: "已生成的成品下载 (TXT / EPUB)",
-    downloadsDesc: "点击刷新后可直接下载 work/ 下的中文 TXT 或符合 Google Play Books 标准的 EPUB 3。",
-    epubEditorTitle: "中文 TXT 校对编辑器",
-    epubEditorDesc: "选择中文 TXT 直接修改错字或手动插入 `## 章节名` 标记，保存后即可 1 秒重打 EPUB 3。",
-    lblTargetTxt: "目标中文 TXT 文件",
+    downloadsDesc: "点击刷新后可直接下载 work/ 下的译文 TXT 或符合 Google Play Books 标准的 EPUB 3。",
+    epubEditorTitle: "译文 TXT 校对编辑器",
+    epubEditorDesc: "选择译文 TXT 直接修改错字或手动插入 `## 章节名` 标记，保存后即可 1 秒重打 EPUB 3。",
+    lblTargetTxt: "目标译文 TXT 文件",
     btnLoadTxt: "加载",
     phSearchTxt: "搜索正文关键词...",
     defaultHeadingPlaceholder: "新章节标题",
@@ -3452,7 +3482,7 @@ const I18N = {
     wbDeleteBtn: "删除",
   },
   en: {
-    appTitle: "BookWalker Novel Localization Studio",
+    appTitle: "Multilingual Book & Document Localization Studio",
     btnRefresh: "Refresh Assets",
     tabProjects: "0. Projects",
     tabCapture: "1. Capture",
@@ -3466,6 +3496,8 @@ const I18N = {
     localBatchTitle: "Local LLM Translator (qwen4-35b-a3b / 100k Context)",
     localBatchDesc: "Calls a local OpenAI-compatible server (llama.cpp / vLLM / Ollama) sequentially or concurrently, reusing a KV-cache glossary system prefix and bilingual context with checkpoint resume.",
     lblBatchProvider: "Translation / Review Provider (--provider)",
+    lblBatchSourceLang: "Source Language (--source-lang)",
+    optLangAuto: "Auto Detect (auto)",
     lblBatchTargetLang: "Target Translation Language (--target-lang)",
     optLangZhCN: "Simplified Chinese (zh-CN)",
     optLangZhTW: "Traditional Chinese (zh-TW)",
@@ -3525,11 +3557,11 @@ const I18N = {
     btnBatchStatus: "Check Status / Fetch Output",
     btnBatchStopPoll: "Stop Local Polling (Cloud Keeps Running)",
     revTitle: "AI Reviewer: Batch Proofread Translated TXT",
-    revDesc: "Sends your translated Chinese TXT to Gemini Batch API (auto-matching sibling *_bilingual.txt JP lines + glossary), returning sparse fixes + a diff audit log (shares API Key & model on the left).",
+    revDesc: "Sends your translated TXT to Gemini Batch API (auto-matching sibling *_bilingual.txt source lines + glossary), returning sparse fixes + a diff audit log (shares API Key & model on the left).",
     localRevTitle: "AI Reviewer: Local LLM Proofreader",
-    localRevDesc: "Proofreads your translated Chinese TXT chunk by chunk via the local LLM on the left (auto-matching sibling *_bilingual.txt JP lines + glossary) with checkpoint resume and audit log.",
+    localRevDesc: "Proofreads your translated TXT chunk by chunk via the local LLM on the left (auto-matching sibling *_bilingual.txt source lines + glossary) with checkpoint resume and audit log.",
     btnLocalRevRun: "Start Local LLM Review",
-    lblRevInputTxt: "Chinese TXT to Review (--review-txt)",
+    lblRevInputTxt: "Translated TXT to Review (--review-txt)",
     lblRevOutputTxt: "Output TXT (auto = <stem>_reviewed.txt, or same path to overwrite)",
     lblRevReport: "Review Audit Log (--review-report)",
     lblRevState: "Review Batch State File (--state-file)",
@@ -3644,9 +3676,9 @@ const I18N = {
     chkNoKwargs: "Omit chat_template_kwargs",
     btnStartOcr: "Start Batch OCR",
     gtPrepTitle: "Stage 2: Merge Lines & Export GalTransl JSON",
-    gtPrepDesc: "Merges intra-page & cross-page broken sentences with orphan-quote safeguard, splits glued dialogue+narration, and outputs clean JP TXT + GalTransl JSONs.",
+    gtPrepDesc: "Merges intra-page & cross-page broken sentences with orphan-quote safeguard, splits glued dialogue+narration, and outputs clean source TXT + GalTransl JSONs.",
     lblGtSource: "OCR Input (ocr_pages.json / raw .txt / folder)",
-    lblJpTxt: "Clean Full JP TXT",
+    lblJpTxt: "Clean Source TXT",
     lblGtJsonDir: "GalTransl JSON Output Dir",
     lblManifest: "Manifest Path",
     lblMergeLog: "Merge Audit Log Path",
@@ -3663,7 +3695,7 @@ const I18N = {
     gtFilesTitle: "Inspect & Edit (Audit Log / Dict / GalTransl Config)",
     gtFilesDesc: "View merge_audit.log, edit galtransl_config.yaml, browse any workspace directory, or paste your tab-separated GPT dictionary file.",
     btnLoadMergeLog: "Audit Log",
-    btnLoadJpClean: "Clean JP TXT",
+    btnLoadJpClean: "Clean Source TXT",
     btnLoadProjConfig: "Project config.yaml",
     btnLoadConfig: "Template galtransl_config.yaml",
     btnLoadDict: "GPT Dictionary",
@@ -3676,7 +3708,7 @@ const I18N = {
     btnSaveAux: "Save Active File",
     btnDownloadFile: "Download File",
     recTitle: "Stage 3: Reconstruct TXT / EPUB from GalTransl Output",
-    recDesc: "Reads translated gt_output JSONs in manifest order, restores illustration anchors & indentation, and warns on untranslated Japanese kana.",
+    recDesc: "Reads translated gt_output JSONs in manifest order, restores illustration anchors & indentation, and warns on untranslated source remnants.",
     lblGtOutDir: "GalTransl Output Dir (--gt-output-dir)",
     lblGtInDirOpt: "Original Input Dir (for bilingual)",
     lblBookTitle: "Book Title (--title, default filename)",
@@ -3685,7 +3717,7 @@ const I18N = {
     lblQuoteStyle: "Quote Style (--quote-style)",
     optQuoteKeep: "Keep 「」『』",
     optQuoteCn: "Convert to “”‘’",
-    lblTxtOut: "Chinese TXT (auto = work/<title>.txt)",
+    lblTxtOut: "Translated TXT (auto = work/<title>.txt)",
     lblBiOut: "Bilingual TXT (blank = skip)",
     lblEpubOut: "EPUB 3 Output (auto = work/<title>.epub)",
     lblImgDirCov: "Images / Cover Dir (--images-dir)",
@@ -3695,9 +3727,9 @@ const I18N = {
     btnRunReconstruct: "Reconstruct TXT & EPUB",
     downloadsTitle: "Generated Outputs (TXT / EPUB)",
     downloadsDesc: "Click Download to save reconstructed TXT or Google Play Books compatible EPUB 3 files.",
-    epubEditorTitle: "Chinese TXT Proofreading Editor",
+    epubEditorTitle: "Translated TXT Proofreading Editor",
     epubEditorDesc: "Fix typos directly or add `## Chapter Title` markers, save, and rebuild EPUB 3 in one second.",
-    lblTargetTxt: "Target Chinese TXT",
+    lblTargetTxt: "Target Translated TXT",
     btnLoadTxt: "Load",
     phSearchTxt: "Search keyword in text...",
     defaultHeadingPlaceholder: "New Chapter Title",
@@ -4801,6 +4833,7 @@ function runOcr() {
     retry_failed: document.getElementById("ocr_retry_failed").checked,
     force: document.getElementById("ocr_force").checked,
     no_chat_template_kwargs: document.getElementById("ocr_no_kwargs").checked,
+    source_lang: document.getElementById("batch_source_lang")?.value || "auto",
   });
 }
 
@@ -4836,6 +4869,7 @@ function runFromGaltransl() {
     cover: document.getElementById("rec_cover").value,
     no_indent: document.getElementById("rec_no_indent").checked,
     no_blank_line: document.getElementById("rec_no_blank").checked,
+    lang: document.getElementById("batch_target_lang")?.value || "zh-CN",
   });
 }
 
@@ -4963,6 +4997,7 @@ function runGeminiBatch(mode) {
   startTask("gemini_batch", {
     mode,
     ...localParams,
+    source_lang: document.getElementById("batch_source_lang").value || "auto",
     target_lang: document.getElementById("batch_target_lang").value || "zh-CN",
     api_key: document.getElementById("batch_api_key").value,
     model: isLocal ? localParams.local_model : document.getElementById("batch_model").value,
@@ -4994,6 +5029,7 @@ function runGeminiReview(mode) {
   startTask("gemini_batch", {
     mode,
     ...localParams,
+    source_lang: document.getElementById("batch_source_lang").value || "auto",
     target_lang: document.getElementById("batch_target_lang").value || "zh-CN",
     api_key: document.getElementById("batch_api_key").value,
     model: isLocal ? localParams.local_model : document.getElementById("batch_model").value,
@@ -5036,13 +5072,12 @@ function sendEditorTxtToReviewer() {
 }
 
 async function copyDictPrompt() {
-  const prompt = `请通读以下日文轻小说文本，提取所有人名、地名、组织名、技能/魔法名与关键专有名词。
-严格按 GalTransl GPT 字典格式输出（每行一条，使用单个 Tab 制表符分隔，不要输出 Markdown 表格或多余说明）：
-日文原词\t中文译名\t简短备注（性别/身份/关系/设定）
-要求：
-1. 同一人物的姓与名若经常单独出现，分别列出（例如：蒼崎青子、蒼崎、青子）。
-2. 只保留专有名词，不要收录普通日文词汇。
-3. 译名保持中文轻小说习惯，全书统一。`;
+  const srcLang = document.getElementById("batch_source_lang")?.value || "auto";
+  const tgtLang = document.getElementById("batch_target_lang")?.value || "zh-CN";
+  const srcLabel = srcLang === "auto" ? "source" : srcLang;
+  const prompt = currentLang === "en"
+    ? `Read the following ${srcLabel} book/document text and extract all proper nouns, names, places, organizations, titles, and key terminology.\nOutput strictly in tab-separated glossary format (one entry per line, single Tab delimiter, no Markdown table or extra commentary):\nSource Term\\t${tgtLang} Translation\\tBrief note (role/context/definition)\nRequirements:\n1. List full names and frequently used standalone family/given names separately.\n2. Include only proper nouns and key terms, skipping ordinary everyday words.\n3. Keep translations consistent throughout the entire document.`
+    : `请通读以下${srcLang === "auto" ? "原文" : srcLang}书籍或文档文本，提取所有人名、地名、组织名、职衔/称呼与关键专业术语。\n严格按 GalTransl GPT 字典格式输出（每行一条，使用单个 Tab 制表符分隔，不要输出 Markdown 表格或多余说明）：\n原文词条\\t${tgtLang} 译名\\t简短备注（身份/语境/定义）\n要求：\n1. 同一人物的全名与经常单独出现的姓/名分别列出。\n2. 只保留专有名词与核心术语，不要收录普通日常词汇。\n3. 译名保持全文统一。`;
   try {
     await navigator.clipboard.writeText(prompt);
     showToast(t("msgCopiedPrompt"));
@@ -5445,6 +5480,7 @@ async function buildEpubFromTxt() {
     detect_short_headings: document.getElementById("ep_short_headings").checked,
     drop_printed_toc: document.getElementById("ep_drop_toc").checked,
     no_auto_toc: document.getElementById("ep_no_auto_toc").checked,
+    lang: document.getElementById("batch_target_lang")?.value || "zh-CN",
   });
 }
 
@@ -5481,7 +5517,7 @@ const PERSIST_IDS = [
   "ocr_retry_failed", "ocr_force", "ocr_no_kwargs",
   "gt_max_paras", "gt_max_merge", "gt_chapter_regex",
   "gt_cross_only", "gt_no_split", "gt_keep_indent", "gt_keep_pgnum",
-  "batch_provider", "batch_target_lang", "batch_model", "batch_thinking", "batch_chunk_size", "batch_context_num",
+  "batch_provider", "batch_source_lang", "batch_target_lang", "batch_model", "batch_thinking", "batch_chunk_size", "batch_context_num",
   "batch_limit_files", "batch_poll_interval",
   "local_api_base", "local_model", "local_api_key", "local_context_length", "local_max_tokens",
   "local_thinking", "local_temperature", "local_presence_penalty", "local_workers", "local_timeout",

@@ -2,15 +2,15 @@
 
 # BookWalker Novel Workbench
 
-A cross-platform (**macOS / Linux / WSL / Windows**) workbench for capturing Japanese light novels, running batch OCR, cleaning and splitting text, translating with glossaries, proofreading, and packaging EPUB 3 books.
+A cross-platform (**macOS / Linux / WSL / Windows**) workbench for capturing books and documents, running batch OCR, cleaning and splitting text, translating between multiple languages with glossaries, proofreading, and packaging EPUB 3 books.
 
 ## Pipeline Overview
 
 1. **Capture**: Automate web-reader page turning and screenshots over Playwright CDP ([capture_bookwalker.py](capture_bookwalker.py)).
-2. **Batch OCR**: Extract Japanese body text page by page using any OpenAI-compatible vision model ([ocr_extract.py](novel_pipeline/ocr_extract.py)).
+2. **Batch OCR**: Extract body text page by page in any source language using any OpenAI-compatible vision model ([ocr_extract.py](novel_pipeline/ocr_extract.py)).
 3. **Clean & Split**: Merge cross-page paragraphs and emit GalTransl JSON chunks with inline illustration markers ([text_to_galtransl.py](novel_pipeline/text_to_galtransl.py)).
-4. **Translation & Glossary**: Translate via Gemini Batch or local OpenAI-compatible endpoints such as vLLM, llama.cpp, or Ollama ([gemini_batch_translate.py](novel_pipeline/gemini_batch_translate.py)).
-5. **Reconstruct, Proofread & EPUB 3**: Reassemble translated text, proofread, and build Play Books–compatible EPUB 3 files ([galtransl_to_txt.py](novel_pipeline/galtransl_to_txt.py), [txt_to_epub.py](novel_pipeline/txt_to_epub.py)).
+4. **Translation & Glossary**: Multi-language-to-multi-language translation (`--source-lang` / `--target-lang`) via Gemini Batch or local OpenAI-compatible endpoints such as vLLM, llama.cpp, or Ollama ([gemini_batch_translate.py](novel_pipeline/gemini_batch_translate.py)).
+5. **Reconstruct, Proofread & EPUB 3**: Reassemble translated text, proofread, and build Play Books–compatible EPUB 3 files with configurable `--lang` metadata ([galtransl_to_txt.py](novel_pipeline/galtransl_to_txt.py), [txt_to_epub.py](novel_pipeline/txt_to_epub.py)).
 
 The zero-dependency (Python standard library) bilingual Web GUI lives at [novel_pipeline/gui_app.py](novel_pipeline/gui_app.py).
 

@@ -157,6 +157,7 @@ def build_epub(
     images_dir: Path | None,
     cover_path: Path | None,
     illustrations_dir: Path | None = None,
+    lang: str = "zh-CN",
 ):
     """
     Build a strict, EPUBCheck & Google Play Books compatible EPUB 3:
@@ -170,6 +171,7 @@ def build_epub(
     modified_utc = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     safe_title = xml_clean(title)
     safe_author = xml_clean(author)
+    safe_lang = html.escape(str(lang or "zh-CN").strip() or "zh-CN")
     epub_path.parent.mkdir(parents=True, exist_ok=True)
 
     manifest_items: list[str] = []
@@ -198,7 +200,7 @@ def build_epub(
         cover_meta_tag = '    <meta name="cover" content="cover-image"/>'
         cover_xhtml = f"""<?xml version="1.0" encoding="utf-8"?>
 <!DOCTYPE html>
-<html xmlns="http://www.w3.org/1999/xhtml" xml:lang="zh-CN" lang="zh-CN">
+<html xmlns="http://www.w3.org/1999/xhtml" xml:lang="{safe_lang}" lang="{safe_lang}">
 <head>
   <meta charset="utf-8"/>
   <title>封面</title>
@@ -248,7 +250,7 @@ def build_epub(
 
         sec_xhtml = f"""<?xml version="1.0" encoding="utf-8"?>
 <!DOCTYPE html>
-<html xmlns="http://www.w3.org/1999/xhtml" xml:lang="zh-CN" lang="zh-CN">
+<html xmlns="http://www.w3.org/1999/xhtml" xml:lang="{safe_lang}" lang="{safe_lang}">
 <head>
   <meta charset="utf-8"/>
   <title>{html.escape(sec_title)}</title>
@@ -293,7 +295,7 @@ div.illust img { max-width: 100%; height: auto; }
 
     nav_xhtml = f"""<?xml version="1.0" encoding="utf-8"?>
 <!DOCTYPE html>
-<html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops" xml:lang="zh-CN" lang="zh-CN">
+<html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops" xml:lang="{safe_lang}" lang="{safe_lang}">
 <head>
   <meta charset="utf-8"/>
   <title>目录</title>
@@ -327,12 +329,12 @@ div.illust img { max-width: 100%; height: auto; }
     validate_xml(toc_ncx, "OEBPS/toc.ncx")
 
     opf = f"""<?xml version="1.0" encoding="utf-8"?>
-<package xmlns="http://www.idpf.org/2007/opf" version="3.0" unique-identifier="BookId" xml:lang="zh-CN">
+<package xmlns="http://www.idpf.org/2007/opf" version="3.0" unique-identifier="BookId" xml:lang="{safe_lang}">
   <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
     <dc:identifier id="BookId">{book_id}</dc:identifier>
     <dc:title>{html.escape(safe_title)}</dc:title>
     <dc:creator>{html.escape(safe_author)}</dc:creator>
-    <dc:language>zh-CN</dc:language>
+    <dc:language>{safe_lang}</dc:language>
     <meta property="dcterms:modified">{modified_utc}</meta>
 {cover_meta_tag}
   </metadata>
@@ -385,8 +387,9 @@ def main():
     parser.add_argument("--no-blank-line", action="store_true", help="Do not insert blank lines between paragraphs")
     parser.add_argument("--quote-style", choices=["keep", "cn"], default="keep", help="Keep Japanese 「」『』 quotes or convert to Chinese “”‘’")
     parser.add_argument("--epub", default="", help="Export EPUB 3: pass 'auto', a directory (e.g. 'work/'), or explicit .epub path; 'auto'/dir uses <title>.epub")
-    parser.add_argument("--title", default="轻小说译本", help="Book title (also used as default filename for TXT & EPUB)")
+    parser.add_argument("--title", default="translated_book", help="Book title (also used as default filename for TXT & EPUB)")
     parser.add_argument("--author", default="Unknown", help="Author name for EPUB metadata")
+    parser.add_argument("--lang", default="zh-CN", help="Target/EPUB language code (BCP 47, default: zh-CN)")
     parser.add_argument("--images-dir", default="", help="Original screenshots directory (used for cover & embedded illustrations)")
     parser.add_argument("--cover", default="", help="Explicit cover image path (defaults to the first image in --images-dir)")
     args = parser.parse_args()
@@ -432,11 +435,12 @@ def main():
         if gt_input_dir and (gt_input_dir / jf.name).is_file():
             jp_items = json.loads((gt_input_dir / jf.name).read_text(encoding="utf-8"))
 
-        # Untranslated Japanese check
-        joined_text = "".join(extract_message(x) for x in zh_items)
-        kana_ratio = len(KANA_RE.findall(joined_text)) / max(1, len(joined_text))
-        if kana_ratio > 0.15:
-            untranslated_files.append((jf.name, kana_ratio))
+        # Untranslated Japanese check (skip when target language is Japanese)
+        if not (args.lang or "").strip().lower().startswith("ja"):
+            joined_text = "".join(extract_message(x) for x in zh_items)
+            kana_ratio = len(KANA_RE.findall(joined_text)) / max(1, len(joined_text))
+            if kana_ratio > 0.15:
+                untranslated_files.append((jf.name, kana_ratio))
 
         sec_elements: list[dict] = list(leading_illusts) if file_idx == 1 else []
         for i, item in enumerate(zh_items):
@@ -535,6 +539,7 @@ def main():
             images_dir,
             cover_path,
             illustrations_dir=illustrations_dir,
+            lang=args.lang,
         )
         cover_info = cover_path.name if cover_path else "None"
         print(

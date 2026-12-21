@@ -449,7 +449,7 @@ class TestLocalGendicAndReview(unittest.TestCase):
             nonlocal stage1_count, stage2_count
             payload = json.loads(data.decode("utf-8"))
             user_text = payload["messages"][1]["content"]
-            if "日文轻小说片段" in user_text:
+            if "原文片段" in user_text:
                 stage1_count += 1
                 entries = [
                     {"jp": "ケミィ", "zh": "凯米", "category": "人名", "note": "女性，人鱼"},
@@ -762,7 +762,14 @@ class TestGuiAppLocalLlm(unittest.TestCase):
 
 
 class TestTargetLanguageSelection(unittest.TestCase):
-    def test_normalize_target_lang(self):
+    def test_normalize_source_and_target_lang(self):
+        self.assertEqual(gbt.normalize_source_lang(None), "auto")
+        self.assertEqual(gbt.normalize_source_lang(""), "auto")
+        self.assertEqual(gbt.normalize_source_lang("auto"), "auto")
+        self.assertEqual(gbt.normalize_source_lang("en-US"), "en")
+        self.assertEqual(gbt.normalize_source_lang("zh_cn"), "zh-CN")
+        self.assertEqual(gbt.normalize_source_lang("Italian"), "Italian")
+
         self.assertEqual(gbt.normalize_target_lang(None), "zh-CN")
         self.assertEqual(gbt.normalize_target_lang(""), "zh-CN")
         self.assertEqual(gbt.normalize_target_lang("en-US"), "en")
@@ -770,29 +777,47 @@ class TestTargetLanguageSelection(unittest.TestCase):
         self.assertEqual(gbt.normalize_target_lang("kr"), "ko")
         self.assertEqual(gbt.normalize_target_lang("Portuguese"), "Portuguese")
 
-    def test_translation_prompts(self):
+    def test_translation_prompts_general_and_multilang(self):
         self.assertEqual(gbt.get_translation_system_instruction("zh-CN"), gbt.SYSTEM_INSTRUCTION)
-        tw_prompt = gbt.get_translation_system_instruction("zh-TW")
-        self.assertIn("繁體中文", tw_prompt)
-        en_prompt = gbt.get_translation_system_instruction("en")
-        self.assertIn("English", en_prompt)
-        self.assertIn('"zh"', en_prompt)
+        for src, tgt, expected_tokens in (
+            ("en", "zh-CN", ("English", "简体中文")),
+            ("zh-CN", "en", ("Simplified Chinese", "English", '"zh"')),
+            ("en", "ja", ("English", "Japanese", '"zh"')),
+            ("ko", "fr", ("Korean", "French", '"zh"')),
+            ("auto", "de", ("German", '"zh"')),
+            ("auto", "zh-TW", ("繁體中文",)),
+        ):
+            prompt = gbt.get_translation_system_instruction(tgt, src)
+            for tok in expected_tokens:
+                self.assertIn(tok, prompt)
+            self.assertNotIn("轻小说", prompt)
+            self.assertNotIn("輕小說", prompt)
+            self.assertNotIn("light-novel", prompt.lower())
+            self.assertNotIn("light novel", prompt.lower())
 
-    def test_review_and_gendic_prompts(self):
-        en_review = gbt.get_review_system_instruction("en")
+    def test_review_and_gendic_prompts_general_and_multilang(self):
+        en_review = gbt.get_review_system_instruction("en", "zh-CN")
         self.assertIn("English", en_review)
+        self.assertIn("Simplified Chinese", en_review)
         self.assertIn('"zh"', en_review)
+        self.assertNotIn("light-novel", en_review.lower())
+        self.assertNotIn("轻小说", gbt.REVIEW_SYSTEM_INSTRUCTION)
 
-        s1, s2, ls1, ls2 = gbt.get_gendic_prompts("en")
+        s1, s2, ls1, ls2 = gbt.get_gendic_prompts("fr", "ko")
         for text in (s1, s2, ls1, ls2):
-            self.assertIn("English", text)
+            self.assertIn("French", text)
+            self.assertNotIn("light-novel", text.lower())
+        for text in (s1, ls1):
+            self.assertIn("Korean", text)
         for text in (s1, s2, ls1):
             self.assertIn("zh", text)
         for cat in gbt.GENDIC_CATEGORIES:
             self.assertIn(cat, s1)
             self.assertIn(cat, s2)
+        self.assertNotIn("轻小说", gbt.GENDIC_STAGE1_PROMPT)
+        self.assertNotIn("轻小说", gbt.GENDIC_STAGE2_PROMPT)
 
-    def test_build_batch_and_review_requests_include_target_lang(self):
+    def test_build_batch_and_review_requests_include_source_and_target_lang(self):
         with tempfile.TemporaryDirectory() as tmp:
             t = Path(tmp)
             gt_in = t / "gt_input"
@@ -800,7 +825,7 @@ class TestTargetLanguageSelection(unittest.TestCase):
             gt_in.mkdir()
             gt_out.mkdir()
             (gt_in / "part_001.json").write_text(
-                json.dumps([{"message": "こんにちは"}], ensure_ascii=False),
+                json.dumps([{"message": "Hello world"}], ensure_ascii=False),
                 encoding="utf-8",
             )
             reqs, meta = gbt.build_batch_requests(
@@ -813,11 +838,14 @@ class TestTargetLanguageSelection(unittest.TestCase):
                 context_num=2,
                 limit_files=0,
                 force=True,
-                target_lang="en-US",
+                target_lang="ja",
+                source_lang="en-US",
             )
-            self.assertEqual(meta["target_lang"], "en")
+            self.assertEqual(meta["source_lang"], "en")
+            self.assertEqual(meta["target_lang"], "ja")
             sys_text = reqs[0]["request"]["systemInstruction"]["parts"][0]["text"]
             self.assertIn("English", sys_text)
+            self.assertIn("Japanese", sys_text)
 
             rev_txt = t / "book_en.txt"
             rev_txt.write_text("Hello world.\n", encoding="utf-8")
@@ -831,12 +859,15 @@ class TestTargetLanguageSelection(unittest.TestCase):
                 chunk_size=10,
                 context_num=2,
                 target_lang="en",
+                source_lang="fr",
             )
+            self.assertEqual(r_meta["source_lang"], "fr")
             self.assertEqual(r_meta["target_lang"], "en")
             r_sys = r_reqs[0]["request"]["systemInstruction"]["parts"][0]["text"]
+            self.assertIn("French", r_sys)
             self.assertIn("English", r_sys)
 
-    def test_run_local_translate_uses_target_lang_system_prompt(self):
+    def test_run_local_translate_uses_source_and_target_lang_system_prompt(self):
         with tempfile.TemporaryDirectory() as tmp:
             t = Path(tmp)
             gt_in = t / "gt_input"
@@ -844,7 +875,7 @@ class TestTargetLanguageSelection(unittest.TestCase):
             gt_in.mkdir()
             gt_out.mkdir()
             (gt_in / "part_001.json").write_text(
-                json.dumps([{"message": "おはようございます"}], ensure_ascii=False),
+                json.dumps([{"message": "Bonjour"}], ensure_ascii=False),
                 encoding="utf-8",
             )
             client = gbt.LocalLLMClient(model="qwen4-35b-a3b", context_length=100000)
@@ -852,7 +883,7 @@ class TestTargetLanguageSelection(unittest.TestCase):
 
             def fake_call_json(**kwargs):
                 captured.append(kwargs["system_prompt"])
-                return {"translations": [{"id": 0, "zh": "Good morning."}]}, (10, 5, 0)
+                return {"translations": [{"id": 0, "zh": "Hello."}]}, (10, 5, 0)
 
             with mock.patch.object(client, "call_json", side_effect=fake_call_json):
                 gbt.run_local_translate(
@@ -866,22 +897,68 @@ class TestTargetLanguageSelection(unittest.TestCase):
                     force=True,
                     workers=1,
                     target_lang="en",
+                    source_lang="fr",
                 )
             self.assertTrue(captured)
+            self.assertIn("French", captured[0])
             self.assertIn("English", captured[0])
+            state = json.loads((t / "state.json").read_text(encoding="utf-8"))
+            self.assertEqual(state["source_lang"], "fr")
+            self.assertEqual(state["target_lang"], "en")
             out_items = json.loads((gt_out / "part_001.json").read_text(encoding="utf-8"))
-            self.assertEqual(out_items[0]["message"], "Good morning.")
+            self.assertEqual(out_items[0]["message"], "Hello.")
 
-    def test_gui_target_lang_wiring(self):
+    def test_ocr_prompts_and_epub_lang_metadata(self):
+        import zipfile
+        import ocr_extract
+        import txt_to_epub
+
+        auto_sys, auto_usr = ocr_extract.get_ocr_prompts("auto")
+        self.assertNotIn("light-novel", auto_sys.lower())
+        self.assertNotIn("轻小说", auto_usr)
+        self.assertNotIn("日文", auto_usr)
+
+        en_sys, en_usr = ocr_extract.get_ocr_prompts("en")
+        self.assertIn("en", en_sys)
+        self.assertIn("en", en_usr)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            epub_path = Path(tmp) / "sample_en.epub"
+            chapters = [{"title": "Chapter 1", "level": 1, "elements": [{"type": "text", "raw_text": "Hello world."}]}]
+            txt_to_epub.build_epub(epub_path, "Sample Book", "Author", chapters, None, None, lang="en")
+            with zipfile.ZipFile(epub_path, "r") as zf:
+                opf = zf.read("OEBPS/content.opf").decode("utf-8")
+                ch = zf.read("OEBPS/chap_001.xhtml").decode("utf-8")
+            self.assertIn("<dc:language>en</dc:language>", opf)
+            self.assertIn('xml:lang="en"', opf)
+            self.assertIn('lang="en"', ch)
+
+    def test_gui_source_and_target_lang_wiring(self):
+        self.assertIn("batch_source_lang", gui_app.ALLOWED_SETTING_KEYS)
         self.assertIn("batch_target_lang", gui_app.ALLOWED_SETTING_KEYS)
+        self.assertIn('id="batch_source_lang"', gui_app.HTML_PAGE)
         self.assertIn('id="batch_target_lang"', gui_app.HTML_PAGE)
+        self.assertIn('"batch_source_lang"', gui_app.HTML_PAGE)
         self.assertIn('"batch_target_lang"', gui_app.HTML_PAGE)
 
         cmd_default, _ = gui_app.build_command_for_action("gemini_batch", {"mode": "dry-run"})
+        self.assertEqual(cmd_default[cmd_default.index("--source-lang") + 1], "auto")
         self.assertEqual(cmd_default[cmd_default.index("--target-lang") + 1], "zh-CN")
 
-        cmd_en, _ = gui_app.build_command_for_action("gemini_batch", {"mode": "dry-run", "target_lang": "en"})
-        self.assertEqual(cmd_en[cmd_en.index("--target-lang") + 1], "en")
+        cmd_pair, _ = gui_app.build_command_for_action(
+            "gemini_batch", {"mode": "dry-run", "source_lang": "en", "target_lang": "fr"}
+        )
+        self.assertEqual(cmd_pair[cmd_pair.index("--source-lang") + 1], "en")
+        self.assertEqual(cmd_pair[cmd_pair.index("--target-lang") + 1], "fr")
+
+        cmd_ocr, _ = gui_app.build_command_for_action("ocr", {"source_lang": "ko"})
+        self.assertEqual(cmd_ocr[cmd_ocr.index("--source-lang") + 1], "ko")
+
+        cmd_rec, _ = gui_app.build_command_for_action("from_galtransl", {"lang": "es"})
+        self.assertEqual(cmd_rec[cmd_rec.index("--lang") + 1], "es")
+
+        cmd_epub, _ = gui_app.build_command_for_action("txt_to_epub", {"input_txt": "work/book.txt", "lang": "de"})
+        self.assertEqual(cmd_epub[cmd_epub.index("--lang") + 1], "de")
 
 
 if __name__ == "__main__":

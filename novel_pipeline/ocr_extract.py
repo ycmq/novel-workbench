@@ -29,19 +29,32 @@ except ImportError:
 
 
 DEFAULT_SYSTEM_PROMPT = (
-    "You are a high-precision Japanese light-novel OCR engine. "
-    "Transcribe only the Japanese body text accurately without translating, summarizing, or explaining."
+    "You are a high-precision book and document OCR engine. "
+    "Transcribe only the body text accurately in its original language without translating, summarizing, or explaining."
 )
 
-DEFAULT_USER_PROMPT = """请识别图片中的日文轻小说正文，严格遵守以下规则：
-1. 竖排文本严格按照从右到左、从上到下的阅读顺序输出；若页面为横排，则按从左到右、从上到下输出。
-2. 完全忽略汉字旁的振假名（注音ルビ）、页眉书名、页码、章节装饰线与无关符号。
-3. 按“逻辑自然段”输出，自动把同页内同一自然段的竖排折行拼成一整行，不要按每一竖列机械硬换行；保留段落之间的换行、段首全角缩进（　）以及对话引号（「」『』等）。
-4. 只输出纯日文原文，不要翻译、不要总结、不要加任何说明或 Markdown 代码块。
-5. 插画与地图处理：
-   - 如果整页是纯插画、空白页或整页地图/示意图（地图内的地名、图例、编号说明不要当正文识别），请只输出：[ILLUSTRATION]
-   - 如果页面同时包含正文和插画/地图（图文混排或双页半图半字），请按阅读顺序在正文对应位置单独输出一行：[ILLUSTRATION: x1, y1, x2, y2]，其中 x1, y1, x2, y2 为插画区域的归一化边界框坐标（0~1000 整数，左上角到右下角），不要把插画或地图内部的标注文字识别成正文。
-   - 如果是带章节标题文字的扉页插画（如「第3章 反撃」），先输出章节标题文字，再另起一行输出 [ILLUSTRATION: x1, y1, x2, y2]（整页扉页则直接输出 [ILLUSTRATION]）。"""
+DEFAULT_USER_PROMPT = """请识别图片中的书籍或文档正文，严格遵守以下规则：
+1. 若页面为竖排文本，严格按照从右到左、从上到下的阅读顺序输出；若页面为横排，则按从左到右、从上到下输出。
+2. 忽略注音/振假名（ルビ）、页眉书名、页码、装饰线与无关符号。
+3. 按“逻辑自然段”输出，自动把同页内同一自然段的排版折行拼成一整行，保留段落之间的换行与原有引号/缩进。
+4. 只输出原文正文，不要翻译、不要总结、不要加任何说明或 Markdown 代码块。
+5. 插画与图表处理：
+   - 如果整页是纯插画、空白页或整页地图/示意图（图内的地名、图例、编号说明不要当正文识别），请只输出：[ILLUSTRATION]
+   - 如果页面同时包含正文和插画/图表（图文混排或双页半图半字），请按阅读顺序在正文对应位置单独输出一行：[ILLUSTRATION: x1, y1, x2, y2]，其中 x1, y1, x2, y2 为插画区域的归一化边界框坐标（0~1000 整数，左上角到右下角），不要把插画或图表内部的标注文字识别成正文。
+   - 如果是带章节标题文字的扉页插画，先输出章节标题文字，再另起一行输出 [ILLUSTRATION: x1, y1, x2, y2]（整页扉页则直接输出 [ILLUSTRATION]）。"""
+
+
+def get_ocr_prompts(source_lang: str = "auto") -> tuple[str, str]:
+    """Return (system_prompt, user_prompt) tailored to source_lang ('auto' for language-agnostic)."""
+    raw = str(source_lang or "").strip()
+    if not raw or raw.lower() in ("auto", "detect", "auto-detect"):
+        return DEFAULT_SYSTEM_PROMPT, DEFAULT_USER_PROMPT
+    sys_p = (
+        f"You are a high-precision book and document OCR engine for {raw} text. "
+        f"Transcribe only the {raw} body text accurately in its original language without translating, summarizing, or explaining."
+    )
+    user_p = f"{DEFAULT_USER_PROMPT}\n6. 原文语言：{raw}（请保持原语言转录，切勿翻译）。"
+    return sys_p, user_p
 
 THINK_TAG_RE = re.compile(r"<think>.*?</think>", flags=re.DOTALL)
 ILLUST_ONLY_LINE_RE = re.compile(
@@ -131,6 +144,8 @@ def call_vision_api(
     api_key: str,
     timeout: int,
     send_disable_thinking: bool,
+    system_prompt: str = DEFAULT_SYSTEM_PROMPT,
+    user_prompt: str = DEFAULT_USER_PROMPT,
 ) -> str:
     url = api_base.rstrip("/")
     if not url.endswith("/chat/completions"):
@@ -139,11 +154,11 @@ def call_vision_api(
     payload: dict = {
         "model": model,
         "messages": [
-            {"role": "system", "content": DEFAULT_SYSTEM_PROMPT},
+            {"role": "system", "content": system_prompt},
             {
                 "role": "user",
                 "content": [
-                    {"type": "text", "text": DEFAULT_USER_PROMPT},
+                    {"type": "text", "text": user_prompt},
                     {"type": "image_url", "image_url": {"url": data_uri}},
                 ],
             },
@@ -202,12 +217,13 @@ def load_checkpoint(path: Path) -> dict:
 
 def main():
     parser = argparse.ArgumentParser(
-        description="Stage 1: Batch OCR BookWalker Japanese novel screenshots using local Qwen3.8-27B."
+        description="Stage 1: Batch OCR book/document screenshots via an OpenAI-compatible vision endpoint."
     )
     parser.add_argument("--input-dir", default="../output", help="Directory containing screenshot images")
     parser.add_argument("--output", default="work/ocr_pages.json", help="Checkpoint & output JSON path")
     parser.add_argument("--api-base", default="http://127.0.0.1:8080/v1", help="OpenAI-compatible base URL")
     parser.add_argument("--model", default="qwen3.8-27b", help="Model name on llama.cpp / vLLM")
+    parser.add_argument("--source-lang", default="auto", help="Source document language or 'auto' (default: auto)")
     parser.add_argument("--api-key", default="sk-local", help="API key if required by server")
     parser.add_argument("--temperature", type=float, default=0.15, help="Sampling temperature (0.1~0.3 recommended)")
     parser.add_argument("--presence-penalty", type=float, default=0.3, help="Presence penalty (0.2~0.5 recommended)")
@@ -241,10 +257,12 @@ def main():
 
     out_path = Path(args.output)
     checkpoint = load_checkpoint(out_path)
+    ocr_sys_prompt, ocr_user_prompt = get_ocr_prompts(args.source_lang)
     checkpoint["meta"] = {
         "input_dir": str(input_dir.resolve()),
         "model": args.model,
         "api_base": args.api_base,
+        "source_lang": str(args.source_lang or "auto").strip() or "auto",
         "total_images": len(images),
         "page_order": [p.name for p in images],
         "crop_margins": list(crop_margins),
@@ -294,6 +312,8 @@ def main():
                     api_key=args.api_key,
                     timeout=args.timeout,
                     send_disable_thinking=not args.no_chat_template_kwargs,
+                    system_prompt=ocr_sys_prompt,
+                    user_prompt=ocr_user_prompt,
                 )
                 elapsed = round(time.time() - t0, 2)
                 is_illust = is_pure_illustration_text(text)
