@@ -1329,6 +1329,10 @@ class LocalLLMClient:
             self.thinking = "low"
         elif self.thinking not in ("off", "low", "medium", "high", "xhigh", "server"):
             self.thinking = "off"
+        # Forced-thinking models (e.g. Muse Glimmer 1.5) reject/ignore "off" and silently fall back to xhigh;
+        # map "off" to their minimum valid effort ("low") so latency and thinking tokens stay bounded.
+        if self.thinking == "off" and _is_forced_thinking_model(self.model):
+            self.thinking = "low"
         self.thinking_enabled = self.thinking in ("low", "medium", "high", "xhigh")
         self.temperature = float(temperature)
         self.presence_penalty = float(presence_penalty)

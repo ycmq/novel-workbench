@@ -1646,17 +1646,20 @@ def build_command_for_action(action: str, params: dict) -> tuple[list[str], Path
             to_pipeline_rel(state_file),
             "--model",
             model_val,
-            "--thinking-level",
-            str(params.get("thinking_level") or "low").strip(),
             "--chunk-size",
             str(int(params.get("chunk_size") or 20)),
             "--context-num",
             str(int(params.get("context_num") if params.get("context_num") not in (None, "") else 5)),
             "--limit-files",
             str(int(params.get("limit_files") or 0)),
-            "--poll-interval",
-            str(int(params.get("poll_interval") or 20)),
         ]
+        if provider != "local":
+            cmd.extend([
+                "--thinking-level",
+                str(params.get("thinking_level") or "low").strip(),
+                "--poll-interval",
+                str(int(params.get("poll_interval") or 20)),
+            ])
         if provider == "local":
             local_thinking = str(params.get("local_thinking") or "off").strip().lower()
             if local_thinking == "on":

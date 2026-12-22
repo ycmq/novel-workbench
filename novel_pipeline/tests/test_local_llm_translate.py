@@ -168,8 +168,10 @@ class TestLocalLLMClientAdaptation(unittest.TestCase):
         self.assertNotIn("chat_template_kwargs", srv_payload)
 
     def test_forced_thinking_model_skips_response_format_and_whitespace_downgrades(self):
-        # 1. Known forced-thinking model (muse-glimmer) skips response_format proactively even when thinking="off"
+        # 1. Known forced-thinking model (muse-glimmer) clamps thinking="off" -> "low", skips response_format & enable_thinking
         glimmer = gbt.LocalLLMClient(model="muse-glimmer-1.5-uncensored", thinking="off")
+        self.assertEqual(glimmer.thinking, "low")
+        self.assertTrue(glimmer.thinking_enabled)
         self.assertEqual(glimmer._response_format_mode, "none")
         glimmer_payloads = []
 
@@ -192,6 +194,8 @@ class TestLocalLLMClientAdaptation(unittest.TestCase):
         self.assertEqual(parsed["translations"][0]["zh"], "偷渡")
         self.assertEqual(len(glimmer_payloads), 1)
         self.assertNotIn("response_format", glimmer_payloads[0])
+        self.assertNotIn("chat_template_kwargs", glimmer_payloads[0])
+        self.assertEqual(glimmer_payloads[0]["reasoning_effort"], "low")
 
         # 2. Unknown forced-thinking server returning HTTP 200 whitespace under json_schema auto-downgrades immediately
         generic = gbt.LocalLLMClient(model="custom-forced-thinker", thinking="off")
@@ -693,6 +697,8 @@ class TestGuiAppLocalLlm(unittest.TestCase):
         self.assertEqual(cmd_local[cmd_local.index("--model") + 1], "qwen4-35b-a3b")
         self.assertEqual(cmd_local[cmd_local.index("--local-context-length") + 1], "100000")
         self.assertEqual(cmd_local[cmd_local.index("--local-thinking") + 1], "off")
+        self.assertNotIn("--thinking-level", cmd_local)
+        self.assertNotIn("--poll-interval", cmd_local)
         self.assertNotIn("secret-local-token", " ".join(cmd_local))
         self.assertNotIn("secret-gemini-token", " ".join(cmd_local))
 
@@ -720,9 +726,11 @@ class TestGuiAppLocalLlm(unittest.TestCase):
             self.assertEqual(cmd_t[cmd_t.index("--local-thinking") + 1], exp_val)
 
         # Backwards compatible Gemini default
-        cmd_gem, _ = gui_app.build_command_for_action("gemini_batch", {"mode": "dry-run"})
+        cmd_gem, _ = gui_app.build_command_for_action("gemini_batch", {"mode": "dry-run", "thinking_level": "medium"})
         self.assertEqual(cmd_gem[cmd_gem.index("--provider") + 1], "gemini")
         self.assertEqual(cmd_gem[cmd_gem.index("--model") + 1], "gemini-4-helium")
+        self.assertEqual(cmd_gem[cmd_gem.index("--thinking-level") + 1], "medium")
+        self.assertIn("--poll-interval", cmd_gem)
 
         cmd_gem_explicit, _ = gui_app.build_command_for_action("gemini_batch", {"mode": "dry-run", "model": "gemini-4-helium"})
         self.assertEqual(cmd_gem_explicit[cmd_gem_explicit.index("--model") + 1], "gemini-4-helium")
