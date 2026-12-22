@@ -378,7 +378,7 @@ def main():
     parser = argparse.ArgumentParser(
         description="Reconstruct readable Simplified Chinese TXT and Google Play Books compatible EPUB 3 from GalTransl JSON output."
     )
-    parser.add_argument("--gt-output-dir", default="galtransl_project/gt_output", help="Directory containing GalTransl translated JSON files")
+    parser.add_argument("--gt-output-dir", default="translation/output", help="Directory containing translated JSON files")
     parser.add_argument("--output", default="auto", help="Output Chinese TXT path, directory, or 'auto' (uses work/<title>.txt)")
     parser.add_argument("--manifest", default="work/manifest.json", help="Optional manifest.json from text_to_galtransl.py (for ordering & illustrations)")
     parser.add_argument("--gt-input-dir", default="", help="Optional original gt_input dir to also export bilingual TXT")

@@ -3311,8 +3311,8 @@ def main():
         default="run",
     )
     parser.add_argument("--provider", choices=["gemini", "local"], default="gemini")
-    parser.add_argument("--gt-input-dir", default="galtransl_project/gt_input")
-    parser.add_argument("--gt-output-dir", default="galtransl_project/gt_output")
+    parser.add_argument("--gt-input-dir", default="translation/input")
+    parser.add_argument("--gt-output-dir", default="translation/output")
     parser.add_argument("--dict-file", default="")
     parser.add_argument("--jp-txt", default="")
     parser.add_argument("--review-txt", default="")

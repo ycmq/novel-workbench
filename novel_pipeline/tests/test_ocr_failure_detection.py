@@ -108,6 +108,23 @@ class TestDuplicateOcrDetection(unittest.TestCase):
         # Clean single-pass page has zero issues
         self.assertEqual(ocr_extract.detect_page_ocr_issues(SAMPLE_CLEAN_JP_PAGE), [])
 
+    def test_templated_rules_checklist_does_not_false_positive_as_duplicate_ocr(self):
+        # Legitimate structured game/tour rules with recurring 30-55 char boilerplate clauses
+        templated_page = (
+            "・課題修了後、地図係は地図上を自由に三回移動し、次の目的地をお決めください。\n\n"
+            "〈第六チェックポイントに着いたら〉\n"
+            "・もし今トルコの空港を利用可能であれば、地図はそのままにしてください。そうでないのなら、地図上から最もトルコの空港に近い都市を消してください。\n"
+            "・粘土を材料にした彫塑で、コペルニクスの頭部を再現してください。\n"
+            "・課題修了後、地図係は地図上を自由に三回移動し、次の目的地をお決めください。\n\n"
+            "〈第七チェックポイントに着いたら〉\n"
+            "・もし孤島もしくはアルバニアの首都に今いるのであれば、地図はそのままにしてください。そうでないのなら、地図上から孤島ひとつとアルバニアの首都を消してください。\n"
+            "・粘土を材料にした彫塑で、伊達政宗の頭部を再現してください。\n"
+            "・課題修了後、地図係は地図上を自由に三回移動し、次の目的地をお決めください。\n\n"
+            "〈第八チェックポイントに着いたら〉\n"
+            "・もし今スペインまたはギリシャにいるのであれば、地図はそのままにしてください。そうでないのなら、両国の都市をひとつずつ消してください。"
+        )
+        self.assertEqual(ocr_extract.detect_page_ocr_issues(templated_page), [])
+
     def test_audit_detects_crosspage_exact_and_overlap_duplicates(self):
         page1 = SAMPLE_CLEAN_JP_PAGE
         # Page 2 identical to page 1, different image SHA -> error
@@ -585,6 +602,12 @@ class TestStage2AndGuiOcrAudit(unittest.TestCase):
         self.assertIn('id="ocrAuditBox"', gui_app.HTML_PAGE)
         self.assertIn('id="btnRetryAnomalousOcr"', gui_app.HTML_PAGE)
         self.assertIn("/api/ocr/audit", gui_app.HTML_PAGE)
+        # t(key, ...args) invokes functional I18N values directly and returns a string;
+        # never double-call t("key")(...) which throws TypeError and stalls UI updates.
+        self.assertIsNone(re.search(r'\bt\("[^"]+"\)\(', gui_app.HTML_PAGE))
+        self.assertIn('t("msgOcrAuditClean",', gui_app.HTML_PAGE)
+        self.assertIn('t("msgOcrAuditSummary",', gui_app.HTML_PAGE)
+        self.assertIn('t("msgOcrAuditFailed",', gui_app.HTML_PAGE)
 
         # Verify I18N.en has zero CJK characters
         m_en = re.search(r"en:\s*\{(.*?)\n  \}\s*\n\};", gui_app.HTML_PAGE, flags=re.DOTALL)

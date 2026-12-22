@@ -212,6 +212,25 @@ def sanitize_slug(raw: str) -> str:
     return slug or "project"
 
 
+DEFAULT_TRANSLATION_DIR = "translation"
+
+
+def resolve_translation_io_dirs(trans_dir: Path) -> tuple[Path, Path]:
+    """
+    Resolve (input_dir, output_dir) inside a project's translation directory.
+    New projects use `input/` and `output/`; existing legacy projects that already have
+    `gt_input/` or `gt_output/` (and no `input/`/`output/`) keep using the legacy names seamlessly.
+    """
+    new_in = trans_dir / "input"
+    new_out = trans_dir / "output"
+    legacy_in = trans_dir / "gt_input"
+    legacy_out = trans_dir / "gt_output"
+    use_legacy = (legacy_in.is_dir() or legacy_out.is_dir()) and not (new_in.is_dir() or new_out.is_dir())
+    if use_legacy:
+        return legacy_in, legacy_out
+    return new_in, new_out
+
+
 def _guess_project_for_work_dir(work_dir: Path) -> dict:
     wname = work_dir.name
     if wname == "work":
@@ -224,12 +243,21 @@ def _guess_project_for_work_dir(work_dir: Path) -> dict:
         suffix = wname[len("work"):]
         slug = sanitize_slug(wname)
 
-    # Match GalTransl directory
+    # Match translation directory (prefer new `translation*`, fall back to existing legacy `galtransl_project*`)
     gt_candidates = []
     if wname == "work":
-        gt_candidates.append(PIPELINE_DIR / "galtransl_project")
+        gt_candidates.extend([
+            PIPELINE_DIR / DEFAULT_TRANSLATION_DIR,
+            PIPELINE_DIR / "galtransl_project",
+        ])
     else:
         clean_suf = suffix.lstrip("_")
+        if clean_suf:
+            gt_candidates.extend([
+                PIPELINE_DIR / f"{DEFAULT_TRANSLATION_DIR}_{clean_suf}",
+                PIPELINE_DIR / f"{DEFAULT_TRANSLATION_DIR}{clean_suf}",
+            ])
+        gt_candidates.append(PIPELINE_DIR / f"{DEFAULT_TRANSLATION_DIR}_{slug}")
         if clean_suf:
             gt_candidates.extend([
                 PIPELINE_DIR / f"galtransl_project_{clean_suf}",
@@ -319,13 +347,13 @@ def build_series_default_paths(slug: str, series_dir_rel: str = "") -> dict[str,
         return {
             "images_dir": f"{vol_base}/images",
             "work_dir": f"{vol_base}/work",
-            "galtransl_dir": f"{vol_base}/galtransl_project",
+            "galtransl_dir": f"{vol_base}/{DEFAULT_TRANSLATION_DIR}",
             "dict_file": f"{sdir}/系列GPT字典.txt",
         }
     return {
         "images_dir": "../output" if slug == "default" else f"../output_{slug}",
         "work_dir": "work" if slug == "default" else f"work_{slug}",
-        "galtransl_dir": "galtransl_project" if slug == "default" else f"galtransl_project_{slug}",
+        "galtransl_dir": DEFAULT_TRANSLATION_DIR if slug == "default" else f"{DEFAULT_TRANSLATION_DIR}_{slug}",
         "dict_file": "",
     }
 
@@ -336,7 +364,9 @@ def _guess_series_project(series_dir: Path, vol_dir: Path, work_dir: Path) -> di
     series_slug = sanitize_slug(series_name)
     slug = vol_slug if vol_slug.startswith(series_slug) else sanitize_slug(f"{series_slug}_{vol_slug}")
 
-    gt_dir = vol_dir / "galtransl_project"
+    gt_dir = vol_dir / DEFAULT_TRANSLATION_DIR
+    if not gt_dir.is_dir() and (vol_dir / "galtransl_project").is_dir():
+        gt_dir = vol_dir / "galtransl_project"
     img_dir = vol_dir / "images"
     if not img_dir.is_dir() and (vol_dir / "output").is_dir():
         img_dir = vol_dir / "output"
@@ -438,7 +468,7 @@ def resolve_project_dict_path(proj: dict) -> Path:
     raw_series_dir = str(proj.get("series_dir") or "").strip()
     if raw_series_dir:
         return resolve_safe_path(raw_series_dir) / "系列GPT字典.txt"
-    gt_dir = resolve_safe_path(proj.get("galtransl_dir") or "galtransl_project")
+    gt_dir = resolve_safe_path(proj.get("galtransl_dir") or DEFAULT_TRANSLATION_DIR)
     return gt_dir / "项目GPT字典.txt"
 
 
@@ -509,6 +539,8 @@ def compute_project_stats(proj: dict) -> dict:
         "jp_clean_exists": False,
         "gt_input_count": 0,
         "gt_output_count": 0,
+        "input_subdir": "input",
+        "output_subdir": "output",
         "config_exists": False,
         "dict_exists": False,
         "dict_entries": 0,
@@ -535,10 +567,11 @@ def compute_project_stats(proj: dict) -> dict:
     except Exception:
         pass
     try:
-        gt_dir = resolve_safe_path(proj.get("galtransl_dir") or "galtransl_project")
+        gt_dir = resolve_safe_path(proj.get("galtransl_dir") or DEFAULT_TRANSLATION_DIR)
+        gt_in, gt_out = resolve_translation_io_dirs(gt_dir)
+        stats["input_subdir"] = gt_in.name
+        stats["output_subdir"] = gt_out.name
         if gt_dir.is_dir():
-            gt_in = gt_dir / "gt_input"
-            gt_out = gt_dir / "gt_output"
             if gt_in.is_dir():
                 stats["gt_input_count"] = sum(
                     1 for f in gt_in.iterdir() if f.is_file() and f.suffix.lower() == ".json"
@@ -582,7 +615,8 @@ def init_project_files(
         raw_series_dir = str(proj.get("series_dir") or "").strip()
         if raw_series_dir:
             dirs_to_create.append(resolve_safe_path(raw_series_dir))
-        dirs_to_create.extend([img_dir, work_dir, gt_dir, gt_dir / "gt_input", gt_dir / "gt_output"])
+        io_in, io_out = resolve_translation_io_dirs(gt_dir)
+        dirs_to_create.extend([img_dir, work_dir, gt_dir, io_in, io_out])
         for d in dirs_to_create:
             rel = to_pipeline_rel(d)
             if d.exists():
@@ -832,7 +866,11 @@ def discover_workspace_assets() -> dict:
             scan_bases.append(rb)
 
     for p in sorted(PIPELINE_DIR.iterdir(), key=lambda p: natural_key(p.name)):
-        if p.is_dir() and (p.name.startswith("work") or p.name.startswith("galtransl_project")):
+        if p.is_dir() and (
+            p.name.startswith("work")
+            or p.name.startswith(DEFAULT_TRANSLATION_DIR)
+            or p.name.startswith("galtransl_project")
+        ):
             _add_base(p)
     for proj in projects:
         try:
@@ -867,13 +905,15 @@ def discover_workspace_assets() -> dict:
         gt_in_count = active_proj["stats"]["gt_input_count"]
         gt_out_count = active_proj["stats"]["gt_output_count"]
     else:
-        gt_out_dir = PIPELINE_DIR / "galtransl_project" / "gt_output"
+        default_gt = PIPELINE_DIR / DEFAULT_TRANSLATION_DIR
+        if not default_gt.is_dir() and (PIPELINE_DIR / "galtransl_project").is_dir():
+            default_gt = PIPELINE_DIR / "galtransl_project"
+        gt_in_dir, gt_out_dir = resolve_translation_io_dirs(default_gt)
         gt_out_count = (
             sum(1 for f in gt_out_dir.iterdir() if f.is_file() and f.suffix.lower() == ".json")
             if gt_out_dir.is_dir()
             else 0
         )
-        gt_in_dir = PIPELINE_DIR / "galtransl_project" / "gt_input"
         gt_in_count = (
             sum(1 for f in gt_in_dir.iterdir() if f.is_file() and f.suffix.lower() == ".json")
             if gt_in_dir.is_dir()
@@ -1425,7 +1465,7 @@ def build_command_for_action(action: str, params: dict) -> tuple[list[str], Path
     if action == "to_galtransl":
         in_path = resolve_safe_path(params.get("input") or "work/ocr_pages.json")
         jp_txt = resolve_safe_path(params.get("jp_txt") or "work/book_jp_clean.txt")
-        gt_in = resolve_safe_path(params.get("gt_input_dir") or "galtransl_project/gt_input")
+        gt_in = resolve_safe_path(params.get("gt_input_dir") or f"{DEFAULT_TRANSLATION_DIR}/input")
         manifest = resolve_safe_path(params.get("manifest") or "work/manifest.json")
         merge_log = resolve_safe_path(params.get("merge_log") or "work/merge_audit.log")
         cmd = [
@@ -1460,7 +1500,7 @@ def build_command_for_action(action: str, params: dict) -> tuple[list[str], Path
         return cmd, PIPELINE_DIR
 
     if action == "from_galtransl":
-        gt_out = resolve_safe_path(params.get("gt_output_dir") or "galtransl_project/gt_output")
+        gt_out = resolve_safe_path(params.get("gt_output_dir") or f"{DEFAULT_TRANSLATION_DIR}/output")
         manifest = resolve_safe_path(params.get("manifest") or "work/manifest.json")
         cmd = [
             sys.executable,
@@ -1577,8 +1617,8 @@ def build_command_for_action(action: str, params: dict) -> tuple[list[str], Path
         if provider == "local" and mode in ("submit", "status", "review-submit", "review-status"):
             raise ValueError(f"Mode '{mode}' is only supported for Gemini Batch API, not local LLM")
 
-        gt_in = resolve_safe_path(params.get("gt_input_dir") or "galtransl_project/gt_input")
-        gt_out = resolve_safe_path(params.get("gt_output_dir") or "galtransl_project/gt_output")
+        gt_in = resolve_safe_path(params.get("gt_input_dir") or f"{DEFAULT_TRANSLATION_DIR}/input")
+        gt_out = resolve_safe_path(params.get("gt_output_dir") or f"{DEFAULT_TRANSLATION_DIR}/output")
         state_file = resolve_safe_path(params.get("state_file") or "work/batch_state.json")
         if provider == "local":
             model_val = str(params.get("local_model") or params.get("model") or "qwen4-35b-a3b").strip()
@@ -2327,8 +2367,8 @@ HTML_PAGE = r"""<!DOCTYPE html>
             <input type="text" id="proj_work_dir" value="work" oninput="markProjPathEdited('work')"/>
           </div>
           <div class="field">
-            <label data-i18n="lblProjGtDir">GalTransl 项目目录</label>
-            <input type="text" id="proj_gt_dir" value="galtransl_project" oninput="markProjPathEdited('gt')"/>
+            <label data-i18n="lblProjGtDir">翻译目录 (translation)</label>
+            <input type="text" id="proj_gt_dir" value="translation" oninput="markProjPathEdited('gt')"/>
           </div>
           <div class="field full">
             <label data-i18n="lblProjDictFile">共享 / 自定义字典路径 (可选，留空使用项目默认字典)</label>
@@ -2343,7 +2383,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
           </div>
         </div>
         <div class="checks">
-          <label class="check-item"><input type="checkbox" id="proj_init_dirs" checked/> <span data-i18n="chkProjInitDirs">创建目录结构 (images / work / gt_input / gt_output)</span></label>
+          <label class="check-item"><input type="checkbox" id="proj_init_dirs" checked/> <span data-i18n="chkProjInitDirs">创建目录结构 (images / work / translation)</span></label>
           <label class="check-item"><input type="checkbox" id="proj_init_config" checked/> <span data-i18n="chkProjInitConfig">生成 config.yaml (不覆盖已有文件)</span></label>
           <label class="check-item"><input type="checkbox" id="proj_init_dict" checked/> <span data-i18n="chkProjInitDict">生成 项目GPT字典.txt (若不存在)</span></label>
         </div>
@@ -2587,8 +2627,8 @@ HTML_PAGE = r"""<!DOCTYPE html>
             <input type="text" id="gt_jp_txt" value="work/book_jp_clean.txt"/>
           </div>
           <div class="field">
-            <label data-i18n="lblGtJsonDir">输出 GalTransl JSON 目录</label>
-            <input type="text" id="gt_json_dir" value="galtransl_project/gt_input"/>
+            <label data-i18n="lblGtJsonDir">输出待翻译 JSON 目录</label>
+            <input type="text" id="gt_json_dir" value="translation/input"/>
           </div>
           <div class="field">
             <label data-i18n="lblManifest">Manifest 路径</label>
@@ -2801,15 +2841,15 @@ HTML_PAGE = r"""<!DOCTYPE html>
 
           <div class="field">
             <label data-i18n="lblBatchDict">术语表路径 (项目GPT字典.txt)</label>
-            <input type="text" id="batch_dict" value="galtransl_project/项目GPT字典.txt"/>
+            <input type="text" id="batch_dict" value="translation/项目GPT字典.txt"/>
           </div>
           <div class="field">
             <label data-i18n="lblBatchGtIn">输入目录 (--gt-input-dir)</label>
-            <input type="text" id="batch_gt_in" value="galtransl_project/gt_input"/>
+            <input type="text" id="batch_gt_in" value="translation/input"/>
           </div>
           <div class="field">
             <label data-i18n="lblBatchGtOut">输出目录 (--gt-output-dir)</label>
-            <input type="text" id="batch_gt_out" value="galtransl_project/gt_output"/>
+            <input type="text" id="batch_gt_out" value="translation/output"/>
           </div>
           <div class="field">
             <label data-i18n="lblBatchState">状态 / 断点记录文件 (--state-file)</label>
@@ -2908,12 +2948,12 @@ HTML_PAGE = r"""<!DOCTYPE html>
         <p class="desc" data-i18n="recDesc">读取 GalTransl 翻译完成的 gt_output JSON，按 manifest 顺序还原插画位置与段落缩进，并校验是否存在漏翻假名。</p>
         <div class="form-grid">
           <div class="field">
-            <label data-i18n="lblGtOutDir">GalTransl 译文目录 (--gt-output-dir)</label>
-            <input type="text" id="rec_gt_out" value="galtransl_project/gt_output"/>
+            <label data-i18n="lblGtOutDir">译文 JSON 目录 (--gt-output-dir)</label>
+            <input type="text" id="rec_gt_out" value="translation/output"/>
           </div>
           <div class="field">
             <label data-i18n="lblGtInDirOpt">原文对比目录 (--gt-input-dir, 双语用)</label>
-            <input type="text" id="rec_gt_in" value="galtransl_project/gt_input"/>
+            <input type="text" id="rec_gt_in" value="translation/input"/>
           </div>
           <div class="field">
             <label data-i18n="lblManifest">Manifest 路径</label>
@@ -3340,14 +3380,14 @@ const I18N = {
     phProjName: "书名 / 项目名称",
     lblProjImgDir: "截图目录 (images_dir)",
     lblProjWorkDir: "工作目录 (work_dir)",
-    lblProjGtDir: "GalTransl 项目目录",
+    lblProjGtDir: "翻译目录 (translation)",
     lblProjDictFile: "共享 / 自定义字典路径 (可选，留空使用项目默认字典)",
     phProjDictFile: "留空使用默认路径（同系列填同一路径即可共享）",
     optProjDictPickNone: "-- 选择已有字典快速填入 --",
     lblProjInheritDict: "从已有项目继承 / 合并字典 (可选，仅在点击保存时执行)",
     optProjInheritNone: "-- 不继承（保持独立或空白）--",
     badgeDictShared: "共享",
-    chkProjInitDirs: "创建目录结构 (images / work / gt_input / gt_output)",
+    chkProjInitDirs: "创建目录结构 (images / work / translation)",
     chkProjInitConfig: "生成 config.yaml (不覆盖已有文件)",
     chkProjInitDict: "生成 项目GPT字典.txt (若不存在)",
     btnSaveInitProj: "保存并生成/初始化项目",
@@ -3725,14 +3765,14 @@ const I18N = {
     phProjName: "Book Title / Project Name",
     lblProjImgDir: "Images Directory (images_dir)",
     lblProjWorkDir: "Work Directory (work_dir)",
-    lblProjGtDir: "GalTransl Project Directory",
+    lblProjGtDir: "Translation Directory (translation)",
     lblProjDictFile: "Shared / Custom Glossary Path (optional; blank = project default)",
     phProjDictFile: "Leave blank for default path (use same path across a series)",
     optProjDictPickNone: "-- Pick existing glossary --",
     lblProjInheritDict: "Inherit / Merge Glossary from Project (optional, runs on save)",
     optProjInheritNone: "-- Do not inherit --",
     badgeDictShared: "Shared",
-    chkProjInitDirs: "Create folders (images / work / gt_input / gt_output)",
+    chkProjInitDirs: "Create folders (images / work / translation)",
     chkProjInitConfig: "Create config.yaml (skip if exists)",
     chkProjInitDict: "Create project glossary file (skip if exists)",
     btnSaveInitProj: "Save & Initialize Project",
@@ -4177,22 +4217,22 @@ function derivePathsFromWorkDir(workDir) {
   const parts = clean.split("/");
   const base = parts[parts.length - 1] || "work";
   const parent = parts.length > 1 ? parts.slice(0, -1).join("/") : "";
-  let gtDir = "galtransl_project";
+  let gtDir = "translation";
   if (base === "work") {
-    gtDir = parent ? `${parent}/galtransl_project` : "galtransl_project";
+    gtDir = parent ? `${parent}/translation` : "translation";
   } else if (base.startsWith("work_")) {
-    gtDir = parent ? `${parent}/galtransl_project_${base.slice(5)}` : ("galtransl_project_" + base.slice(5));
+    gtDir = parent ? `${parent}/translation_${base.slice(5)}` : ("translation_" + base.slice(5));
   } else if (/^work\d+$/.test(base)) {
-    gtDir = parent ? `${parent}/galtransl_project${base.slice(4)}` : ("galtransl_project" + base.slice(4));
+    gtDir = parent ? `${parent}/translation${base.slice(4)}` : ("translation" + base.slice(4));
   } else {
-    gtDir = clean + "/galtransl_project";
+    gtDir = clean + "/translation";
   }
   return { workDir: clean, gtDir };
 }
 
 function getCurrentGtDir() {
   const gtIn = document.getElementById("gt_json_dir").value.trim().replace(/\\/g, "/");
-  return extractParentDir(gtIn) || "galtransl_project";
+  return extractParentDir(gtIn) || "translation";
 }
 
 function getCurrentWorkDir() {
@@ -4205,6 +4245,8 @@ function syncPipelineWorkDir(newWorkDir, opts = {}) {
   const derived = derivePathsFromWorkDir(newWorkDir);
   const workDir = derived.workDir;
   const gtDir = (opts.gtDirOverride || derived.gtDir).replace(/[/\\]+$/, "");
+  const inSub = opts.inputSubdir || "input";
+  const outSub = opts.outputSubdir || "output";
   const ocrPath = opts.ocrOutputPath || `${workDir}/ocr_pages.json`;
 
   if (opts.source !== "ocr_output") {
@@ -4214,18 +4256,18 @@ function syncPipelineWorkDir(newWorkDir, opts = {}) {
     document.getElementById("gt_input").value = ocrPath;
   }
   document.getElementById("gt_jp_txt").value = `${workDir}/book_jp_clean.txt`;
-  document.getElementById("gt_json_dir").value = `${gtDir}/gt_input`;
+  document.getElementById("gt_json_dir").value = `${gtDir}/${inSub}`;
   document.getElementById("gt_manifest").value = `${workDir}/manifest.json`;
   document.getElementById("gt_merge_log").value = `${workDir}/merge_audit.log`;
-  document.getElementById("batch_gt_in").value = `${gtDir}/gt_input`;
-  document.getElementById("batch_gt_out").value = `${gtDir}/gt_output`;
+  document.getElementById("batch_gt_in").value = `${gtDir}/${inSub}`;
+  document.getElementById("batch_gt_out").value = `${gtDir}/${outSub}`;
   const dictPath = String(opts.dictFileOverride || "").trim() || `${gtDir}/项目GPT字典.txt`;
   document.getElementById("batch_dict").value = dictPath;
   document.getElementById("batch_state").value = `${workDir}/batch_state.json`;
   document.getElementById("rev_report_log").value = `${workDir}/review_audit.log`;
   document.getElementById("rev_state").value = `${workDir}/review_batch_state.json`;
-  document.getElementById("rec_gt_out").value = `${gtDir}/gt_output`;
-  document.getElementById("rec_gt_in").value = `${gtDir}/gt_input`;
+  document.getElementById("rec_gt_out").value = `${gtDir}/${outSub}`;
+  document.getElementById("rec_gt_in").value = `${gtDir}/${inSub}`;
   document.getElementById("rec_manifest").value = `${workDir}/manifest.json`;
   document.getElementById("ep_output").value = `${workDir}/`;
   document.getElementById("ep_annotate").value = `${workDir}/book_annotated.txt`;
@@ -4253,6 +4295,8 @@ function applyProjectToForms(proj, opts = {}) {
     : "";
   syncPipelineWorkDir(proj.work_dir || "work", {
     gtDirOverride: proj.galtransl_dir || "",
+    inputSubdir: (proj.stats && proj.stats.input_subdir) || "input",
+    outputSubdir: (proj.stats && proj.stats.output_subdir) || "output",
     dictFileOverride: proj.dict_file || resolvedSeriesDict,
     silent: true,
   });
@@ -4339,7 +4383,7 @@ function renderProjects(projects, activeId) {
     const opts = [`<option value="">${escHtml(t("optProjDictPickNone"))}</option>`];
     projects.forEach(p => {
       const s = p.stats || {};
-      const dPath = (p.dict_file || s.dict_resolved || `${(p.galtransl_dir || "galtransl_project").replace(/[/\\]+$/, "")}/项目GPT字典.txt`).trim();
+      const dPath = (p.dict_file || s.dict_resolved || `${(p.galtransl_dir || "translation").replace(/[/\\]+$/, "")}/项目GPT字典.txt`).trim();
       if (!dPath || seenDicts.has(dPath)) return;
       seenDicts.add(dPath);
       const cnt = s.dict_entries ? ` (${s.dict_entries})` : "";
@@ -4488,7 +4532,7 @@ function updateProjDerivedPaths() {
       document.getElementById("proj_work_dir").value = `${sdir}/${slug}/work`;
     }
     if (!projEditedFlags.gt) {
-      document.getElementById("proj_gt_dir").value = `${sdir}/${slug}/galtransl_project`;
+      document.getElementById("proj_gt_dir").value = `${sdir}/${slug}/translation`;
     }
     if (!projEditedFlags.img) {
       document.getElementById("proj_images_dir").value = `${sdir}/${slug}/images`;
@@ -4501,7 +4545,7 @@ function updateProjDerivedPaths() {
       document.getElementById("proj_work_dir").value = slug === "default" ? "work" : `work_${slug}`;
     }
     if (!projEditedFlags.gt) {
-      document.getElementById("proj_gt_dir").value = slug === "default" ? "galtransl_project" : `galtransl_project_${slug}`;
+      document.getElementById("proj_gt_dir").value = slug === "default" ? "translation" : `translation_${slug}`;
     }
     if (!projEditedFlags.img) {
       document.getElementById("proj_images_dir").value = slug === "default" ? "../output" : `../output_${slug}`;
@@ -4600,7 +4644,7 @@ function resetProjectForm() {
   document.getElementById("proj_cover").value = "";
   document.getElementById("proj_images_dir").value = "../output";
   document.getElementById("proj_work_dir").value = "work";
-  document.getElementById("proj_gt_dir").value = "galtransl_project";
+  document.getElementById("proj_gt_dir").value = "translation";
   document.getElementById("proj_dict_file").value = "";
   document.getElementById("proj_dict_pick").value = "";
   document.getElementById("proj_inherit_dict").value = "";
@@ -4622,7 +4666,7 @@ function editProjectInForm(pid) {
   document.getElementById("proj_cover").value = proj.cover || "";
   document.getElementById("proj_images_dir").value = proj.images_dir || "../output";
   document.getElementById("proj_work_dir").value = proj.work_dir || "work";
-  document.getElementById("proj_gt_dir").value = proj.galtransl_dir || "galtransl_project";
+  document.getElementById("proj_gt_dir").value = proj.galtransl_dir || "translation";
   document.getElementById("proj_dict_file").value = proj.dict_file || "";
   document.getElementById("proj_dict_pick").value = "";
   document.getElementById("proj_inherit_dict").value = "";
@@ -5102,9 +5146,9 @@ async function auditOcr() {
     });
     const cats = res.category_counts || {};
     if ((res.failed_count || 0) === 0 && (res.warn_count || 0) === 0) {
-      summaryEl.textContent = t("msgOcrAuditClean")(res.total_pages || 0, res.ok_count || 0, res.illustration_count || 0);
+      summaryEl.textContent = t("msgOcrAuditClean", res.total_pages || 0, res.ok_count || 0, res.illustration_count || 0);
     } else {
-      summaryEl.textContent = t("msgOcrAuditSummary")(res.total_pages || 0, res.failed_count || 0, res.warn_count || 0, cats);
+      summaryEl.textContent = t("msgOcrAuditSummary", res.total_pages || 0, res.failed_count || 0, res.warn_count || 0, cats);
       if (retryBtn && (res.failed_count || 0) > 0) retryBtn.style.display = "inline-flex";
       const rows = (res.page_details || []).map((item) => {
         const badges = (item.issues || []).map((iss) => `[${iss.category}:${iss.code}] ${iss.detail}`).join(" ; ");
@@ -5113,7 +5157,7 @@ async function auditOcr() {
       listEl.innerHTML = rows.join("");
     }
   } catch (e) {
-    summaryEl.textContent = t("msgOcrAuditFailed")(e.message);
+    summaryEl.textContent = t("msgOcrAuditFailed", e.message);
   } finally {
     if (btn) btn.disabled = false;
   }
@@ -6832,7 +6876,7 @@ class PipelineRequestHandler(BaseHTTPRequestHandler):
 
                 defaults = build_series_default_paths(slug, series_dir_rel)
                 work_rel = to_pipeline_rel(resolve_safe_path(body.get("work_dir") or defaults["work_dir"]))
-                gt_rel = to_pipeline_rel(resolve_safe_path(body.get("galtransl_dir") or defaults["galtransl_dir"]))
+                gt_rel = to_pipeline_rel(resolve_safe_path(body.get("translation_dir") or body.get("galtransl_dir") or defaults["galtransl_dir"]))
                 img_rel = to_pipeline_rel(resolve_safe_path(body.get("images_dir") or defaults["images_dir"]))
                 dict_file_raw = str(body.get("dict_file") or "").strip() or defaults["dict_file"]
                 dict_rel = to_pipeline_rel(resolve_safe_path(dict_file_raw)) if dict_file_raw else ""

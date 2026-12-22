@@ -522,30 +522,56 @@ def detect_page_ocr_issues(
             )
 
     # 2. Intra-page duplicate OCR detection (重复 OCR - 同页重复识别)
+    # Track longest contiguous duplicate span so legitimate templated lists/rules
+    # (e.g. recurring 30-55 char boilerplate clauses across numbered items) are not
+    # confused with genuine duplicate OCR blocks.
     if len(compact_body) >= 120:
         w = 20
         seen_shingles: dict[str, int] = {}
         dup_hits = 0
         total_shingles = 0
+        cur_dup_run = 0
+        max_dup_run = 0
         for i in range(0, len(compact_body) - w + 1):
             sh = compact_body[i : i + w]
             if len(set(sh)) <= 4:
+                cur_dup_run = 0
                 continue
             total_shingles += 1
             prev_pos = seen_shingles.get(sh)
             if prev_pos is not None and (i - prev_pos) >= w:
                 dup_hits += 1
-            elif prev_pos is None:
-                seen_shingles[sh] = i
-        if total_shingles >= 30 and dup_hits >= 40 and (dup_hits / float(total_shingles)) >= 0.12:
+                cur_dup_run += 1
+                if cur_dup_run > max_dup_run:
+                    max_dup_run = cur_dup_run
+            else:
+                cur_dup_run = 0
+                if prev_pos is None:
+                    seen_shingles[sh] = i
+        max_contiguous_chars = (max_dup_run + w - 1) if max_dup_run > 0 else 0
+        dup_ratio = dup_hits / float(total_shingles) if total_shingles else 0.0
+        is_block_dup = (
+            total_shingles >= 30
+            and dup_hits >= 50
+            and (
+                (max_contiguous_chars >= 80 and dup_ratio >= 0.12)
+                or (max_contiguous_chars >= 60 and dup_hits >= 80 and dup_ratio >= 0.30)
+            )
+        )
+        if is_block_dup:
             add(
                 "intrapage_duplicate_ocr",
                 "duplicate_ocr",
-                f"Intra-page duplicate OCR block detected ({dup_hits}/{total_shingles} shingles = {dup_hits / total_shingles:.0%})",
+                (
+                    f"Intra-page duplicate OCR block detected "
+                    f"({dup_hits}/{total_shingles} shingles = {dup_ratio:.0%}, "
+                    f"max contiguous={max_contiguous_chars} chars)"
+                ),
             )
 
     if "intrapage_duplicate_ocr" not in seen_codes:
         seen_lines: set[str] = set()
+        dup_distinct_lines: set[str] = set()
         dup_line_count = 0
         dup_line_chars = 0
         for ln in body_text.splitlines():
@@ -555,13 +581,14 @@ def detect_page_ocr_issues(
             if ln_c in seen_lines:
                 dup_line_count += 1
                 dup_line_chars += len(ln_c)
+                dup_distinct_lines.add(ln_c)
             else:
                 seen_lines.add(ln_c)
-        if dup_line_count >= 3 and dup_line_chars >= 80:
+        if len(dup_distinct_lines) >= 2 and dup_line_count >= 3 and dup_line_chars >= 120:
             add(
                 "intrapage_duplicate_ocr",
                 "duplicate_ocr",
-                f"{dup_line_count} long lines ({dup_line_chars} chars) duplicated within the same page",
+                f"{dup_line_count} long lines ({len(dup_distinct_lines)} distinct, {dup_line_chars} chars) duplicated within the same page",
             )
 
     # 3. Explicit source_lang script mismatch (e.g. Romaji output for Japanese)

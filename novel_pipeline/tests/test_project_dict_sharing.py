@@ -224,9 +224,14 @@ class TestProjectDictSharing(unittest.TestCase):
             self.assertEqual(proj_s1["series_dir"], "series/gate_s2")
             self.assertEqual(proj_s1["author"], "柳内巧")
             self.assertEqual(proj_s1["work_dir"], "series/gate_s2/vol6/work")
-            self.assertEqual(proj_s1["galtransl_dir"], "series/gate_s2/vol6/galtransl_project")
+            self.assertEqual(proj_s1["galtransl_dir"], "series/gate_s2/vol6/translation")
             self.assertEqual(proj_s1["images_dir"], "series/gate_s2/vol6/images")
             self.assertEqual(proj_s1["dict_file"], "series/gate_s2/系列GPT字典.txt")
+            self.assertTrue((self.pipeline_dir / "series/gate_s2/vol6/translation/input").is_dir())
+            self.assertTrue((self.pipeline_dir / "series/gate_s2/vol6/translation/output").is_dir())
+            self.assertFalse((self.pipeline_dir / "series/gate_s2/vol6/galtransl_project").exists())
+            self.assertEqual(proj_s1["stats"]["input_subdir"], "input")
+            self.assertEqual(proj_s1["stats"]["output_subdir"], "output")
             self.assertTrue(proj_s1["stats"]["dict_shared"])
             self.assertEqual(proj_s1["stats"]["dict_entries"], 2)
 
@@ -275,7 +280,7 @@ class TestProjectDictSharing(unittest.TestCase):
         self.assertEqual(nested, {
             "images_dir": "series/gate_s2/vol1/images",
             "work_dir": "series/gate_s2/vol1/work",
-            "galtransl_dir": "series/gate_s2/vol1/galtransl_project",
+            "galtransl_dir": "series/gate_s2/vol1/translation",
             "dict_file": "series/gate_s2/系列GPT字典.txt",
         })
 
@@ -283,23 +288,36 @@ class TestProjectDictSharing(unittest.TestCase):
         self.assertEqual(flat, {
             "images_dir": "../output_vol1",
             "work_dir": "work_vol1",
-            "galtransl_dir": "galtransl_project_vol1",
+            "galtransl_dir": "translation_vol1",
             "dict_file": "",
         })
 
-        # Create a nested series volume on disk and verify discover_existing_projects finds it
+        # Create a nested series volume on disk and verify discover_existing_projects defaults to translation/
         sdir = self.pipeline_dir / "series" / "my_series"
         vwork = sdir / "vol1" / "work"
         vwork.mkdir(parents=True, exist_ok=True)
         (sdir / "系列GPT字典.txt").write_text("勇者\t勇者\t主角\n", encoding="utf-8")
 
+        # Also create a legacy nested volume with an existing galtransl_project/gt_input to verify backward compat
+        legacy_vol = sdir / "vol_legacy"
+        (legacy_vol / "work").mkdir(parents=True, exist_ok=True)
+        (legacy_vol / "galtransl_project" / "gt_input").mkdir(parents=True, exist_ok=True)
+        (legacy_vol / "galtransl_project" / "gt_input" / "part_001.json").write_text("[]", encoding="utf-8")
+
         discovered = gui_app.discover_existing_projects()
-        match = next((p for p in discovered if p.get("series_dir") == "series/my_series"), None)
+        match = next((p for p in discovered if p.get("work_dir") == "series/my_series/vol1/work"), None)
         self.assertIsNotNone(match)
         self.assertEqual(match["series"], "my_series")
-        self.assertEqual(match["work_dir"], "series/my_series/vol1/work")
-        self.assertEqual(match["galtransl_dir"], "series/my_series/vol1/galtransl_project")
+        self.assertEqual(match["galtransl_dir"], "series/my_series/vol1/translation")
         self.assertEqual(match["dict_file"], "series/my_series/系列GPT字典.txt")
+
+        legacy_match = next((p for p in discovered if p.get("work_dir") == "series/my_series/vol_legacy/work"), None)
+        self.assertIsNotNone(legacy_match)
+        self.assertEqual(legacy_match["galtransl_dir"], "series/my_series/vol_legacy/galtransl_project")
+        legacy_stats = gui_app.compute_project_stats(legacy_match)["stats"]
+        self.assertEqual(legacy_stats["input_subdir"], "gt_input")
+        self.assertEqual(legacy_stats["output_subdir"], "gt_output")
+        self.assertEqual(legacy_stats["gt_input_count"], 1)
 
     def test_resolve_series_author_matches_dir_and_name(self):
         projects = [

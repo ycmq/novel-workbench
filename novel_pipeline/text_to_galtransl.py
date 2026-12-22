@@ -678,7 +678,7 @@ def main():
     )
     parser.add_argument("--input", default="work/ocr_pages.json", help="Path to ocr_pages.json, a raw .txt file, or a folder of page .txt files")
     parser.add_argument("--jp-txt", default="work/book_jp_clean.txt", help="Output clean full-book Japanese TXT (for glossary extraction)")
-    parser.add_argument("--gt-input-dir", default="galtransl_project/gt_input", help="Output directory for GalTransl native JSON files")
+    parser.add_argument("--gt-input-dir", default="translation/input", help="Output directory for translation input JSON files")
     parser.add_argument("--manifest", default="work/manifest.json", help="Output manifest JSON for reconstruction")
     parser.add_argument("--merge-log", default="work/merge_audit.log", help="Output audit log of all merges, warnings, and dialogue splits")
     parser.add_argument("--max-paras", type=int, default=150, help="Max paragraphs per GalTransl JSON file (0 = single file)")
