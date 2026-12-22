@@ -205,6 +205,53 @@ def natural_key(name: str):
     return [int(t) if t.isdigit() else t.lower() for t in re.split(r"(\d+)", name)]
 
 
+def collect_ocr_input_warnings(input_path: Path) -> list[str]:
+    """Inspect ocr_pages.json for missing, failed, empty, or quality-flagged pages."""
+    if not input_path.is_file() or input_path.suffix.lower() != ".json":
+        return []
+    try:
+        raw = json.loads(input_path.read_text(encoding="utf-8"))
+    except Exception:
+        return []
+    if not (isinstance(raw, dict) and isinstance(raw.get("pages"), dict)):
+        return []
+
+    pages_map = raw["pages"]
+    order = raw.get("meta", {}).get("page_order")
+    if not isinstance(order, list) or not order:
+        order = sorted(pages_map.keys(), key=natural_key)
+
+    warnings: list[str] = []
+    for name in order:
+        entry = pages_map.get(name)
+        if not isinstance(entry, dict):
+            warnings.append(f"[WARN:OCR] {name} is listed in page_order but missing from pages")
+            continue
+        status = str(entry.get("status") or "ok")
+        text = str(entry.get("text") or "")
+        is_illust = bool(entry.get("is_illustration")) or text.strip() == "[ILLUSTRATION]"
+        issues = entry.get("issues") if isinstance(entry.get("issues"), list) else []
+        if status != "ok":
+            reason = str(entry.get("error") or "")
+            if not reason and issues:
+                reason = "; ".join(
+                    f"[{iss.get('category', 'ocr')}:{iss.get('code', 'issue')}] {iss.get('detail', '')}"
+                    for iss in issues
+                    if isinstance(iss, dict)
+                )
+            warnings.append(f"[WARN:OCR] {name} (status={status}): {reason or 'OCR failed'}")
+        elif not is_illust and not text.strip():
+            warnings.append(f"[WARN:OCR] {name} (status=ok): empty OCR text on non-illustration page")
+        elif issues:
+            reason = "; ".join(
+                f"[{iss.get('category', 'ocr')}:{iss.get('code', 'issue')}] {iss.get('detail', '')}"
+                for iss in issues
+                if isinstance(iss, dict)
+            )
+            warnings.append(f"[WARN:OCR] {name} has recorded OCR issues: {reason}")
+    return warnings
+
+
 def load_ocr_pages(input_path: Path) -> list[dict]:
     """Load ordered page dicts from ocr_pages.json, a single .txt file, or a folder of .txt files."""
     if input_path.is_dir():
@@ -653,6 +700,17 @@ def main():
         sys.exit(1)
 
     ocr_meta = load_ocr_metadata(input_path)
+    ocr_warnings = collect_ocr_input_warnings(input_path)
+    if ocr_warnings:
+        print(
+            f"[WARN] Detected {len(ocr_warnings)} OCR warning(s) in {input_path} "
+            "(consider re-running ocr_extract.py --retry-failed before translating):",
+            file=sys.stderr,
+        )
+        for wline in ocr_warnings[:20]:
+            print(f"  {wline}", file=sys.stderr)
+        if len(ocr_warnings) > 20:
+            print(f"  ... and {len(ocr_warnings) - 20} more (see merge_audit.log)", file=sys.stderr)
     pages = load_ocr_pages(input_path)
     paragraphs, illustrations, merge_logs = merge_pages_into_paragraphs(
         pages,
@@ -662,6 +720,8 @@ def main():
         split_inline_dialogue=not args.no_split_inline_dialogue,
         max_merge_lines=args.max_merge_lines,
     )
+    if ocr_warnings:
+        merge_logs = [f"{w}\n" for w in ocr_warnings] + merge_logs
 
     if not paragraphs:
         print("[ERROR] No paragraphs extracted after cleaning.", file=sys.stderr)

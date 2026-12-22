@@ -69,6 +69,7 @@ if str(PIPELINE_DIR) not in sys.path:
     sys.path.insert(0, str(PIPELINE_DIR))
 
 import browser_launcher  # noqa: E402
+import ocr_extract  # noqa: E402
 import txt_to_epub  # noqa: E402
 
 IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".bmp", ".gif"}
@@ -90,9 +91,15 @@ ALLOWED_SETTING_KEYS = {
     "cap_browser_choice",
     "cap_browser_custom_path",
     "cap_browser_profile",
+    "ocr_provider",
     "ocr_api_base",
     "ocr_model",
     "ocr_api_key",
+    "ocr_gemini_model",
+    "ocr_gemini_api_base",
+    "ocr_thinking",
+    "ocr_split_spread",
+    "ocr_spread_direction",
     "ocr_crop",
     "ocr_temp",
     "ocr_pen",
@@ -1344,6 +1351,21 @@ def build_command_for_action(action: str, params: dict) -> tuple[list[str], Path
     if action == "ocr":
         in_dir = resolve_safe_path(params.get("input_dir") or "../output")
         out_file = resolve_safe_path(params.get("output") or "work/ocr_pages.json")
+        provider = str(params.get("provider") or "openai").strip().lower()
+        if provider not in ("openai", "gemini"):
+            provider = "openai"
+        thinking = str(params.get("thinking") or "off").strip().lower()
+        if thinking == "on":
+            thinking = "low"
+        if thinking not in ("off", "low", "medium", "high", "xhigh", "server"):
+            thinking = "off"
+        split_spread = str(params.get("split_spread") or "off").strip().lower()
+        if split_spread not in ("off", "auto", "always"):
+            split_spread = "off"
+        spread_direction = str(params.get("spread_direction") or "rtl").strip().lower()
+        if spread_direction not in ("rtl", "ltr"):
+            spread_direction = "rtl"
+
         cmd = [
             sys.executable,
             str(PIPELINE_DIR / "ocr_extract.py"),
@@ -1351,16 +1373,16 @@ def build_command_for_action(action: str, params: dict) -> tuple[list[str], Path
             to_pipeline_rel(in_dir),
             "--output",
             to_pipeline_rel(out_file),
-            "--api-base",
-            str(params.get("api_base") or "http://127.0.0.1:8080/v1").strip(),
-            "--model",
-            str(params.get("model") or "qwen3.8-27b").strip(),
-            "--api-key",
-            str(params.get("api_key") or "sk-local").strip(),
+            "--provider",
+            provider,
+            "--thinking",
+            thinking,
+            "--split-spread",
+            split_spread,
+            "--spread-direction",
+            spread_direction,
             "--temperature",
             str(float(params.get("temperature") if params.get("temperature") not in (None, "") else 0.15)),
-            "--presence-penalty",
-            str(float(params.get("presence_penalty") if params.get("presence_penalty") not in (None, "") else 0.3)),
             "--max-tokens",
             str(int(params.get("max_tokens") or 4096)),
             "--workers",
@@ -1372,6 +1394,25 @@ def build_command_for_action(action: str, params: dict) -> tuple[list[str], Path
             "--source-lang",
             str(params.get("source_lang") or "auto").strip() or "auto",
         ]
+        if provider == "gemini":
+            g_model = str(params.get("gemini_model") or params.get("model") or "gemini-3.8-flash").strip() or "gemini-3.8-flash"
+            cmd.extend(["--model", g_model])
+            g_base = str(params.get("gemini_api_base") or "").strip()
+            if g_base:
+                cmd.extend(["--api-base", g_base])
+        else:
+            cmd.extend([
+                "--api-base",
+                str(params.get("api_base") or "http://127.0.0.1:8080/v1").strip(),
+                "--model",
+                str(params.get("model") or "qwen3.8-27b").strip(),
+                "--api-key",
+                str(params.get("api_key") or "sk-local").strip(),
+                "--presence-penalty",
+                str(float(params.get("presence_penalty") if params.get("presence_penalty") not in (None, "") else 0.3)),
+            ])
+            if params.get("no_chat_template_kwargs"):
+                cmd.append("--no-chat-template-kwargs")
         crop = str(params.get("crop") or "").strip()
         if crop:
             cmd.extend(["--crop", crop])
@@ -1379,8 +1420,6 @@ def build_command_for_action(action: str, params: dict) -> tuple[list[str], Path
             cmd.append("--retry-failed")
         if params.get("force"):
             cmd.append("--force")
-        if params.get("no_chat_template_kwargs"):
-            cmd.append("--no-chat-template-kwargs")
         return cmd, PIPELINE_DIR
 
     if action == "to_galtransl":
@@ -2398,8 +2437,15 @@ HTML_PAGE = r"""<!DOCTYPE html>
   <section id="tab-ocr" class="tab-panel">
     <div class="card">
       <h2 data-i18n="ocrTitle">本地批量 OCR 提取 (llama.cpp / vLLM)</h2>
-      <p class="desc" data-i18n="ocrDesc">逐页调用 OpenAI 兼容视觉接口识别竖排/横排日文正文，强制关闭思考模式，自动跳过振假名与页眉页码，支持断点续传。</p>
+      <p class="desc" data-i18n="ocrDesc">逐页调用 OpenAI 兼容视觉接口或 Google Gemini API 识别竖排/横排书籍与文档正文，支持双页自动拆单页、自适应思考控制、自动跳过注音与页眉页码及断点续传。</p>
       <div class="form-grid">
+        <div class="field full">
+          <label data-i18n="lblOcrProvider">OCR 引擎 (--provider)</label>
+          <select id="ocr_provider" onchange="onOcrProviderChange()">
+            <option value="openai" data-i18n="optOcrProviderOpenai">OpenAI 兼容视觉接口 (vLLM / llama.cpp / Ollama / 中转)</option>
+            <option value="gemini" data-i18n="optOcrProviderGemini">Google Gemini API (云端视觉直连)</option>
+          </select>
+        </div>
         <div class="field">
           <label data-i18n="lblInputImgDir">截图输入目录</label>
           <div class="inline-row">
@@ -2411,17 +2457,68 @@ HTML_PAGE = r"""<!DOCTYPE html>
           <label data-i18n="lblOcrOutput">OCR 缓存输出 JSON</label>
           <input type="text" id="ocr_output" value="work/ocr_pages.json"/>
         </div>
-        <div class="field">
+        <div class="field" data-ocr-provider="openai">
           <label data-i18n="lblApiBase">OpenAI 兼容接口地址 (--api-base)</label>
           <input type="text" id="ocr_api_base" value="http://127.0.0.1:8080/v1"/>
         </div>
-        <div class="field">
+        <div class="field" data-ocr-provider="openai">
           <label data-i18n="lblModel">模型名称 (--model)</label>
-          <input type="text" id="ocr_model" value="qwen3.8-27b"/>
+          <div class="inline-row">
+            <input type="text" id="ocr_model" value="qwen3.8-27b" list="ocr_model_list"/>
+            <datalist id="ocr_model_list"></datalist>
+            <button class="btn sm" type="button" id="btnFetchOcrLocalModels" onclick="fetchOcrLocalModels()" data-i18n="btnFetchLocalModels">拉取模型</button>
+          </div>
         </div>
-        <div class="field">
+        <div class="field" data-ocr-provider="openai">
           <label data-i18n="lblApiKey">API Key</label>
           <input type="text" id="ocr_api_key" value="sk-local"/>
+        </div>
+        <div class="field" data-ocr-provider="gemini" style="display:none;">
+          <label data-i18n="lblOcrGeminiApiKey">Gemini API Key（仅注入进程环境变量，不保存不打印）</label>
+          <input type="password" id="ocr_gemini_api_key" data-i18n-ph="phOcrGeminiApiKey" placeholder="留空则复用翻译页 Key 或读取服务端 GEMINI_API_KEY"/>
+        </div>
+        <div class="field" data-ocr-provider="gemini" style="display:none;">
+          <label data-i18n="lblOcrGeminiModel">Gemini 视觉模型 (--model)</label>
+          <div class="inline-row">
+            <input type="text" id="ocr_gemini_model" value="gemini-3.8-flash" list="ocr_gemini_model_list"/>
+            <datalist id="ocr_gemini_model_list">
+              <option value="gemini-3.8-flash"></option>
+              <option value="gemini-4-helium"></option>
+              <option value="gemini-3.5-flash-lite"></option>
+              <option value="gemini-4-neon"></option>
+            </datalist>
+            <button class="btn sm" type="button" id="btnFetchOcrGeminiModels" onclick="fetchOcrGeminiModels()" data-i18n="btnFetchGeminiModels">拉取模型</button>
+          </div>
+        </div>
+        <div class="field" data-ocr-provider="gemini" style="display:none;">
+          <label data-i18n="lblOcrGeminiBase">Gemini API 地址（可选，自定义代理/网关）</label>
+          <input type="text" id="ocr_gemini_api_base" placeholder="https://generativelanguage.googleapis.com"/>
+        </div>
+        <div class="field">
+          <label data-i18n="lblOcrSplitSpread">双页跨页图自动拆分 (--split-spread)</label>
+          <select id="ocr_split_spread">
+            <option value="off" data-i18n="optSpreadOff">关闭 — 整图直接识别</option>
+            <option value="auto" data-i18n="optSpreadAuto">自动拆分 — 宽图拆单页（保留跨页大图、跳过空白页）</option>
+            <option value="always" data-i18n="optSpreadAlways">强制拆分 — 始终对半拆成两页</option>
+          </select>
+        </div>
+        <div class="field">
+          <label data-i18n="lblOcrSpreadDir">双页阅读顺序 (--spread-direction)</label>
+          <select id="ocr_spread_direction">
+            <option value="rtl" data-i18n="optSpreadRtl">从右到左 (RTL，竖排日/中文、漫画)</option>
+            <option value="ltr" data-i18n="optSpreadLtr">从左到右 (LTR，横排书籍/双页 PDF)</option>
+          </select>
+        </div>
+        <div class="field">
+          <label data-i18n="lblOcrThinking">思考 / 推理控制 (--thinking)</label>
+          <select id="ocr_thinking">
+            <option value="off" data-i18n="optOcrThinkOff">off（关闭思考；非强制思考模型最快）</option>
+            <option value="low" data-i18n="optOcrThinkLow">low（轻量思考；适合强制思考/复杂排版模型）</option>
+            <option value="medium">medium</option>
+            <option value="high">high</option>
+            <option value="xhigh">xhigh</option>
+            <option value="server" data-i18n="optOcrThinkServer">server（不传思考参数，跟随服务端默认）</option>
+          </select>
         </div>
         <div class="field">
           <label data-i18n="lblCrop">裁切页眉页脚比例 (--crop: 上,下,左,右)</label>
@@ -2431,12 +2528,12 @@ HTML_PAGE = r"""<!DOCTYPE html>
           <label data-i18n="lblTemp">Temperature</label>
           <input type="number" id="ocr_temp" value="0.15" step="0.05"/>
         </div>
-        <div class="field">
-          <label data-i18n="lblPresPen">Presence Penalty</label>
+        <div class="field" data-ocr-provider="openai">
+          <label data-i18n="lblPresPen">Presence Penalty (0=省略)</label>
           <input type="number" id="ocr_pen" value="0.3" step="0.05"/>
         </div>
         <div class="field">
-          <label data-i18n="lblWorkers">并发数 (--workers, vLLM 推荐 4 / llama.cpp 推荐 1)</label>
+          <label data-i18n="lblWorkers">并发数 (--workers, vLLM/Gemini 推荐 2~4 / llama.cpp 推荐 1)</label>
           <input type="number" id="ocr_workers" value="4" min="1" max="16"/>
         </div>
         <div class="field">
@@ -2453,13 +2550,23 @@ HTML_PAGE = r"""<!DOCTYPE html>
         </div>
       </div>
       <div class="checks">
-        <label class="check-item"><input type="checkbox" id="ocr_retry_failed"/> <span data-i18n="chkRetryFailed">仅重试失败/空页 (--retry-failed)</span></label>
+        <label class="check-item"><input type="checkbox" id="ocr_retry_failed"/> <span data-i18n="chkRetryFailed">仅重试失败/空页/异常页 (--retry-failed)</span></label>
         <label class="check-item"><input type="checkbox" id="ocr_force"/> <span data-i18n="chkForce">忽略缓存全部重跑 (--force)</span></label>
-        <label class="check-item"><input type="checkbox" id="ocr_no_kwargs"/> <span data-i18n="chkNoKwargs">不发送 chat_template_kwargs</span></label>
+        <label class="check-item" data-ocr-provider="openai"><input type="checkbox" id="ocr_no_kwargs"/> <span data-i18n="chkNoKwargs">不发送 chat_template_kwargs</span></label>
       </div>
       <div class="btn-row">
         <button class="btn primary" onclick="runOcr()" data-i18n="btnStartOcr">开始批量 OCR</button>
+        <button class="btn" id="btnAuditOcr" onclick="auditOcr()" data-i18n="btnAuditOcr">检测 OCR 异常</button>
         <button class="btn danger" onclick="stopJob()" data-i18n="btnStopJob">安全停止任务 (SIGINT)</button>
+      </div>
+      <div id="ocrAuditBox" class="cdp-status-box" style="display:none; margin-top:12px;">
+        <div class="cdp-status-head">
+          <div class="cdp-status-line">
+            <span id="ocrAuditSummary"></span>
+          </div>
+          <button class="btn sm primary" id="btnRetryAnomalousOcr" style="display:none;" onclick="retryAnomalousOcr()" data-i18n="btnRetryAnomalousOcr">一键重试异常页</button>
+        </div>
+        <div id="ocrAuditList" style="max-height:240px; overflow:auto; font-family:monospace; font-size:12px; margin-top:8px;"></div>
       </div>
     </div>
   </section>
@@ -3302,7 +3409,26 @@ const I18N = {
     btnStartCapture: "开始采集截图",
     btnStopJob: "安全停止任务 (SIGINT)",
     ocrTitle: "本地批量 OCR 提取 (llama.cpp / vLLM)",
-    ocrDesc: "逐页调用 OpenAI 兼容视觉接口识别竖排/横排书籍或文档正文，强制关闭思考模式，自动跳过注音与页眉页码，支持断点续传。",
+    ocrGeminiTitle: "云端批量 OCR 提取 (Gemini API)",
+    ocrDesc: "逐页调用 OpenAI 兼容视觉接口或 Google Gemini API 识别竖排/横排书籍与文档正文，支持双页自动拆单页、自适应思考控制、自动跳过注音与页眉页码及断点续传。",
+    lblOcrProvider: "OCR 引擎 (--provider)",
+    optOcrProviderOpenai: "OpenAI 兼容视觉接口 (vLLM / llama.cpp / Ollama / 中转)",
+    optOcrProviderGemini: "Google Gemini API (云端视觉直连)",
+    lblOcrGeminiApiKey: "Gemini API Key（仅注入进程环境变量，不保存不打印）",
+    phOcrGeminiApiKey: "留空则复用翻译页 Key 或读取服务端 GEMINI_API_KEY",
+    lblOcrGeminiModel: "Gemini 视觉模型 (--model)",
+    lblOcrGeminiBase: "Gemini API 地址（可选，自定义代理/网关）",
+    lblOcrSplitSpread: "双页跨页图自动拆分 (--split-spread)",
+    optSpreadOff: "关闭 — 整图直接识别",
+    optSpreadAuto: "自动拆分 — 宽图拆单页（保留跨页大图、跳过空白页）",
+    optSpreadAlways: "强制拆分 — 始终对半拆成两页",
+    lblOcrSpreadDir: "双页阅读顺序 (--spread-direction)",
+    optSpreadRtl: "从右到左 (RTL，竖排日/中文、漫画)",
+    optSpreadLtr: "从左到右 (LTR，横排书籍/双页 PDF)",
+    lblOcrThinking: "思考 / 推理控制 (--thinking)",
+    optOcrThinkOff: "off（关闭思考；非强制思考模型最快）",
+    optOcrThinkLow: "low（轻量思考；适合强制思考/复杂排版模型）",
+    optOcrThinkServer: "server（不传思考参数，跟随服务端默认）",
     lblInputImgDir: "截图输入目录",
     lblOcrOutput: "OCR 缓存输出 JSON",
     lblApiBase: "OpenAI 兼容接口地址 (--api-base)",
@@ -3310,15 +3436,22 @@ const I18N = {
     lblApiKey: "API Key",
     lblCrop: "裁切页眉页脚比例 (--crop: 上,下,左,右)",
     lblTemp: "Temperature",
-    lblPresPen: "Presence Penalty",
-    lblWorkers: "并发数 (--workers, vLLM 推荐 4 / llama.cpp 推荐 1)",
+    lblPresPen: "Presence Penalty (0=省略)",
+    lblWorkers: "并发数 (--workers, vLLM/Gemini 推荐 2~4 / llama.cpp 推荐 1)",
     lblLimit: "限制页数 (--limit, 0=全部)",
     lblMaxTokens: "Max Tokens",
     lblMaxSide: "最大边长缩放 (--max-image-side, 0=不缩放)",
-    chkRetryFailed: "仅重试失败/空页 (--retry-failed)",
+    chkRetryFailed: "仅重试失败/空页/异常页 (--retry-failed)",
     chkForce: "忽略缓存全部重跑 (--force)",
     chkNoKwargs: "不发送 chat_template_kwargs",
     btnStartOcr: "开始批量 OCR",
+    btnAuditOcr: "检测 OCR 异常",
+    btnRetryAnomalousOcr: "一键重试异常页",
+    msgOcrAuditing: "正在检测 OCR 结果（重复字词 / 缺失未识别 / 重复 OCR）...",
+    msgOcrAuditClean: (total, ok, ill) => `检测通过：共 ${total} 页，正常 ${ok} 页（含插画 ${ill} 页），未发现异常。`,
+    msgOcrAuditSummary: (total, failed, warn, cats) =>
+      `共 ${total} 页 | 失败/异常 ${failed} 页 | 警告 ${warn} 页（重复字词: ${cats.repetition || 0}，缺失未识别: ${cats.missing_ocr || 0}，重复OCR: ${cats.duplicate_ocr || 0}）`,
+    msgOcrAuditFailed: (msg) => `OCR 异常检测失败：${msg}`,
     gtPrepTitle: "阶段二：跨页合行清洗 & 转换 GalTransl JSON",
     gtPrepDesc: "自动合并同页折行与跨页断句（带防失控引号熔断保护），拆分句首粘连的对话+旁白，导出全书原文 TXT 与 GalTransl 原生 JSON。",
     lblGtSource: "OCR 输入源 (ocr_pages.json / 原始 .txt / 文件夹)",
@@ -3661,7 +3794,26 @@ const I18N = {
     btnStartCapture: "Start Capture",
     btnStopJob: "Graceful Stop (SIGINT)",
     ocrTitle: "Local Batch OCR (llama.cpp / vLLM)",
-    ocrDesc: "Calls an OpenAI-compatible vision endpoint page by page with thinking disabled, ignoring furigana and headers/footers, with checkpoint resume.",
+    ocrGeminiTitle: "Cloud Batch OCR (Gemini API)",
+    ocrDesc: "Calls an OpenAI-compatible vision endpoint or Google Gemini API page by page with optional auto double-page spread splitting, adaptive thinking control, and checkpoint resume.",
+    lblOcrProvider: "OCR Provider (--provider)",
+    optOcrProviderOpenai: "OpenAI-Compatible Vision API (vLLM / llama.cpp / Ollama / Gateway)",
+    optOcrProviderGemini: "Google Gemini API (Cloud Vision)",
+    lblOcrGeminiApiKey: "Gemini API Key (process env only, never saved or logged)",
+    phOcrGeminiApiKey: "Leave blank to reuse Stage 4 key or GEMINI_API_KEY env var",
+    lblOcrGeminiModel: "Gemini Vision Model (--model)",
+    lblOcrGeminiBase: "Gemini API Base URL (optional custom proxy/gateway)",
+    lblOcrSplitSpread: "Double-Page Spread Split (--split-spread)",
+    optSpreadOff: "Off - OCR full image as-is",
+    optSpreadAuto: "Auto - Split wide spreads (keep cross-gutter art, skip blank halves)",
+    optSpreadAlways: "Always - Split every image in half",
+    lblOcrSpreadDir: "Spread Reading Order (--spread-direction)",
+    optSpreadRtl: "Right-to-Left (RTL, vertical CJK / manga)",
+    optSpreadLtr: "Left-to-Right (LTR, horizontal books / PDFs)",
+    lblOcrThinking: "Thinking / Reasoning Control (--thinking)",
+    optOcrThinkOff: "off (Disable thinking; fastest for non-forced models)",
+    optOcrThinkLow: "low (Light reasoning; good for forced-thinking models)",
+    optOcrThinkServer: "server (Omit flag; use server default)",
     lblInputImgDir: "Input Screenshots Dir",
     lblOcrOutput: "OCR Checkpoint JSON",
     lblApiBase: "OpenAI-Compatible Base URL",
@@ -3669,15 +3821,22 @@ const I18N = {
     lblApiKey: "API Key",
     lblCrop: "Crop Margins (--crop: top,bottom,left,right)",
     lblTemp: "Temperature",
-    lblPresPen: "Presence Penalty",
-    lblWorkers: "Workers (--workers, 4 recommended for vLLM / 1 for llama.cpp)",
+    lblPresPen: "Presence Penalty (0=omit)",
+    lblWorkers: "Workers (--workers, 2-4 for vLLM/Gemini / 1 for llama.cpp)",
     lblLimit: "Page Limit (--limit, 0=all)",
     lblMaxTokens: "Max Tokens",
     lblMaxSide: "Max Image Side (--max-image-side, 0=off)",
-    chkRetryFailed: "Retry failed/empty only (--retry-failed)",
+    chkRetryFailed: "Retry failed/empty/anomalous pages (--retry-failed)",
     chkForce: "Force re-run all (--force)",
     chkNoKwargs: "Omit chat_template_kwargs",
     btnStartOcr: "Start Batch OCR",
+    btnAuditOcr: "Audit OCR Quality",
+    btnRetryAnomalousOcr: "Retry Flagged Pages",
+    msgOcrAuditing: "Auditing OCR results (repetition / missing OCR / duplicate OCR)...",
+    msgOcrAuditClean: (total, ok, ill) => `Audit passed: ${total} pages total, ${ok} ok (${ill} illustrations), no anomalies found.`,
+    msgOcrAuditSummary: (total, failed, warn, cats) =>
+      `${total} pages | ${failed} failed | ${warn} warn (repetition: ${cats.repetition || 0}, missing: ${cats.missing_ocr || 0}, duplicate: ${cats.duplicate_ocr || 0})`,
+    msgOcrAuditFailed: (msg) => `OCR audit failed: ${msg}`,
     gtPrepTitle: "Stage 2: Merge Lines & Export GalTransl JSON",
     gtPrepDesc: "Merges intra-page & cross-page broken sentences with orphan-quote safeguard, splits glued dialogue+narration, and outputs clean source TXT + GalTransl JSONs.",
     lblGtSource: "OCR Input (ocr_pages.json / raw .txt / folder)",
@@ -4819,13 +4978,94 @@ function runCapture() {
   });
 }
 
+function onOcrProviderChange() {
+  const sel = document.getElementById("ocr_provider");
+  const p = sel ? (sel.value || "openai") : "openai";
+  document.querySelectorAll("[data-ocr-provider]").forEach(el => {
+    el.style.display = (el.dataset.ocrProvider === p) ? "" : "none";
+  });
+  const titleEl = document.querySelector('#tab-ocr h2[data-i18n="ocrTitle"]');
+  if (titleEl) {
+    titleEl.textContent = t(p === "gemini" ? "ocrGeminiTitle" : "ocrTitle");
+  }
+}
+
+async function fetchOcrLocalModels() {
+  const apiBase = (document.getElementById("ocr_api_base")?.value || "").trim();
+  const apiKey = (document.getElementById("ocr_api_key")?.value || "").trim();
+  const btn = document.getElementById("btnFetchOcrLocalModels");
+  if (btn) btn.disabled = true;
+  try {
+    const res = await apiPost("/api/local_models", { api_base: apiBase, api_key: apiKey });
+    const models = Array.isArray(res.models) ? res.models : [];
+    const dl = document.getElementById("ocr_model_list");
+    if (dl && models.length) {
+      dl.innerHTML = models.map(m => `<option value="${escHtml(m)}"></option>`).join("");
+    }
+    const modelInp = document.getElementById("ocr_model");
+    if (models.length && modelInp && (!modelInp.value.trim() || models.length === 1)) {
+      modelInp.value = models[0];
+      saveGuiSettingsDebounced();
+    }
+    if (models.length) {
+      showToast(t("msgFetchedLocalModels", models.length, models.slice(0, 3).join(", ")));
+    } else {
+      showToast(t("msgNoLocalModels"));
+    }
+  } catch (err) {
+    alert(err.message);
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+}
+
+async function fetchOcrGeminiModels() {
+  const ownKey = (document.getElementById("ocr_gemini_api_key")?.value || "").trim();
+  const sharedKey = (document.getElementById("batch_api_key")?.value || "").trim();
+  const apiKey = ownKey || sharedKey;
+  const btn = document.getElementById("btnFetchOcrGeminiModels");
+  if (btn) btn.disabled = true;
+  try {
+    const res = await apiPost("/api/gemini_models", { api_key: apiKey });
+    const models = Array.isArray(res.models) ? res.models : [];
+    const dl = document.getElementById("ocr_gemini_model_list");
+    if (dl && models.length) {
+      dl.innerHTML = models.map(m => `<option value="${escHtml(m)}"></option>`).join("");
+    }
+    const modelInp = document.getElementById("ocr_gemini_model");
+    if (models.length && modelInp && !modelInp.value.trim()) {
+      modelInp.value = models.includes("gemini-3.8-flash") ? "gemini-3.8-flash" : models[0];
+      saveGuiSettingsDebounced();
+    }
+    if (models.length) {
+      showToast(t("msgFetchedGeminiModels", models.length, models.slice(0, 3).join(", ")));
+    } else {
+      showToast(t("msgNoGeminiModels"));
+    }
+  } catch (err) {
+    alert(err.message);
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+}
+
 function runOcr() {
+  const provider = document.getElementById("ocr_provider")?.value || "openai";
+  const ocrGeminiKey = (document.getElementById("ocr_gemini_api_key")?.value || "").trim();
+  const sharedGeminiKey = (document.getElementById("batch_api_key")?.value || "").trim();
   startTask("ocr", {
+    provider,
     input_dir: document.getElementById("ocr_input_dir").value,
     output: document.getElementById("ocr_output").value,
     api_base: document.getElementById("ocr_api_base").value,
     model: document.getElementById("ocr_model").value,
     api_key: document.getElementById("ocr_api_key").value,
+    gemini_model: document.getElementById("ocr_gemini_model")?.value || "gemini-3.8-flash",
+    gemini_api_base: document.getElementById("ocr_gemini_api_base")?.value || "",
+    gemini_api_key: provider === "gemini" ? (ocrGeminiKey || sharedGeminiKey) : "",
+    thinking: document.getElementById("ocr_thinking")?.value || "off",
+    split_spread: document.getElementById("ocr_split_spread")?.value || "off",
+    spread_direction: document.getElementById("ocr_spread_direction")?.value || "rtl",
     crop: document.getElementById("ocr_crop").value,
     temperature: document.getElementById("ocr_temp").value,
     presence_penalty: document.getElementById("ocr_pen").value,
@@ -4838,6 +5078,53 @@ function runOcr() {
     no_chat_template_kwargs: document.getElementById("ocr_no_kwargs").checked,
     source_lang: document.getElementById("batch_source_lang")?.value || "auto",
   });
+}
+
+async function auditOcr() {
+  const box = document.getElementById("ocrAuditBox");
+  const summaryEl = document.getElementById("ocrAuditSummary");
+  const listEl = document.getElementById("ocrAuditList");
+  const retryBtn = document.getElementById("btnRetryAnomalousOcr");
+  const btn = document.getElementById("btnAuditOcr");
+  if (!box || !summaryEl || !listEl) return;
+  box.style.display = "block";
+  summaryEl.textContent = t("msgOcrAuditing");
+  listEl.innerHTML = "";
+  if (retryBtn) retryBtn.style.display = "none";
+  if (btn) btn.disabled = true;
+  try {
+    const res = await apiPost("/api/ocr/audit", {
+      output: document.getElementById("ocr_output").value,
+      input_dir: document.getElementById("ocr_input_dir").value,
+      crop: document.getElementById("ocr_crop").value,
+      source_lang: document.getElementById("batch_source_lang")?.value || "auto",
+      check_images: true,
+    });
+    const cats = res.category_counts || {};
+    if ((res.failed_count || 0) === 0 && (res.warn_count || 0) === 0) {
+      summaryEl.textContent = t("msgOcrAuditClean")(res.total_pages || 0, res.ok_count || 0, res.illustration_count || 0);
+    } else {
+      summaryEl.textContent = t("msgOcrAuditSummary")(res.total_pages || 0, res.failed_count || 0, res.warn_count || 0, cats);
+      if (retryBtn && (res.failed_count || 0) > 0) retryBtn.style.display = "inline-flex";
+      const rows = (res.page_details || []).map((item) => {
+        const badges = (item.issues || []).map((iss) => `[${iss.category}:${iss.code}] ${iss.detail}`).join(" ; ");
+        return `<div style="padding:3px 0; border-bottom:1px solid var(--border);">${escHtml(item.page)} (${escHtml(item.status)}, ${item.chars || 0} chars): ${escHtml(badges)}</div>`;
+      });
+      listEl.innerHTML = rows.join("");
+    }
+  } catch (e) {
+    summaryEl.textContent = t("msgOcrAuditFailed")(e.message);
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+}
+
+function retryAnomalousOcr() {
+  const retryChk = document.getElementById("ocr_retry_failed");
+  const forceChk = document.getElementById("ocr_force");
+  if (retryChk) retryChk.checked = true;
+  if (forceChk) forceChk.checked = false;
+  runOcr();
 }
 
 function runToGaltransl() {
@@ -5515,7 +5802,10 @@ const PERSIST_IDS = [
   "cap_cdp_url", "cap_wait",
   "cap_browser_url", "cap_direction", "cap_target_url",
   "cap_browser_choice", "cap_browser_custom_path", "cap_browser_profile",
-  "ocr_api_base", "ocr_model", "ocr_api_key", "ocr_crop", "ocr_temp", "ocr_pen",
+  "ocr_provider", "ocr_api_base", "ocr_model", "ocr_api_key",
+  "ocr_gemini_model", "ocr_gemini_api_base",
+  "ocr_thinking", "ocr_split_spread", "ocr_spread_direction",
+  "ocr_crop", "ocr_temp", "ocr_pen",
   "ocr_workers", "ocr_limit", "ocr_max_tokens", "ocr_max_side",
   "ocr_retry_failed", "ocr_force", "ocr_no_kwargs",
   "gt_max_paras", "gt_max_merge", "gt_chapter_regex",
@@ -5648,6 +5938,7 @@ async function initGuiSettings() {
   }
   await loadDetectedBrowsers(savedBrowserChoice);
   onProviderChange();
+  onOcrProviderChange();
   onBrowserChoiceChange();
   checkCdpStatus(false);
 }
@@ -6355,6 +6646,10 @@ class PipelineRequestHandler(BaseHTTPRequestHandler):
                     local_api_key = str(params.get("local_api_key") or "").strip()
                     if local_api_key:
                         extra_env["LOCAL_LLM_API_KEY"] = local_api_key
+                elif action == "ocr" and str(params.get("provider") or "openai").strip().lower() == "gemini":
+                    g_key = str(params.get("gemini_api_key") or "").strip()
+                    if g_key:
+                        extra_env["GEMINI_API_KEY"] = g_key
                 JOB_MANAGER.start(action, cmd, cwd, extra_env=extra_env or None)
                 self._send_json({"ok": True, "cmd": " ".join(cmd)})
             except Exception as exc:
@@ -6429,6 +6724,41 @@ class PipelineRequestHandler(BaseHTTPRequestHandler):
                 p.parent.mkdir(parents=True, exist_ok=True)
                 p.write_text(content, encoding="utf-8")
                 self._send_json({"ok": True, "path": to_pipeline_rel(p)})
+            except Exception as exc:
+                self._send_json({"error": str(exc)}, HTTPStatus.BAD_REQUEST)
+            return
+
+        if parsed.path == "/api/ocr/audit":
+            try:
+                out_path = resolve_safe_path(body.get("output") or "work/ocr_pages.json")
+                if not out_path.is_file():
+                    self._send_json({"error": f"OCR checkpoint not found: {out_path}"}, HTTPStatus.NOT_FOUND)
+                    return
+                in_dir: Path | None = None
+                raw_in_dir = str(body.get("input_dir") or "").strip()
+                if raw_in_dir:
+                    cand_dir = resolve_safe_path(raw_in_dir)
+                    if cand_dir.is_dir():
+                        in_dir = cand_dir
+                crop_margins = ocr_extract.parse_crop_margins(str(body.get("crop") or "").strip())
+                source_lang = str(body.get("source_lang") or "auto").strip() or "auto"
+                check_images = bool(body.get("check_images", True))
+                checkpoint = ocr_extract.load_checkpoint(out_path)
+                if in_dir is None and isinstance(checkpoint.get("meta"), dict) and checkpoint["meta"].get("input_dir"):
+                    try:
+                        cand_meta_dir = resolve_safe_path(str(checkpoint["meta"]["input_dir"]))
+                        if cand_meta_dir.is_dir():
+                            in_dir = cand_meta_dir
+                    except ValueError:
+                        checkpoint = {**checkpoint, "meta": {**checkpoint["meta"], "input_dir": ""}}
+                report = ocr_extract.audit_ocr_checkpoint(
+                    checkpoint,
+                    input_dir=in_dir,
+                    crop_margins=crop_margins,
+                    source_lang=source_lang,
+                    check_images=check_images,
+                )
+                self._send_json({"ok": True, "output": to_pipeline_rel(out_path), **report})
             except Exception as exc:
                 self._send_json({"error": str(exc)}, HTTPStatus.BAD_REQUEST)
             return
