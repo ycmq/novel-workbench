@@ -392,6 +392,14 @@ def main():
     parser.add_argument("--lang", default="zh-CN", help="Target/EPUB language code (BCP 47, default: zh-CN)")
     parser.add_argument("--images-dir", default="", help="Original screenshots directory (used for cover & embedded illustrations)")
     parser.add_argument("--cover", default="", help="Explicit cover image path (defaults to the first image in --images-dir)")
+    parser.add_argument(
+        "--image-compress",
+        choices=["jpeg", "png", "off"],
+        default="jpeg",
+        help="Compress embedded PNG/illustration images inside EPUB: 'jpeg' (recommended), 'png' (optimize PNG), or 'off' (raw)",
+    )
+    parser.add_argument("--image-quality", type=int, default=85, help="JPEG quality when --image-compress=jpeg (40-98, default: 85)")
+    parser.add_argument("--image-max-dim", type=int, default=1600, help="Max image width/height in pixels for EPUB compression (0=keep original, default: 1600)")
     args = parser.parse_args()
 
     gt_output_dir = Path(args.gt_output_dir)
@@ -540,6 +548,9 @@ def main():
             cover_path,
             illustrations_dir=illustrations_dir,
             lang=args.lang,
+            image_compress=args.image_compress,
+            image_quality=args.image_quality,
+            image_max_dim=args.image_max_dim,
         )
         cover_info = cover_path.name if cover_path else "None"
         print(

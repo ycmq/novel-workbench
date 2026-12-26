@@ -140,8 +140,12 @@ ALLOWED_SETTING_KEYS = {
     "rec_quote_style",
     "rec_no_indent",
     "rec_no_blank",
+    "rec_img_compress",
     "ep_win_size",
     "ep_chapter_regex",
+    "ep_img_compress",
+    "ep_img_quality",
+    "ep_img_max_dim",
     "ep_short_headings",
     "ep_drop_toc",
     "ep_no_auto_toc",
@@ -365,18 +369,24 @@ def _guess_series_project(series_dir: Path, vol_dir: Path, work_dir: Path) -> di
     slug = vol_slug if vol_slug.startswith(series_slug) else sanitize_slug(f"{series_slug}_{vol_slug}")
 
     gt_dir = vol_dir / DEFAULT_TRANSLATION_DIR
-    if not gt_dir.is_dir() and (vol_dir / "galtransl_project").is_dir():
-        gt_dir = vol_dir / "galtransl_project"
+    if not gt_dir.is_dir():
+        if (vol_dir / "galtransl_project").is_dir():
+            gt_dir = vol_dir / "galtransl_project"
+        else:
+            for sub in sorted([p for p in vol_dir.iterdir() if p.is_dir()], key=lambda p: natural_key(p.name)):
+                if sub.name.startswith(DEFAULT_TRANSLATION_DIR) or sub.name.startswith("galtransl_project"):
+                    gt_dir = sub
+                    break
     img_dir = vol_dir / "images"
     if not img_dir.is_dir() and (vol_dir / "output").is_dir():
         img_dir = vol_dir / "output"
 
-    ignore_stems = {"book_jp_clean", "book_annotated", "book_zh", "book_bilingual"}
+    ignore_stems = {"book_jp_clean", "book_jp_clean_reviewed", "book_annotated", "book_zh", "book_bilingual"}
     guessed_name = ""
     for ext in (".txt", ".epub"):
         for f in sorted(work_dir.iterdir(), key=lambda p: natural_key(p.name)):
             if f.is_file() and f.suffix.lower() == ext:
-                if f.stem in ignore_stems or f.stem.endswith("_bilingual"):
+                if f.stem in ignore_stems or f.stem.endswith(("_bilingual", "_reviewed")):
                     continue
                 guessed_name = f.stem
                 break
@@ -403,12 +413,18 @@ def discover_existing_projects() -> list[dict]:
     discovered: list[dict] = []
     seen_ids: set[str] = set()
 
-    # 1. Discover nested series volumes under PIPELINE_DIR/series/<series>/<vol>/work
+    # 1. Discover nested series volumes under PIPELINE_DIR/series/<series>/<vol>/work*
     series_root = PIPELINE_DIR / "series"
     if series_root.is_dir():
         for sdir in sorted([p for p in series_root.iterdir() if p.is_dir()], key=lambda p: natural_key(p.name)):
             for vdir in sorted([p for p in sdir.iterdir() if p.is_dir()], key=lambda p: natural_key(p.name)):
                 wdir = vdir / "work"
+                if not wdir.is_dir():
+                    work_cands = sorted(
+                        [p for p in vdir.iterdir() if p.is_dir() and p.name.startswith("work")],
+                        key=lambda p: natural_key(p.name),
+                    )
+                    wdir = work_cands[0] if work_cands else wdir
                 if wdir.is_dir():
                     proj = _guess_series_project(sdir, vdir, wdir)
                     if proj["id"] not in seen_ids:
@@ -815,6 +831,76 @@ class JobManager:
 JOB_MANAGER = JobManager()
 
 
+TXT_ROLE_ORDER = {
+    "reviewed": 0,
+    "translated": 1,
+    "annotated": 2,
+    "bilingual": 3,
+    "source": 4,
+}
+
+
+def is_ignored_txt_asset(path: Path) -> bool:
+    """Return True for non-book utility/dictionary TXT files that should not appear in book pickers."""
+    name_low = path.name.lower()
+    if name_low == "requirements.txt":
+        return True
+    if "gpt字典" in name_low or name_low.endswith("字典.txt"):
+        return True
+    return False
+
+
+def classify_txt_asset(path: Path, project_by_work_dir: dict[str, dict] | None = None) -> dict:
+    """Build enriched metadata for a discovered book TXT file."""
+    rel_path = to_pipeline_rel(path)
+    norm_rel = rel_path.replace("\\", "/")
+    parts = [seg for seg in norm_rel.split("/") if seg]
+    work_dir_rel = "/".join(parts[:-1]) if len(parts) > 1 else ""
+    name = path.name
+    low = name.lower()
+    stem = path.stem
+
+    if low in ("book_jp_clean.txt", "book_jp_clean_reviewed.txt") or low.endswith(("_jp_clean.txt", "_jp_clean_reviewed.txt")):
+        role = "source"
+        base_stem = re.sub(r"(?i)_jp_clean(?:_reviewed)?$", "", stem) or stem
+    elif low.endswith("_bilingual.txt") or low == "book_bilingual.txt":
+        role = "bilingual"
+        base_stem = stem[:-10] if low.endswith("_bilingual.txt") else stem
+    elif low == "book_annotated.txt" or low.endswith("_annotated.txt"):
+        role = "annotated"
+        base_stem = stem[:-10] if low.endswith("_annotated.txt") else stem
+    elif low.endswith("_reviewed.txt"):
+        role = "reviewed"
+        base_stem = stem[:-9]
+    else:
+        role = "translated"
+        base_stem = stem
+
+    group = ""
+    volume = ""
+    if len(parts) >= 3 and parts[0] == "series":
+        group = parts[1]
+        if len(parts) >= 4:
+            volume = parts[2]
+    if not group and project_by_work_dir and work_dir_rel in project_by_work_dir:
+        proj = project_by_work_dir[work_dir_rel]
+        group = str(proj.get("series") or "").strip()
+    if not group:
+        group = work_dir_rel or "work"
+
+    return {
+        "path": rel_path,
+        "name": name,
+        "size": path.stat().st_size,
+        "role": role,
+        "group": group,
+        "volume": volume,
+        "work_dir": work_dir_rel,
+        "base_stem": base_stem,
+        "is_primary": role in ("reviewed", "translated", "annotated"),
+    }
+
+
 def discover_workspace_assets() -> dict:
     """Scan ROOT_DIR and PIPELINE_DIR for image dirs, TXT files, EPUBs, and projects."""
     store = load_projects_store()
@@ -866,38 +952,74 @@ def discover_workspace_assets() -> dict:
             scan_bases.append(rb)
 
     for p in sorted(PIPELINE_DIR.iterdir(), key=lambda p: natural_key(p.name)):
-        if p.is_dir() and (
-            p.name.startswith("work")
-            or p.name.startswith(DEFAULT_TRANSLATION_DIR)
-            or p.name.startswith("galtransl_project")
-        ):
+        if p.is_dir() and p.name.startswith("work"):
             _add_base(p)
+
+    # Also scan nested series directories: series/<series>/work* and series/<series>/<vol>/work*
+    series_root = PIPELINE_DIR / "series"
+    if series_root.is_dir():
+        for sdir in sorted([p for p in series_root.iterdir() if p.is_dir()], key=lambda p: natural_key(p.name)):
+            if sdir.name.startswith("work"):
+                _add_base(sdir)
+            for vdir in sorted([p for p in sdir.iterdir() if p.is_dir()], key=lambda p: natural_key(p.name)):
+                if vdir.name.startswith("work"):
+                    _add_base(vdir)
+                    continue
+                for sub in sorted([p for p in vdir.iterdir() if p.is_dir()], key=lambda p: natural_key(p.name)):
+                    if sub.name.startswith("work"):
+                        _add_base(sub)
+
+    project_by_work_dir: dict[str, dict] = {}
     for proj in projects:
+        raw_wd = str(proj.get("work_dir") or "").strip()
+        if not raw_wd:
+            continue
         try:
-            _add_base(resolve_safe_path(proj.get("work_dir") or ""))
-            _add_base(resolve_safe_path(proj.get("galtransl_dir") or ""))
+            wd_path = resolve_safe_path(raw_wd)
+            _add_base(wd_path)
+            norm_wd = to_pipeline_rel(wd_path).replace("\\", "/").rstrip("/")
+            if norm_wd and norm_wd not in project_by_work_dir:
+                project_by_work_dir[norm_wd] = proj
         except Exception:
             pass
-    _add_base(ROOT_DIR)
 
     txt_paths: list[Path] = []
     epub_paths: list[Path] = []
+    seen_files: set[Path] = set()
     for base in scan_bases:
         for p in base.iterdir():
             if not p.is_file():
                 continue
+            try:
+                rp = p.resolve()
+            except Exception:
+                continue
+            if rp in seen_files:
+                continue
+            seen_files.add(rp)
             suf = p.suffix.lower()
             if suf == ".txt":
-                txt_paths.append(p)
+                if not is_ignored_txt_asset(p):
+                    txt_paths.append(p)
             elif suf == ".epub":
                 epub_paths.append(p)
 
-    txt_files = [
-        {"path": to_pipeline_rel(p), "name": p.name, "size": p.stat().st_size}
-        for p in sorted(txt_paths, key=lambda p: natural_key(to_pipeline_rel(p)))
-    ]
+    txt_files = sorted(
+        [classify_txt_asset(p, project_by_work_dir) for p in txt_paths],
+        key=lambda f: (
+            natural_key(f["group"]),
+            natural_key(f["base_stem"]),
+            TXT_ROLE_ORDER.get(f["role"], 9),
+            natural_key(f["path"]),
+        ),
+    )
     epub_files = [
-        {"path": to_pipeline_rel(p), "name": p.name, "size": p.stat().st_size}
+        {
+            "path": to_pipeline_rel(p),
+            "name": p.name,
+            "size": p.stat().st_size,
+            "work_dir": "/".join(to_pipeline_rel(p).replace("\\", "/").split("/")[:-1]),
+        }
         for p in sorted(epub_paths, key=lambda p: natural_key(to_pipeline_rel(p)))
     ]
 
@@ -1500,10 +1622,11 @@ def build_command_for_action(action: str, params: dict) -> tuple[list[str], Path
         return cmd, PIPELINE_DIR
 
     if action == "from_galtransl":
+        py = str(VENV_PYTHON) if VENV_PYTHON.is_file() else sys.executable
         gt_out = resolve_safe_path(params.get("gt_output_dir") or f"{DEFAULT_TRANSLATION_DIR}/output")
         manifest = resolve_safe_path(params.get("manifest") or "work/manifest.json")
         cmd = [
-            sys.executable,
+            py,
             str(PIPELINE_DIR / "galtransl_to_txt.py"),
             "--gt-output-dir",
             to_pipeline_rel(gt_out),
@@ -1557,12 +1680,29 @@ def build_command_for_action(action: str, params: dict) -> tuple[list[str], Path
             cmd.append("--no-indent")
         if params.get("no_blank_line"):
             cmd.append("--no-blank-line")
+        img_comp = str(params.get("image_compress") or "jpeg").strip().lower()
+        if img_comp not in ("jpeg", "png", "off"):
+            img_comp = "jpeg"
+        cmd.extend(["--image-compress", img_comp])
+        if params.get("image_quality") not in (None, ""):
+            try:
+                q_val = max(40, min(98, int(params.get("image_quality"))))
+                cmd.extend(["--image-quality", str(q_val)])
+            except (TypeError, ValueError):
+                pass
+        if params.get("image_max_dim") not in (None, ""):
+            try:
+                d_val = max(0, min(8000, int(params.get("image_max_dim"))))
+                cmd.extend(["--image-max-dim", str(d_val)])
+            except (TypeError, ValueError):
+                pass
         return cmd, PIPELINE_DIR
 
     if action == "txt_to_epub":
+        py = str(VENV_PYTHON) if VENV_PYTHON.is_file() else sys.executable
         in_txt = resolve_safe_path(params.get("input_txt") or "")
         cmd = [
-            sys.executable,
+            py,
             str(PIPELINE_DIR / "txt_to_epub.py"),
             to_pipeline_rel(in_txt),
         ]
@@ -1601,6 +1741,22 @@ def build_command_for_action(action: str, params: dict) -> tuple[list[str], Path
             cmd.append("--drop-printed-toc")
         if params.get("no_auto_toc"):
             cmd.append("--no-auto-toc")
+        img_comp = str(params.get("image_compress") or "jpeg").strip().lower()
+        if img_comp not in ("jpeg", "png", "off"):
+            img_comp = "jpeg"
+        cmd.extend(["--image-compress", img_comp])
+        if params.get("image_quality") not in (None, ""):
+            try:
+                q_val = max(40, min(98, int(params.get("image_quality"))))
+                cmd.extend(["--image-quality", str(q_val)])
+            except (TypeError, ValueError):
+                pass
+        if params.get("image_max_dim") not in (None, ""):
+            try:
+                d_val = max(0, min(8000, int(params.get("image_max_dim"))))
+                cmd.extend(["--image-max-dim", str(d_val)])
+            except (TypeError, ValueError):
+                pass
         if params.get("inspect"):
             cmd.append("--inspect")
         return cmd, PIPELINE_DIR
@@ -1885,6 +2041,17 @@ HTML_PAGE = r"""<!DOCTYPE html>
   input:focus, select:focus, textarea:focus {
     outline: none;
     border-color: var(--accent);
+  }
+  select optgroup {
+    background: var(--panel);
+    color: var(--accent);
+    font-weight: 700;
+    font-style: normal;
+  }
+  select option {
+    background: var(--input-bg);
+    color: var(--text);
+    font-weight: 400;
   }
   .checks {
     display: flex;
@@ -2996,9 +3163,17 @@ HTML_PAGE = r"""<!DOCTYPE html>
               <input type="text" id="rec_images_dir" value="../output"/>
             </div>
           </div>
-          <div class="field full">
+          <div class="field">
             <label data-i18n="lblCoverOpt">指定封面图片路径 (留空则自动用目录第 1 张)</label>
             <input type="text" id="rec_cover" placeholder="001.png"/>
+          </div>
+          <div class="field">
+            <label data-i18n="lblImgCompress">EPUB 图片压缩 (--image-compress)</label>
+            <select id="rec_img_compress">
+              <option value="jpeg" selected data-i18n="optImgCompressJpeg">转 JPEG 高效压缩（推荐，体积降 ~90%）</option>
+              <option value="png" data-i18n="optImgCompressPng">PNG 无损/缩放优化（保持 PNG）</option>
+              <option value="off" data-i18n="optImgCompressOff">不压缩（嵌入原图）</option>
+            </select>
           </div>
         </div>
         <div class="checks">
@@ -3096,6 +3271,22 @@ HTML_PAGE = r"""<!DOCTYPE html>
             <div class="field full">
               <label data-i18n="lblAnnotatePath">导出带 ## 章节标记的 TXT 路径 (--annotate)</label>
               <input type="text" id="ep_annotate" value="work/book_annotated.txt"/>
+            </div>
+            <div class="field full">
+              <label data-i18n="lblImgCompress">EPUB 图片压缩 (--image-compress)</label>
+              <select id="ep_img_compress" onchange="onEpImgCompressChange()">
+                <option value="jpeg" selected data-i18n="optImgCompressJpeg">转 JPEG 高效压缩（推荐，体积降 ~90%）</option>
+                <option value="png" data-i18n="optImgCompressPng">PNG 无损/缩放优化（保持 PNG）</option>
+                <option value="off" data-i18n="optImgCompressOff">不压缩（嵌入原图）</option>
+              </select>
+            </div>
+            <div class="field">
+              <label data-i18n="lblImgQuality">JPEG 压缩质量 (--image-quality, 40-98)</label>
+              <input type="number" id="ep_img_quality" value="85" min="40" max="98"/>
+            </div>
+            <div class="field">
+              <label data-i18n="lblImgMaxDim">图片最大边长 px (--image-max-dim, 0=原尺寸)</label>
+              <input type="number" id="ep_img_max_dim" value="1600" min="0" max="8000" step="100"/>
             </div>
           </div>
           <div class="checks">
@@ -3566,6 +3757,12 @@ const I18N = {
     tocDesc: "自动读取开头的“目录”匹配正文各章（或按 `## 标题` 切分），支持导出带标记文本微调后再出最终 EPUB。",
     lblEpubOutPath: "输出 EPUB 路径 (留空=<书名>.epub)",
     lblAnnotatePath: "导出带 ## 章节标记的 TXT 路径 (--annotate)",
+    lblImgCompress: "EPUB 图片压缩 (--image-compress)",
+    optImgCompressJpeg: "转 JPEG 高效压缩（推荐，体积降 ~90%）",
+    optImgCompressPng: "PNG 无损/缩放优化（保持 PNG）",
+    optImgCompressOff: "不压缩（嵌入原图）",
+    lblImgQuality: "JPEG 压缩质量 (--image-quality, 40-98)",
+    lblImgMaxDim: "图片最大边长 px (--image-max-dim, 0=原尺寸)",
     chkShortHeadings: "识别独立短标题 (--detect-short-headings)",
     chkDropToc: "移除正文开头纯文本目录 (--drop-printed-toc)",
     chkNoAutoToc: "仅按 # / ## 切分 (--no-auto-toc)",
@@ -3592,6 +3789,13 @@ const I18N = {
     btnStopShort: "停止任务",
     btnClearLog: "清空视图",
     btnDownload: "下载",
+    txtGroupActive: (name) => `★ 当前项目：${name}`,
+    txtGroupOther: "其他路径",
+    txtRoleReviewed: "审校",
+    txtRoleTranslated: "译文",
+    txtRoleAnnotated: "标注",
+    txtRoleBilingual: "双语",
+    txtRoleSource: "原文",
     msgSaved: "文件已保存！",
     msgLoaded: "文件已加载。",
     msgCopiedPrompt: "已复制术语表提取 Prompt 到剪贴板。",
@@ -3951,6 +4155,12 @@ const I18N = {
     tocDesc: "Matches the book's leading printed TOC to body chapters (or splits on `## Heading`), with optional annotated TXT export.",
     lblEpubOutPath: "Output EPUB (blank=<title>.epub)",
     lblAnnotatePath: "Annotated TXT Output (--annotate)",
+    lblImgCompress: "EPUB Image Compression (--image-compress)",
+    optImgCompressJpeg: "Convert PNG to JPEG (Recommended, ~90% smaller)",
+    optImgCompressPng: "Optimize PNG (Keep PNG format)",
+    optImgCompressOff: "Off (Embed Raw Original)",
+    lblImgQuality: "JPEG Quality (--image-quality, 40-98)",
+    lblImgMaxDim: "Max Image Edge px (--image-max-dim, 0=original)",
     chkShortHeadings: "Detect short standalone headings (--detect-short-headings)",
     chkDropToc: "Drop printed TOC from body (--drop-printed-toc)",
     chkNoAutoToc: "Only split on # / ## (--no-auto-toc)",
@@ -3977,6 +4187,13 @@ const I18N = {
     btnStopShort: "Stop Task",
     btnClearLog: "Clear View",
     btnDownload: "Download",
+    txtGroupActive: (name) => `★ Active: ${name}`,
+    txtGroupOther: "Other Path",
+    txtRoleReviewed: "Reviewed",
+    txtRoleTranslated: "Translated",
+    txtRoleAnnotated: "Annotated",
+    txtRoleBilingual: "Bilingual",
+    txtRoleSource: "Source",
     msgSaved: "Saved!",
     msgLoaded: "Loaded.",
     msgCopiedPrompt: "Copied glossary extraction prompt to clipboard.",
@@ -4156,6 +4373,119 @@ function formatBytes(bytes) {
   return (bytes / (1024 * 1024)).toFixed(2) + " MB";
 }
 
+function naturalCompare(a, b) {
+  return String(a || "").localeCompare(String(b || ""), undefined, { numeric: true, sensitivity: "base" });
+}
+
+function getTxtRoleBadge(role) {
+  if (role === "reviewed") return `[${t("txtRoleReviewed")}]`;
+  if (role === "annotated") return `[${t("txtRoleAnnotated")}]`;
+  if (role === "bilingual") return `[${t("txtRoleBilingual")}]`;
+  if (role === "source") return `[${t("txtRoleSource")}]`;
+  return `[${t("txtRoleTranslated")}]`;
+}
+
+function renderTxtPickers(assets, activeProjOverride = null) {
+  const allTxt = Array.isArray(assets?.txt_files) ? assets.txt_files : [];
+  const projects = Array.isArray(assets?.projects) ? assets.projects : [];
+  const activeProj = activeProjOverride ||
+    projects.find(p => p.id === assets?.active_project_id) ||
+    projects[0] ||
+    null;
+  const activeWorkDir = String(activeProj?.work_dir || "").trim().replace(/\\/g, "/").replace(/\/+$/, "");
+
+  const primaryTxt = allTxt.filter(f => {
+    if (typeof f.is_primary === "boolean") return f.is_primary;
+    const n = String(f.name || "").toLowerCase();
+    return n !== "book_jp_clean.txt" && !n.endsWith("_bilingual.txt") && n !== "requirements.txt";
+  });
+
+  const pickerSpecs = [
+    { selectId: "ep_txt_pick", inputId: "ep_input_txt", preferReviewed: true },
+    { selectId: "rev_txt_pick", inputId: "rev_input_txt", preferReviewed: false },
+    { selectId: "wb_txt_pick", inputId: "wb_txt_path", preferReviewed: true },
+  ];
+
+  const sortForPicker = (items, preferReviewed) => {
+    const rank = (role) => {
+      if (preferReviewed) {
+        return role === "reviewed" ? 0 : role === "translated" ? 1 : role === "annotated" ? 2 : 3;
+      }
+      return role === "translated" ? 0 : role === "reviewed" ? 1 : role === "annotated" ? 2 : 3;
+    };
+    return [...items].sort((a, b) =>
+      naturalCompare(a.base_stem || a.name, b.base_stem || b.name) ||
+      (rank(a.role) - rank(b.role)) ||
+      naturalCompare(a.path, b.path)
+    );
+  };
+
+  const renderOptions = (items) => {
+    const nameCounts = new Map();
+    items.forEach(f => nameCounts.set(f.name, (nameCounts.get(f.name) || 0) + 1));
+    return items.map(f => {
+      const badge = getTxtRoleBadge(f.role || "translated");
+      const disambig = (nameCounts.get(f.name) || 0) > 1
+        ? ` · ${f.volume || f.work_dir || ""}`
+        : "";
+      const label = `${badge} ${f.name}${disambig} (${formatBytes(f.size)})`;
+      return `<option value="${escHtml(f.path)}" title="${escHtml(f.path)}">${escHtml(label)}</option>`;
+    }).join("");
+  };
+
+  pickerSpecs.forEach(({ selectId, inputId, preferReviewed }) => {
+    const txtSel = document.getElementById(selectId);
+    if (!txtSel) return;
+    const inp = document.getElementById(inputId);
+    const desiredVal = String((inp && inp.value) || txtSel.value || "").trim();
+
+    const activeItems = [];
+    const grouped = new Map();
+    primaryTxt.forEach(f => {
+      const fWork = String(f.work_dir || extractParentDir(f.path)).replace(/\\/g, "/").replace(/\/+$/, "");
+      if (activeWorkDir && fWork === activeWorkDir) {
+        activeItems.push(f);
+        return;
+      }
+      const gKey = String(f.group || fWork || "work");
+      if (!grouped.has(gKey)) grouped.set(gKey, []);
+      grouped.get(gKey).push(f);
+    });
+
+    const parts = [`<option value="">--</option>`];
+    const includedPaths = new Set();
+
+    if (activeItems.length) {
+      const sortedActive = sortForPicker(activeItems, preferReviewed);
+      sortedActive.forEach(f => includedPaths.add(f.path));
+      const groupLabel = t("txtGroupActive", activeProj?.name || activeWorkDir);
+      parts.push(`<optgroup label="${escHtml(groupLabel)}">${renderOptions(sortedActive)}</optgroup>`);
+    }
+
+    Array.from(grouped.keys()).sort((a, b) => {
+      const aSeries = grouped.get(a).some(f => String(f.path || "").startsWith("series/")) ? 0 : 1;
+      const bSeries = grouped.get(b).some(f => String(f.path || "").startsWith("series/")) ? 0 : 1;
+      if (aSeries !== bSeries) return aSeries - bSeries;
+      return naturalCompare(a, b);
+    }).forEach(gKey => {
+      const sortedItems = sortForPicker(grouped.get(gKey), preferReviewed);
+      sortedItems.forEach(f => includedPaths.add(f.path));
+      parts.push(`<optgroup label="${escHtml(gKey)}">${renderOptions(sortedItems)}</optgroup>`);
+    });
+
+    if (desiredVal && !includedPaths.has(desiredVal)) {
+      const matchedExtra = allTxt.find(f => f.path === desiredVal);
+      if (matchedExtra) {
+        parts.push(`<optgroup label="${escHtml(t("txtGroupOther"))}">${renderOptions([matchedExtra])}</optgroup>`);
+        includedPaths.add(desiredVal);
+      }
+    }
+
+    txtSel.innerHTML = parts.join("");
+    txtSel.value = includedPaths.has(desiredVal) ? desiredVal : "";
+  });
+}
+
 function renderAssets(assets) {
   latestAssets = assets;
   document.getElementById("wsSubtitle").textContent =
@@ -4172,28 +4502,34 @@ function renderAssets(assets) {
     if (prev) sel.value = prev;
   });
 
-  ["ep_txt_pick", "rev_txt_pick", "wb_txt_pick"].forEach(tid => {
-    const txtSel = document.getElementById(tid);
-    if (!txtSel) return;
-    const prevTxt = txtSel.value;
-    txtSel.innerHTML = `<option value="">--</option>` + assets.txt_files.map(
-      f => `<option value="${escHtml(f.path)}">${escHtml(f.path)} (${formatBytes(f.size)})</option>`
-    ).join("");
-    if (prevTxt) txtSel.value = prevTxt;
-  });
-
   renderProjects(assets.projects || [], assets.active_project_id || "");
   if (!initialProjectApplied && assets.projects && assets.projects.length) {
     initialProjectApplied = true;
     const activeProj = assets.projects.find(p => p.id === assets.active_project_id) || assets.projects[0];
     if (activeProj) applyProjectToForms(activeProj, { silent: true });
   }
+  renderTxtPickers(assets);
 
   const box = document.getElementById("assetsBox");
+  const activeProj = (assets.projects || []).find(p => p.id === assets.active_project_id) || (assets.projects || [])[0] || null;
+  const activeWorkDir = String(activeProj?.work_dir || "").trim().replace(/\\/g, "/").replace(/\/+$/, "");
+  const isInActive = (f) => {
+    const wd = String(f.work_dir || extractParentDir(f.path)).replace(/\\/g, "/").replace(/\/+$/, "");
+    return Boolean(activeWorkDir && wd === activeWorkDir);
+  };
+  const visibleTxts = (assets.txt_files || []).filter(f => f.role !== "source");
   const allDownloads = [
     ...assets.epub_files.map(f => ({ ...f, kind: "EPUB" })),
-    ...assets.txt_files.map(f => ({ ...f, kind: "TXT" })),
-  ];
+    ...visibleTxts.map(f => ({ ...f, kind: "TXT" })),
+  ].sort((a, b) => {
+    const aAct = isInActive(a) ? 0 : 1;
+    const bAct = isInActive(b) ? 0 : 1;
+    if (aAct !== bAct) return aAct - bAct;
+    const aKind = a.kind === "EPUB" ? 0 : 1;
+    const bKind = b.kind === "EPUB" ? 0 : 1;
+    if (aKind !== bKind) return aKind - bKind;
+    return naturalCompare(a.path, b.path);
+  });
   if (!allDownloads.length) {
     box.innerHTML = `<div class="muted">--</div>`;
     return;
@@ -4315,20 +4651,21 @@ function applyProjectToForms(proj, opts = {}) {
   let matchedTxt = "";
   let matchedReviewedTxt = "";
   if (latestAssets && Array.isArray(latestAssets.txt_files)) {
-    const candidates = latestAssets.txt_files.filter(f => f.path.startsWith(workPrefix));
+    const candidates = latestAssets.txt_files.filter(f => f.path.startsWith(workPrefix) && f.role !== "source");
     const exact = candidates.find(f => f.name === `${proj.name}.txt`);
-    const revExact = candidates.find(f => f.name === `${proj.name}_reviewed.txt`) || candidates.find(f => f.name.endsWith("_reviewed.txt"));
-    const normal = candidates.find(
-      f => !["book_jp_clean.txt", "book_annotated.txt"].includes(f.name) && !f.name.endsWith("_bilingual.txt")
+    const revExact = candidates.find(f => f.name === `${proj.name}_reviewed.txt`) || candidates.find(f => f.role === "reviewed");
+    const normal = candidates.find(f => f.role === "translated") || candidates.find(
+      f => !["book_jp_clean.txt", "book_annotated.txt"].includes(f.name) && !f.name.endsWith("_bilingual.txt") && !f.name.endsWith("_reviewed.txt")
     );
     matchedTxt = (exact || normal || candidates[0] || {}).path || "";
     matchedReviewedTxt = (revExact || {}).path || "";
   }
   const resolvedTxt = matchedTxt || `${workPrefix}${proj.name || "book"}.txt`;
-  document.getElementById("ep_input_txt").value = resolvedTxt;
+  document.getElementById("ep_input_txt").value = matchedReviewedTxt || resolvedTxt;
   document.getElementById("rev_input_txt").value = resolvedTxt;
   const wbTxtEl = document.getElementById("wb_txt_path");
   if (wbTxtEl) wbTxtEl.value = matchedReviewedTxt || resolvedTxt;
+  if (latestAssets) renderTxtPickers(latestAssets, proj);
   if (proj.stats && latestAssets) {
     document.getElementById("wsSubtitle").textContent =
       `[${proj.name}]  work: ${proj.work_dir}  |  gt_input: ${proj.stats.gt_input_count}  |  gt_output: ${proj.stats.gt_output_count}`;
@@ -5206,6 +5543,9 @@ function runFromGaltransl() {
     cover: document.getElementById("rec_cover").value,
     no_indent: document.getElementById("rec_no_indent").checked,
     no_blank_line: document.getElementById("rec_no_blank").checked,
+    image_compress: document.getElementById("rec_img_compress")?.value || "jpeg",
+    image_quality: document.getElementById("ep_img_quality")?.value || "85",
+    image_max_dim: document.getElementById("ep_img_max_dim")?.value || "1600",
     lang: document.getElementById("batch_target_lang")?.value || "zh-CN",
   });
 }
@@ -5804,6 +6144,14 @@ async function generateAnnotatedTxt() {
   setTimeout(loadEpubTxt, 900);
 }
 
+function onEpImgCompressChange() {
+  const mode = document.getElementById("ep_img_compress")?.value || "jpeg";
+  const qEl = document.getElementById("ep_img_quality");
+  const dEl = document.getElementById("ep_img_max_dim");
+  if (qEl) qEl.disabled = (mode !== "jpeg");
+  if (dEl) dEl.disabled = (mode === "off");
+}
+
 async function buildEpubFromTxt() {
   if (editorDirty) await saveEpubTxt();
   await startTask("txt_to_epub", {
@@ -5817,6 +6165,9 @@ async function buildEpubFromTxt() {
     detect_short_headings: document.getElementById("ep_short_headings").checked,
     drop_printed_toc: document.getElementById("ep_drop_toc").checked,
     no_auto_toc: document.getElementById("ep_no_auto_toc").checked,
+    image_compress: document.getElementById("ep_img_compress")?.value || "jpeg",
+    image_quality: document.getElementById("ep_img_quality")?.value || "85",
+    image_max_dim: document.getElementById("ep_img_max_dim")?.value || "1600",
     lang: document.getElementById("batch_target_lang")?.value || "zh-CN",
   });
 }
@@ -5862,8 +6213,9 @@ const PERSIST_IDS = [
   "local_api_base", "local_model", "local_api_key", "local_context_length", "local_max_tokens",
   "local_thinking", "local_temperature", "local_presence_penalty", "local_workers", "local_timeout",
   "rev_chunk_size",
-  "rec_quote_style", "rec_no_indent", "rec_no_blank",
-  "ep_win_size", "ep_chapter_regex", "ep_short_headings", "ep_drop_toc", "ep_no_auto_toc",
+  "rec_quote_style", "rec_no_indent", "rec_no_blank", "rec_img_compress",
+  "ep_win_size", "ep_chapter_regex", "ep_img_compress", "ep_img_quality", "ep_img_max_dim",
+  "ep_short_headings", "ep_drop_toc", "ep_no_auto_toc",
 ];
 
 function collectGuiSettings() {
@@ -5900,6 +6252,7 @@ function applyGuiSettings(obj) {
       el.value = val;
     }
   });
+  onEpImgCompressChange();
 }
 
 let _saveSettingsTimer = null;

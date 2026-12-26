@@ -19,6 +19,7 @@ Features:
 import argparse
 import datetime
 import html
+import io
 import mimetypes
 import re
 import sys
@@ -402,6 +403,102 @@ def resolve_illustration_path(
     return None
 
 
+IMAGE_COMPRESS_MODES = ("jpeg", "png", "off")
+
+
+def _format_size_mb(num_bytes: int) -> str:
+    if num_bytes >= 1024 * 1024:
+        return f"{num_bytes / (1024 * 1024):.2f} MB"
+    if num_bytes >= 1024:
+        return f"{num_bytes / 1024:.1f} KB"
+    return f"{num_bytes} B"
+
+
+def compress_image_for_epub(
+    img_path: Path,
+    mode: str = "jpeg",
+    quality: int = 85,
+    max_dim: int = 1600,
+) -> tuple[str, str, bytes, int, bool, str | None]:
+    """
+    Prepare an image for EPUB embedding, optionally compressing PNG/oversized images.
+
+    Returns (embedded_filename, mime_type, payload_bytes, orig_size, was_compressed, warn_code).
+    Original files on disk are never modified.
+    """
+    raw_bytes = img_path.read_bytes()
+    orig_size = len(raw_bytes)
+    orig_mime, _ = mimetypes.guess_type(str(img_path))
+    orig_mime = orig_mime or "image/png"
+
+    norm_mode = str(mode or "jpeg").strip().lower()
+    if norm_mode in ("off", "none", "false", "0"):
+        return (img_path.name, orig_mime, raw_bytes, orig_size, False, None)
+    if norm_mode not in ("jpeg", "png"):
+        norm_mode = "jpeg"
+
+    suf = img_path.suffix.lower()
+    if suf == ".gif":
+        return (img_path.name, orig_mime, raw_bytes, orig_size, False, None)
+    if norm_mode == "png" and suf != ".png":
+        return (img_path.name, orig_mime, raw_bytes, orig_size, False, None)
+
+    try:
+        from PIL import Image, ImageOps
+    except ImportError:
+        return (img_path.name, orig_mime, raw_bytes, orig_size, False, "pillow_missing")
+
+    try:
+        max_edge = max(0, int(max_dim or 0))
+    except (TypeError, ValueError):
+        max_edge = 1600
+    try:
+        q = max(40, min(98, int(quality)))
+    except (TypeError, ValueError):
+        q = 85
+
+    try:
+        with Image.open(io.BytesIO(raw_bytes)) as opened:
+            im = ImageOps.exif_transpose(opened)
+            orig_w, orig_h = im.size
+            needs_resize = bool(max_edge > 0 and max(orig_w, orig_h) > max_edge)
+            resample = getattr(getattr(Image, "Resampling", Image), "LANCZOS")
+
+            if norm_mode == "jpeg":
+                has_alpha = im.mode in ("RGBA", "LA") or (im.mode == "P" and "transparency" in im.info)
+                if has_alpha:
+                    rgba = im.convert("RGBA")
+                    work_im = Image.new("RGB", rgba.size, (255, 255, 255))
+                    work_im.paste(rgba, mask=rgba.getchannel("A"))
+                elif im.mode == "L":
+                    work_im = im.copy()
+                else:
+                    work_im = im.convert("RGB")
+
+                if needs_resize:
+                    work_im.thumbnail((max_edge, max_edge), resample)
+
+                buf = io.BytesIO()
+                work_im.save(buf, format="JPEG", quality=q, optimize=True, progressive=True)
+                out_bytes = buf.getvalue()
+                if out_bytes and len(out_bytes) < orig_size:
+                    return (f"{img_path.stem}.jpg", "image/jpeg", out_bytes, orig_size, True, None)
+                return (img_path.name, orig_mime, raw_bytes, orig_size, False, None)
+
+            # norm_mode == "png"
+            work_im = im.copy()
+            if needs_resize:
+                work_im.thumbnail((max_edge, max_edge), resample)
+            buf = io.BytesIO()
+            work_im.save(buf, format="PNG", optimize=True, compress_level=9)
+            out_bytes = buf.getvalue()
+            if out_bytes and len(out_bytes) < orig_size:
+                return (img_path.name, "image/png", out_bytes, orig_size, True, None)
+            return (img_path.name, orig_mime, raw_bytes, orig_size, False, None)
+    except Exception:
+        return (img_path.name, orig_mime, raw_bytes, orig_size, False, None)
+
+
 def build_epub(
     epub_path: Path,
     title: str,
@@ -411,6 +508,9 @@ def build_epub(
     cover_path: Path | None,
     illustrations_dir: Path | None = None,
     lang: str = "zh-CN",
+    image_compress: str = "jpeg",
+    image_quality: int = 85,
+    image_max_dim: int = 1600,
 ):
     book_id = f"urn:uuid:{uuid.uuid4()}"
     modified_utc = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -424,23 +524,58 @@ def build_epub(
     nav_li_items: list[str] = []
     ncx_navpoints: list[str] = []
     xhtml_files: list[tuple[str, str]] = []
-    embedded_images: dict[str, tuple[str, str, Path]] = {}
+    embedded_images: dict[str, tuple[str, str, bytes]] = {}
+    registered_by_source: dict[Path, tuple[str, str]] = {}
+    img_stats = {
+        "total_images": 0,
+        "compressed_images": 0,
+        "orig_bytes": 0,
+        "final_bytes": 0,
+        "pillow_missing": False,
+        "mode": str(image_compress or "jpeg").strip().lower(),
+        "quality": image_quality,
+        "max_dim": image_max_dim,
+    }
 
-    def register_image(img_path: Path, is_cover: bool = False) -> str:
-        name = img_path.name
-        if name in embedded_images:
-            return embedded_images[name][0]
-        mime, _ = mimetypes.guess_type(str(img_path))
-        mime = mime or "image/png"
+    def _unique_embedded_name(candidate: str) -> str:
+        if candidate not in embedded_images:
+            return candidate
+        stem = Path(candidate).stem
+        suffix = Path(candidate).suffix
+        idx = 2
+        while f"{stem}_{idx}{suffix}" in embedded_images:
+            idx += 1
+        return f"{stem}_{idx}{suffix}"
+
+    def register_image(img_path: Path, is_cover: bool = False) -> tuple[str, str]:
+        resolved = img_path.resolve()
+        if resolved in registered_by_source:
+            return registered_by_source[resolved]
+        cand_name, mime, payload, orig_size, was_compressed, warn_code = compress_image_for_epub(
+            img_path,
+            mode=image_compress,
+            quality=image_quality,
+            max_dim=image_max_dim,
+        )
+        if warn_code == "pillow_missing":
+            img_stats["pillow_missing"] = True
+        final_name = _unique_embedded_name(cand_name)
         img_id = "cover-image" if is_cover else f"img_{len(embedded_images) + 1}"
-        embedded_images[name] = (img_id, mime, img_path)
-        return img_id
+        embedded_images[final_name] = (img_id, mime, payload)
+        registered_by_source[resolved] = (img_id, final_name)
+        img_stats["total_images"] += 1
+        if was_compressed:
+            img_stats["compressed_images"] += 1
+        img_stats["orig_bytes"] += orig_size
+        img_stats["final_bytes"] += len(payload)
+        return (img_id, final_name)
 
     cover_meta_tag = ""
+    cover_source_name: str | None = None
     cover_filename: str | None = None
     if cover_path and cover_path.is_file():
-        cover_filename = cover_path.name
-        register_image(cover_path, is_cover=True)
+        cover_source_name = cover_path.name
+        _, cover_filename = register_image(cover_path, is_cover=True)
         cover_meta_tag = '    <meta name="cover" content="cover-image"/>'
         cover_xhtml = f"""<?xml version="1.0" encoding="utf-8"?>
 <!DOCTYPE html>
@@ -489,13 +624,13 @@ def build_epub(
             if el["type"] == "illustration":
                 page = el["page"]
                 # Never render the cover image inside a body chapter below a heading
-                if cover_filename and page == cover_filename:
+                if cover_source_name and page == cover_source_name:
                     return
                 img_path = resolve_illustration_path(page, illustrations_dir, images_dir)
                 if img_path is not None:
-                    register_image(img_path, is_cover=False)
+                    _, embedded_name = register_image(img_path, is_cover=False)
                     body_parts.append(
-                        f'  <div class="illust"><img src="images/{html.escape(img_path.name)}" alt="{html.escape(img_path.name)}"/></div>'
+                        f'  <div class="illust"><img src="images/{html.escape(embedded_name)}" alt="{html.escape(embedded_name)}"/></div>'
                     )
                 else:
                     body_parts.append(f'  <p class="illust-note">【插画：{html.escape(page)}】</p>')
@@ -674,8 +809,27 @@ div.illust img { max-width: 100%; height: auto; }
         zf.writestr("OEBPS/style.css", css, compress_type=zipfile.ZIP_DEFLATED)
         for href, xhtml in xhtml_files:
             zf.writestr(f"OEBPS/{href}", xhtml, compress_type=zipfile.ZIP_DEFLATED)
-        for fname, (_, _, img_path) in embedded_images.items():
-            zf.write(img_path, arcname=f"OEBPS/images/{fname}", compress_type=zipfile.ZIP_DEFLATED)
+        for fname, (_, mime, payload) in embedded_images.items():
+            ctype = zipfile.ZIP_STORED if mime == "image/jpeg" else zipfile.ZIP_DEFLATED
+            zf.writestr(f"OEBPS/images/{fname}", payload, compress_type=ctype)
+
+    if img_stats["pillow_missing"]:
+        print(
+            "[WARN] Pillow (PIL) is not installed in the current Python environment; skipping EPUB image compression.",
+            file=sys.stderr,
+        )
+    elif img_stats["total_images"] > 0 and img_stats["compressed_images"] > 0:
+        orig_b = img_stats["orig_bytes"]
+        final_b = img_stats["final_bytes"]
+        pct = ((orig_b - final_b) / orig_b * 100.0) if orig_b > 0 else 0.0
+        dim_label = f"max={img_stats['max_dim']}px" if int(img_stats["max_dim"] or 0) > 0 else "orig-res"
+        q_label = f", q={img_stats['quality']}" if img_stats["mode"] == "jpeg" else ""
+        print(
+            f"[IMG] Compressed {img_stats['compressed_images']}/{img_stats['total_images']} images "
+            f"({img_stats['mode']}{q_label}, {dim_label}): "
+            f"{_format_size_mb(orig_b)} -> {_format_size_mb(final_b)} (-{pct:.1f}%)"
+        )
+    return img_stats
 
 
 def main():
@@ -690,6 +844,14 @@ def main():
     parser.add_argument("--images-dir", default="", help="Screenshots directory for cover (first image) & embedded illustrations")
     parser.add_argument("--illustrations-dir", default="", help="Optional cropped illustrations directory (defaults to <input_txt_dir>/illustrations)")
     parser.add_argument("--cover", default="", help="Explicit cover image path (overrides first image in --images-dir)")
+    parser.add_argument(
+        "--image-compress",
+        choices=list(IMAGE_COMPRESS_MODES),
+        default="jpeg",
+        help="Compress embedded PNG/illustration images inside EPUB: 'jpeg' (recommended, ~90%% smaller), 'png' (lossless/resized PNG), or 'off' (raw original)",
+    )
+    parser.add_argument("--image-quality", type=int, default=85, help="JPEG quality when --image-compress=jpeg (40-98, default: 85)")
+    parser.add_argument("--image-max-dim", type=int, default=1600, help="Max image width/height in pixels for EPUB compression (0=keep original, default: 1600)")
     parser.add_argument("--no-auto-toc", action="store_true", help="Disable automatic printed-TOC matching (only split on # / ## headings)")
     parser.add_argument("--detect-short-headings", action="store_true", help="Also treat standalone short lines without ending punctuation (<=16 chars) as chapter headings")
     parser.add_argument("--chapter-regex", default="", help="Optional custom regex for chapter headings")
@@ -748,7 +910,19 @@ def main():
     if not illustrations_dir.is_dir():
         illustrations_dir = None
     cover_path = find_cover_image(args.cover, images_dir)
-    build_epub(epub_path, title, args.author, chapters, images_dir, cover_path, illustrations_dir=illustrations_dir, lang=args.lang)
+    build_epub(
+        epub_path,
+        title,
+        args.author,
+        chapters,
+        images_dir,
+        cover_path,
+        illustrations_dir=illustrations_dir,
+        lang=args.lang,
+        image_compress=args.image_compress,
+        image_quality=args.image_quality,
+        image_max_dim=args.image_max_dim,
+    )
     cover_info = cover_path.name if cover_path else "None"
     print(f"[DONE] Exported EPUB 3: {epub_path} ({len(chapters)} chapters, cover={cover_info})")
 
