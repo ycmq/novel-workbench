@@ -304,7 +304,8 @@ def get_gendic_prompts(
         f"2. Keep full names and standalone family/given names consistent.\n"
         f"3. Remove ordinary non-proper-noun words, pure numbers, or broken fragments.\n"
         f"4. Respect `locked_entries`: keep their existing `zh` values unchanged and align related variants to them.\n"
-        f"5. Set `category` strictly to one of: {cats}, and write concise `note` descriptions in {label}.\n"
+        f"5. Always retain candidates marked `is_speaker_name: true` (extracted from GalTransl JSON `name`/`names` fields) as `人名` (or `称呼`) with an accurate {label} translation in `zh`.\n"
+        f"6. Set `category` strictly to one of: {cats}, and write concise `note` descriptions in {label}.\n"
         f'- Output strictly according to JSON Schema: `{{"entries": [{{"jp": "...", "zh": "...", "category": "...", "note": "..."}}]}}`.'
     )
     local_s1_sys = (
@@ -344,7 +345,75 @@ def load_glossary(dict_path: Path | None) -> list[tuple[str, str, str]]:
 
 
 def extract_item_text(item: dict) -> str:
-    return str(item.get("message") or item.get("pre_jp") or item.get("ori") or "")
+    if not isinstance(item, dict):
+        return ""
+    return str(item.get("message") or item.get("pre_jp") or item.get("ori") or item.get("src") or "")
+
+
+def _extract_item_names(item: dict | None) -> list[str]:
+    """Extract GalTransl speaker name(s) from an item's `name` or `names` field."""
+    if not isinstance(item, dict):
+        return []
+    names: list[str] = []
+    raw_name = item.get("name")
+    if isinstance(raw_name, str) and raw_name.strip():
+        names.append(raw_name.strip())
+    raw_names = item.get("names")
+    if isinstance(raw_names, list):
+        for n in raw_names:
+            if isinstance(n, str) and n.strip() and n.strip() not in names:
+                names.append(n.strip())
+    return names
+
+
+def _build_name_glossary_map(glossary: list[tuple[str, str, str]]) -> dict[str, str]:
+    """Build exact-match speaker name map {src: dst} from glossary entries."""
+    out: dict[str, str] = {}
+    for jp, zh, _note in glossary:
+        if jp and zh and jp not in out:
+            out[jp] = zh
+    return out
+
+
+def _format_item_for_prompt(rel_id: int, item: dict | None, text: str) -> dict:
+    """Build one prompt item, including speaker `name` when present in GalTransl JSON."""
+    names = _extract_item_names(item)
+    if names:
+        return {"id": rel_id, "name": names[0] if len(names) == 1 else " / ".join(names), "jp": text}
+    return {"id": rel_id, "jp": text}
+
+
+def _format_context_text(item: dict | None, text: str) -> str:
+    """Prefix speaker name onto context lines when present."""
+    clean = str(text or "").strip()
+    names = _extract_item_names(item)
+    if names and clean:
+        return f"{' / '.join(names)}：{clean}"
+    return clean
+
+
+def _build_output_item(
+    orig_item: dict | None,
+    translated_msg: str,
+    name_map: dict[str, str] | None = None,
+    translate_names: bool = True,
+) -> dict:
+    """Reconstruct a GalTransl output JSON item preserving `name`/`names` and extra fields."""
+    if not isinstance(orig_item, dict):
+        return {"message": translated_msg}
+    out = dict(orig_item)
+    out["message"] = translated_msg
+    if translate_names and name_map:
+        raw_name = out.get("name")
+        if isinstance(raw_name, str) and raw_name.strip() in name_map:
+            out["name"] = name_map[raw_name.strip()]
+        raw_names = out.get("names")
+        if isinstance(raw_names, list):
+            out["names"] = [
+                name_map.get(n.strip(), n) if isinstance(n, str) else n
+                for n in raw_names
+            ]
+    return out
 
 
 def should_skip_output(in_items: list[dict], out_file: Path, force: bool) -> bool:
@@ -369,6 +438,7 @@ def build_batch_requests(
     force: bool,
     target_lang: str = DEFAULT_TARGET_LANG,
     source_lang: str = DEFAULT_SOURCE_LANG,
+    translate_names: bool = True,
 ) -> tuple[list[dict], dict]:
     """Build JSONL request records and chunk metadata map for reassembly."""
     if not gt_input_dir.is_dir():
@@ -377,6 +447,8 @@ def build_batch_requests(
     norm_src = normalize_source_lang(source_lang)
     norm_lang = normalize_target_lang(target_lang)
     sys_instruction = get_translation_system_instruction(norm_lang, norm_src)
+    full_name_map = _build_name_glossary_map(glossary) if translate_names else {}
+    used_name_map: dict[str, str] = {}
 
     json_files = sorted(
         [p for p in gt_input_dir.iterdir() if p.is_file() and p.suffix.lower() == ".json"],
@@ -397,24 +469,34 @@ def build_batch_requests(
         if not isinstance(in_items, list):
             continue
         texts = [extract_item_text(item) for item in in_items]
+        ctx_texts = [_format_context_text(item, txt) for item, txt in zip(in_items, texts)]
         out_file = gt_output_dir / jf.name
         if should_skip_output(in_items, out_file, force):
             skipped_files += 1
-            if context_num > 0 and texts:
-                rolling_context = (rolling_context + texts)[-context_num:]
+            if context_num > 0 and ctx_texts:
+                rolling_context = (rolling_context + ctx_texts)[-context_num:]
             continue
+
+        for item in in_items:
+            for nm in _extract_item_names(item):
+                if nm in full_name_map:
+                    used_name_map[nm] = full_name_map[nm]
 
         file_records[jf.name] = {
             "count": len(texts),
             "originals": texts,
+            "orig_items": in_items,
         }
         total_paras += len(texts)
 
         for chunk_idx, start in enumerate(range(0, len(texts), max(1, chunk_size))):
             chunk_texts = texts[start : start + max(1, chunk_size)]
+            chunk_items = in_items[start : start + max(1, chunk_size)]
+            chunk_ctx_texts = ctx_texts[start : start + max(1, chunk_size)]
             ctx_slice = rolling_context[-context_num:] if context_num > 0 else []
 
-            haystack = "\n".join(ctx_slice + chunk_texts)
+            speaker_haystack = [nm for it in chunk_items for nm in _extract_item_names(it)]
+            haystack = "\n".join(ctx_slice + chunk_texts + speaker_haystack)
             matched_terms = [
                 (jp, zh, note) for jp, zh, note in glossary if jp in haystack
             ][:120]
@@ -433,7 +515,10 @@ def build_batch_requests(
                         ctx_lines.append(c.strip())
                 prompt_parts.append("\n".join(ctx_lines))
 
-            items_payload = [{"id": i, "jp": txt} for i, txt in enumerate(chunk_texts)]
+            items_payload = [
+                _format_item_for_prompt(i, chunk_items[i], txt)
+                for i, txt in enumerate(chunk_texts)
+            ]
             prompt_parts.append(
                 "【待翻译正文 Items（请逐条翻译并按 id 原样返回）】\n"
                 + json.dumps(items_payload, ensure_ascii=False)
@@ -486,13 +571,15 @@ def build_batch_requests(
             })
 
             if context_num > 0:
-                rolling_context = (rolling_context + chunk_texts)[-context_num:]
+                rolling_context = (rolling_context + chunk_ctx_texts)[-context_num:]
 
     meta = {
         "model": model,
         "thinking_level": thinking_level,
         "source_lang": norm_src,
         "target_lang": norm_lang,
+        "translate_names": bool(translate_names),
+        "name_map": used_name_map,
         "gt_input_dir": str(gt_input_dir),
         "gt_output_dir": str(gt_output_dir),
         "total_files": len(file_records),
@@ -728,8 +815,22 @@ def assemble_responses_jsonl(responses_jsonl_path: Path, state: dict) -> dict:
     written_files = 0
     translated_paras = 0
     fallback_paras = 0
+    translate_names = bool(state.get("translate_names", True))
+    raw_name_map = state.get("name_map")
+    name_map = (
+        {str(k): str(v) for k, v in raw_name_map.items()}
+        if isinstance(raw_name_map, dict)
+        else {}
+    )
     for fname in sorted(assembled.keys(), key=natural_key):
-        out_arr = [{"message": txt} for txt in assembled[fname]]
+        orig_items = files_meta.get(fname, {}).get("orig_items")
+        if isinstance(orig_items, list) and len(orig_items) == len(assembled[fname]):
+            out_arr = [
+                _build_output_item(orig_items[i], txt, name_map=name_map, translate_names=translate_names)
+                for i, txt in enumerate(assembled[fname])
+            ]
+        else:
+            out_arr = [{"message": txt} for txt in assembled[fname]]
         out_path = gt_output_dir / fname
         out_path.write_text(json.dumps(out_arr, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
         written_files += 1
@@ -809,34 +910,106 @@ GENDIC_STAGE2_PROMPT = """你是一位资深的书籍与文档本地化主编。
    - 剔除明显不是专有名词或核心术语的普通词、纯数字或无意义碎片。
 5. **尊重锁定词条**：
    - 若下方提供了 `locked_entries`（用户已有手工词条），请保持它们的 `zh` 译名不变，并让与之关联的新增变体或简称与锁定译名保持一致。
-6. **分类与备注**：
+6. **保留 JSON 角色名字段**：
+   - 若候选条目带有 `is_speaker_name: true`（来自 GalTransl JSON 的 `name`/`names` 角色名字段），务必保留为 `人名`（或 `称呼`）并给出准确一致的目标译名 `zh`（即使 `cands` 中译名为空也请补全翻译）。
+7. **分类与备注**：
    - 每条必须指定 `category` 为 `人名`、`称呼`、`地名`、`组织`、`术语` 之一，并写出简洁准确的 `note`。
 
 严格按 JSON Schema 输出 `{"entries": [{"jp": "...", "zh": "...", "category": "...", "note": "..."}]}`。"""
 
 
-def _load_full_jp_text(jp_txt_path: Path | None, gt_input_dir: Path) -> str:
+def _load_json_files_for_gendic(json_path: Path) -> tuple[str, dict[str, int]]:
+    """
+    Load text and GalTransl `name`/`names` speaker counts from a single `.json` file
+    or a directory of `.json` files.
+    """
+    if json_path.is_file():
+        json_files = [json_path]
+    elif json_path.is_dir():
+        json_files = sorted(
+            [p for p in json_path.iterdir() if p.is_file() and p.suffix.lower() == ".json"],
+            key=lambda p: natural_key(p.name),
+        )
+    else:
+        raise FileNotFoundError(f"JSON source not found: {json_path}")
+
+    parts: list[str] = []
+    speaker_counts: dict[str, int] = {}
+
+    for jf in json_files:
+        raw = json.loads(jf.read_text(encoding="utf-8"))
+        if isinstance(raw, list):
+            for item in raw:
+                if not isinstance(item, dict):
+                    continue
+                names = _extract_item_names(item)
+                for nm in names:
+                    speaker_counts[nm] = speaker_counts.get(nm, 0) + 1
+                txt = extract_item_text(item).strip()
+                if names and txt:
+                    parts.append(f"{' / '.join(names)}：{txt}")
+                elif txt:
+                    parts.append(txt)
+                elif names:
+                    parts.append(" / ".join(names))
+        elif isinstance(raw, dict):
+            pages = raw.get("pages")
+            if isinstance(pages, dict):
+                order = (raw.get("meta") or {}).get("page_order")
+                if not isinstance(order, list) or not order:
+                    order = sorted(pages.keys(), key=natural_key)
+                for key in order:
+                    entry = pages.get(key)
+                    if isinstance(entry, dict):
+                        txt = str(entry.get("text") or "").strip()
+                        if txt and txt != "[ILLUSTRATION]":
+                            parts.append(txt)
+            else:
+                for _k, val in raw.items():
+                    if isinstance(val, str) and val.strip():
+                        parts.append(val.strip())
+                    elif isinstance(val, dict):
+                        names = _extract_item_names(val)
+                        for nm in names:
+                            speaker_counts[nm] = speaker_counts.get(nm, 0) + 1
+                        txt = extract_item_text(val).strip()
+                        if names and txt:
+                            parts.append(f"{' / '.join(names)}：{txt}")
+                        elif txt:
+                            parts.append(txt)
+
+    if not parts:
+        raise FileNotFoundError(f"No translatable text found in JSON source: {json_path}")
+    return "\n".join(parts), speaker_counts
+
+
+def _load_gendic_source(
+    jp_txt_path: Path | None,
+    gt_input_dir: Path,
+    gendic_json_path: Path | None = None,
+) -> tuple[str, dict[str, int], str]:
+    """
+    Resolve source text and optional JSON speaker names for Gendic.
+    Returns (full_text, speaker_counts, source_mode) where source_mode is 'json' or 'txt'.
+    """
+    if gendic_json_path is not None:
+        text, speaker_counts = _load_json_files_for_gendic(gendic_json_path)
+        return text, speaker_counts, "json"
     if jp_txt_path and jp_txt_path.is_file():
         txt = jp_txt_path.read_text(encoding="utf-8", errors="replace").strip()
         if txt:
-            return txt
+            return txt, {}, "txt"
     if gt_input_dir.is_dir():
-        parts: list[str] = []
-        for jf in sorted(
-            [p for p in gt_input_dir.iterdir() if p.is_file() and p.suffix.lower() == ".json"],
-            key=lambda p: natural_key(p.name),
-        ):
-            items = json.loads(jf.read_text(encoding="utf-8"))
-            if isinstance(items, list):
-                for item in items:
-                    t = extract_item_text(item).strip()
-                    if t:
-                        parts.append(t)
-        if parts:
-            return "\n".join(parts)
+        text, speaker_counts = _load_json_files_for_gendic(gt_input_dir)
+        return text, speaker_counts, "json"
     raise FileNotFoundError(
-        f"No Japanese source text found (checked jp_txt={jp_txt_path} and gt_input_dir={gt_input_dir})"
+        f"No source text found (checked gendic_json={gendic_json_path}, jp_txt={jp_txt_path}, gt_input_dir={gt_input_dir})"
     )
+
+
+def _load_full_jp_text(jp_txt_path: Path | None, gt_input_dir: Path) -> str:
+    text, _speakers, _mode = _load_gendic_source(jp_txt_path, gt_input_dir, gendic_json_path=None)
+    return text
 
 
 def _split_text_for_gendic(text: str, max_chars: int = 18000) -> list[str]:
@@ -1154,8 +1327,9 @@ def _unify_gendic_batch_gemini(
         for cand in cand_batch:
             jp = cand.get("jp")
             cands = cand.get("cands") or []
-            if jp and cands:
-                top = cands[0]
+            valid_cands = [c for c in cands if str(c.get("zh") or "").strip()]
+            if jp and valid_cands:
+                top = valid_cands[0]
                 fallback_items.append({
                     "jp": jp,
                     "zh": top.get("zh", ""),
@@ -1629,12 +1803,15 @@ def run_gendic(
     local_client: "LocalLLMClient | None" = None,
     target_lang: str = DEFAULT_TARGET_LANG,
     source_lang: str = DEFAULT_SOURCE_LANG,
+    gendic_json_path: Path | None = None,
 ) -> dict:
     """Two-stage Gendic: fine-grained chunk extraction + deterministic grounding + global unification."""
     norm_src = normalize_source_lang(source_lang)
     norm_lang = normalize_target_lang(target_lang)
     stage1_prompt, stage2_prompt, local_s1_sys, local_s2_sys = get_gendic_prompts(norm_lang, norm_src)
-    full_text = _load_full_jp_text(jp_txt_path, gt_input_dir)
+    full_text, speaker_counts, source_mode = _load_gendic_source(
+        jp_txt_path, gt_input_dir, gendic_json_path=gendic_json_path
+    )
     if chunk_chars <= 0:
         effective_chunk_chars = (
             min(36000, max(6000, int(local_client.context_length * 0.36)))
@@ -1651,10 +1828,15 @@ def run_gendic(
         else f"model={model}, thinking={thinking_level}"
     )
     print(
-        f"[GENDIC] Stage 1: {len(full_text):,} chars -> {len(chunks)} chunk(s) "
+        f"[GENDIC] Stage 1 ({source_mode}): {len(full_text):,} chars -> {len(chunks)} chunk(s) "
         f"(chunk_chars={effective_chunk_chars:,}, workers={max_workers}, {mode_desc})",
         flush=True,
     )
+    if speaker_counts:
+        print(
+            f"[GENDIC] Detected {len(speaker_counts)} unique speaker name(s) from JSON name/names fields.",
+            flush=True,
+        )
 
     locked_entries: dict[str, tuple[str, str]] = {}
     if not force and dict_path.is_file():
@@ -1727,21 +1909,50 @@ def run_gendic(
 
     # Deterministic grounding & frequency counting
     grounded_candidates: list[dict] = []
+    grounded_jps: set[str] = set()
     dropped_ungrounded = 0
     for jp, cands in raw_candidates.items():
         freq = full_text.count(jp)
-        if freq <= 0:
+        spk_cnt = speaker_counts.get(jp, 0)
+        if freq <= 0 and spk_cnt <= 0:
             dropped_ungrounded += 1
             continue
-        grounded_candidates.append({
+        cand_obj: dict = {
             "jp": jp,
-            "freq": freq,
+            "freq": max(freq, spk_cnt),
             "cands": cands[:4],
+        }
+        if spk_cnt > 0:
+            cand_obj["is_speaker_name"] = True
+        grounded_candidates.append(cand_obj)
+        grounded_jps.add(jp)
+
+    # Guarantee all GalTransl JSON `name`/`names` speaker entries reach Stage 2 unification
+    injected_speakers = 0
+    for spk_name, spk_cnt in sorted(speaker_counts.items(), key=lambda kv: (-kv[1], kv[0])):
+        if spk_name in grounded_jps:
+            continue
+        freq = max(full_text.count(spk_name), spk_cnt)
+        seed_cands: list[dict] = []
+        if spk_name in locked_entries:
+            l_zh, l_note = locked_entries[spk_name]
+            seed_cands.append({"zh": l_zh, "cat": "人名", "note": l_note or "JSON角色名字段"})
+        else:
+            seed_cands.append({"zh": "", "cat": "人名", "note": "JSON角色名字段(name)，请补全译名"})
+        grounded_candidates.append({
+            "jp": spk_name,
+            "freq": freq,
+            "cands": seed_cands,
+            "is_speaker_name": True,
         })
+        grounded_jps.add(spk_name)
+        injected_speakers += 1
+
     grounded_candidates.sort(key=lambda x: (-x["freq"], -len(x["jp"]), x["jp"]))
+    spk_info = f", injected_speaker_names={injected_speakers}" if injected_speakers else ""
     print(
         f"[GENDIC] Grounding: {len(raw_candidates)} raw -> {len(grounded_candidates)} verified in text "
-        f"(dropped {dropped_ungrounded} ungrounded)",
+        f"(dropped {dropped_ungrounded} ungrounded{spk_info})",
         flush=True,
     )
 
@@ -1827,7 +2038,7 @@ def run_gendic(
                 note = str(entry.get("note") or "").replace("\t", " ").replace("\n", " ").strip()
                 if not jp or not zh:
                     continue
-                freq = full_text.count(jp)
+                freq = max(full_text.count(jp), speaker_counts.get(jp, 0))
                 if freq <= 0 and jp not in locked_entries:
                     continue
                 if jp not in unified_map:
@@ -1880,6 +2091,8 @@ def run_gendic(
         "added": newly_added,
         "raw_candidates": len(raw_candidates),
         "grounded_candidates": len(grounded_candidates),
+        "json_speaker_names": len(speaker_counts),
+        "source_mode": source_mode,
         "category_counts": cat_counts,
         "dict_path": str(dict_path),
     }
@@ -2199,14 +2412,23 @@ def _translate_local_chunk_with_fallback(
     ctx_lines: list[str],
     chunk_texts: list[str],
     ctx_header: str,
+    chunk_items: list[dict] | None = None,
 ) -> tuple[dict[int, str], tuple[int, int, int], list[str]]:
     """Translate one chunk with targeted mini-retry for missing IDs and recursive bisect fallback."""
     matched_terms: list[tuple[str, str, str]] = []
     if not glossary_in_system and glossary:
-        haystack = "\n".join(ctx_lines + chunk_texts)
+        speaker_haystack = (
+            [nm for it in chunk_items for nm in _extract_item_names(it)]
+            if chunk_items
+            else []
+        )
+        haystack = "\n".join(ctx_lines + chunk_texts + speaker_haystack)
         matched_terms = [(jp, zh, note) for jp, zh, note in glossary if jp in haystack][:300]
 
-    items_payload = [{"id": i, "jp": txt} for i, txt in enumerate(chunk_texts)]
+    items_payload = [
+        _format_item_for_prompt(i, chunk_items[i] if chunk_items and i < len(chunk_items) else None, txt)
+        for i, txt in enumerate(chunk_texts)
+    ]
     items_block = (
         "【待翻译正文 Items（请逐条翻译并按 id 原样返回）】\n"
         + json.dumps(items_payload, ensure_ascii=False)
@@ -2257,7 +2479,14 @@ def _translate_local_chunk_with_fallback(
             return id_to_zh, (tot_in, tot_out, tot_reason), []
 
         if len(missing) <= max(1, len(chunk_texts) // 2):
-            mini_payload = [{"id": i, "jp": chunk_texts[i]} for i in missing]
+            mini_payload = [
+                _format_item_for_prompt(
+                    i,
+                    chunk_items[i] if chunk_items and i < len(chunk_items) else None,
+                    chunk_texts[i],
+                )
+                for i in missing
+            ]
             mini_block = (
                 "【待补全漏翻条目 Items（请仅翻译这些缺失 id 并按原 id 返回）】\n"
                 + json.dumps(mini_payload, ensure_ascii=False)
@@ -2305,6 +2534,8 @@ def _translate_local_chunk_with_fallback(
         mid = len(chunk_texts) // 2
         left_texts = chunk_texts[:mid]
         right_texts = chunk_texts[mid:]
+        left_items = chunk_items[:mid] if chunk_items is not None else None
+        right_items = chunk_items[mid:] if chunk_items is not None else None
 
         left_map, (li, lo, lr), left_fails = _translate_local_chunk_with_fallback(
             client=client,
@@ -2314,9 +2545,16 @@ def _translate_local_chunk_with_fallback(
             ctx_lines=ctx_lines,
             chunk_texts=left_texts,
             ctx_header=ctx_header,
+            chunk_items=left_items,
         )
         right_ctx_lines = list(ctx_lines) + _format_bilingual_ctx_lines(
-            [(left_texts[i], left_map.get(i, "")) for i in range(len(left_texts))]
+            [
+                (
+                    _format_context_text(left_items[i] if left_items and i < len(left_items) else None, left_texts[i]),
+                    left_map.get(i, ""),
+                )
+                for i in range(len(left_texts))
+            ]
         )
         right_map, (ri, ro, rr), right_fails = _translate_local_chunk_with_fallback(
             client=client,
@@ -2326,6 +2564,7 @@ def _translate_local_chunk_with_fallback(
             ctx_lines=right_ctx_lines,
             chunk_texts=right_texts,
             ctx_header=ctx_header,
+            chunk_items=right_items,
         )
         merged: dict[int, str] = {}
         merged.update(left_map)
@@ -2355,6 +2594,7 @@ def run_local_translate(
     dry_run: bool = False,
     target_lang: str = DEFAULT_TARGET_LANG,
     source_lang: str = DEFAULT_SOURCE_LANG,
+    translate_names: bool = True,
 ) -> dict:
     """Translate gt_input/*.json synchronously/concurrently using a local OpenAI-compatible LLM."""
     if not gt_input_dir.is_dir():
@@ -2362,6 +2602,7 @@ def run_local_translate(
 
     norm_src = normalize_source_lang(source_lang)
     norm_lang = normalize_target_lang(target_lang)
+    name_map = _build_name_glossary_map(glossary) if translate_names else {}
     json_files = sorted(
         [p for p in gt_input_dir.iterdir() if p.is_file() and p.suffix.lower() == ".json"],
         key=lambda p: natural_key(p.name),
@@ -2413,6 +2654,7 @@ def run_local_translate(
             pending_paras += len(texts)
             for start in range(0, len(texts), step):
                 chunk_texts = texts[start : start + step]
+                chunk_items = in_items[start : start + step]
                 total_chunks += 1
                 ctx_lines = (
                     [c.strip() for c in rolling_jp[-ctx_n:] if c.strip()]
@@ -2421,11 +2663,15 @@ def run_local_translate(
                 ) if ctx_n > 0 else []
                 matched_terms = []
                 if not glossary_in_system and glossary:
-                    haystack = "\n".join(ctx_lines + chunk_texts)
+                    speaker_haystack = [nm for it in chunk_items for nm in _extract_item_names(it)]
+                    haystack = "\n".join(ctx_lines + chunk_texts + speaker_haystack)
                     matched_terms = [(jp, zh, note) for jp, zh, note in glossary if jp in haystack][:300]
                 items_block = (
                     "【待翻译正文 Items（请逐条翻译并按 id 原样返回）】\n"
-                    + json.dumps([{"id": i, "jp": txt} for i, txt in enumerate(chunk_texts)], ensure_ascii=False)
+                    + json.dumps(
+                        [_format_item_for_prompt(i, chunk_items[i], txt) for i, txt in enumerate(chunk_texts)],
+                        ensure_ascii=False,
+                    )
                 )
                 _, _, est_prompt_tok = _fit_local_prompt_budget(
                     system_prompt=system_prompt,
@@ -2575,7 +2821,7 @@ def run_local_translate(
 
         if not is_parallel:
             # Prepare file list and count total chunks for ETA
-            file_work: list[tuple[Path, list[str], list[list[str]]]] = []
+            file_work: list[tuple[Path, list[dict], list[str], list[list[str]], list[list[dict]]]] = []
             rolling_pairs: list[tuple[str, str]] = []
             total_pending_chunks = 0
 
@@ -2589,12 +2835,16 @@ def run_local_translate(
                     skipped_files += 1
                     if ctx_n > 0 and texts:
                         out_items = json.loads(out_file.read_text(encoding="utf-8"))
-                        pairs = [(texts[i], extract_item_text(out_items[i])) for i in range(len(texts))]
+                        pairs = [
+                            (_format_context_text(in_items[i], texts[i]), extract_item_text(out_items[i]))
+                            for i in range(len(texts))
+                        ]
                         rolling_pairs = (rolling_pairs + pairs)[-ctx_n:]
                     continue
                 chunks = [texts[start : start + step] for start in range(0, len(texts), step)]
+                item_chunks = [in_items[start : start + step] for start in range(0, len(in_items), step)]
                 total_pending_chunks += len(chunks)
-                file_work.append((jf, texts, chunks))
+                file_work.append((jf, in_items, texts, chunks, item_chunks))
 
             if not file_work:
                 print(
@@ -2617,7 +2867,7 @@ def run_local_translate(
             run_out_tokens = 0
             exec_elapsed = 0.0
 
-            for jf, texts, chunks in file_work:
+            for jf, in_items, texts, chunks, item_chunks in file_work:
                 if stop_requested:
                     break
                 file_translations: list[str] = list(texts)
@@ -2630,6 +2880,7 @@ def run_local_translate(
                     if stop_requested:
                         file_completed = False
                         break
+                    chunk_items = item_chunks[chunk_idx]
                     key = f"{jf.name}::{chunk_idx}"
                     if key in completed_chunks:
                         id_to_zh = {int(k): str(v) for k, v in completed_chunks[key].items()}
@@ -2639,7 +2890,10 @@ def run_local_translate(
                                 file_translations[offset + rel_i] = zh_val
                                 file_flags[offset + rel_i] = True
                             if ctx_n > 0:
-                                rolling_pairs.append((src_txt, zh_val if zh_val is not None else src_txt))
+                                rolling_pairs.append((
+                                    _format_context_text(chunk_items[rel_i], src_txt),
+                                    zh_val if zh_val is not None else src_txt,
+                                ))
                         if ctx_n > 0:
                             rolling_pairs = rolling_pairs[-ctx_n:]
                         done_chunks += 1
@@ -2661,6 +2915,7 @@ def run_local_translate(
                         ctx_lines=ctx_lines,
                         chunk_texts=chunk_texts,
                         ctx_header=ctx_header,
+                        chunk_items=chunk_items,
                     )
                     c_dt = max(0.01, time.time() - c_t0)
                     total_in_tok += pi
@@ -2683,7 +2938,10 @@ def run_local_translate(
                             file_flags[offset + rel_i] = True
                             ok_cnt += 1
                         if ctx_n > 0:
-                            rolling_pairs.append((src_txt, zh_val if zh_val is not None else src_txt))
+                            rolling_pairs.append((
+                                _format_context_text(chunk_items[rel_i], src_txt),
+                                zh_val if zh_val is not None else src_txt,
+                            ))
                     if ctx_n > 0:
                         rolling_pairs = rolling_pairs[-ctx_n:]
 
@@ -2704,7 +2962,10 @@ def run_local_translate(
                     offset += len(chunk_texts)
 
                 if file_completed and not file_had_total_chunk_fail:
-                    out_arr = [{"message": txt} for txt in file_translations]
+                    out_arr = [
+                        _build_output_item(in_items[i], txt, name_map=name_map, translate_names=translate_names)
+                        for i, txt in enumerate(file_translations)
+                    ]
                     _atomic_write_json(gt_output_dir / jf.name, out_arr)
                     written_files += 1
                     t_cnt = sum(1 for f in file_flags if f)
@@ -2735,15 +2996,19 @@ def run_local_translate(
                 if not isinstance(in_items, list):
                     continue
                 texts = [extract_item_text(item) for item in in_items]
+                ctx_texts = [_format_context_text(item, txt) for item, txt in zip(in_items, texts)]
                 out_file = gt_output_dir / jf.name
                 if should_skip_output(in_items, out_file, force):
                     skipped_files += 1
-                    if ctx_n > 0 and texts:
-                        rolling_jp = (rolling_jp + texts)[-ctx_n:]
+                    if ctx_n > 0 and ctx_texts:
+                        rolling_jp = (rolling_jp + ctx_texts)[-ctx_n:]
                     continue
 
                 chunks = [texts[start : start + step] for start in range(0, len(texts), step)]
+                item_chunks = [in_items[start : start + step] for start in range(0, len(in_items), step)]
+                ctx_chunks = [ctx_texts[start : start + step] for start in range(0, len(ctx_texts), step)]
                 file_meta[jf.name] = {
+                    "orig_items": in_items,
                     "texts": texts,
                     "num_chunks": len(chunks),
                     "chunk_results": {},
@@ -2762,10 +3027,11 @@ def run_local_translate(
                             "chunk_idx": chunk_idx,
                             "num_chunks": len(chunks),
                             "chunk_texts": chunk_texts,
+                            "chunk_items": item_chunks[chunk_idx],
                             "ctx_lines": ctx_lines,
                         })
                     if ctx_n > 0:
-                        rolling_jp = (rolling_jp + chunk_texts)[-ctx_n:]
+                        rolling_jp = (rolling_jp + ctx_chunks[chunk_idx])[-ctx_n:]
 
             if not file_meta:
                 print(
@@ -2791,6 +3057,7 @@ def run_local_translate(
                 if len(fm["chunk_results"]) < fm["num_chunks"]:
                     return
                 texts = fm["texts"]
+                orig_items = fm.get("orig_items") or []
                 out_arr: list[dict] = []
                 t_cnt = 0
                 offset = 0
@@ -2798,13 +3065,19 @@ def run_local_translate(
                     c_len = min(step, len(texts) - offset)
                     cmap = fm["chunk_results"].get(c_idx) or {}
                     for rel_i in range(c_len):
-                        src_txt = texts[offset + rel_i]
+                        abs_i = offset + rel_i
+                        src_txt = texts[abs_i]
+                        orig_it = orig_items[abs_i] if abs_i < len(orig_items) else None
                         zh_val = cmap.get(rel_i)
                         if zh_val is not None and (zh_val.strip() or not src_txt.strip()):
-                            out_arr.append({"message": zh_val})
+                            out_arr.append(
+                                _build_output_item(orig_it, zh_val, name_map=name_map, translate_names=translate_names)
+                            )
                             t_cnt += 1
                         else:
-                            out_arr.append({"message": src_txt})
+                            out_arr.append(
+                                _build_output_item(orig_it, src_txt, name_map=name_map, translate_names=translate_names)
+                            )
                     offset += c_len
                 _atomic_write_json(gt_output_dir / fname, out_arr)
                 written_files += 1
@@ -2838,6 +3111,7 @@ def run_local_translate(
                         ctx_lines=task["ctx_lines"],
                         chunk_texts=task["chunk_texts"],
                         ctx_header=ctx_header,
+                        chunk_items=task.get("chunk_items"),
                     )
                     return task, id_to_zh, toks, cfails, max(0.01, time.time() - t0)
 
@@ -3319,6 +3593,16 @@ def main():
     parser.add_argument("--gt-output-dir", default="translation/output")
     parser.add_argument("--dict-file", default="")
     parser.add_argument("--jp-txt", default="")
+    parser.add_argument(
+        "--gendic-json",
+        default="",
+        help="Single GalTransl .json file or directory of .json files for --mode gendic (overrides --jp-txt)",
+    )
+    parser.add_argument(
+        "--no-translate-names",
+        action="store_true",
+        help="Preserve GalTransl JSON `name`/`names` fields untranslated instead of applying glossary replacement",
+    )
     parser.add_argument("--review-txt", default="")
     parser.add_argument("--review-output", default="")
     parser.add_argument("--review-report", default="work/review_audit.log")
@@ -3391,6 +3675,7 @@ def main():
             gt_in_dir = Path(args.gt_input_dir)
             dict_path = Path(args.dict_file) if args.dict_file else (gt_in_dir.parent / "项目GPT字典.txt")
             jp_txt_path = Path(args.jp_txt) if args.jp_txt else None
+            gendic_json_path = Path(args.gendic_json) if args.gendic_json.strip() else None
             run_gendic(
                 jp_txt_path=jp_txt_path,
                 gt_input_dir=gt_in_dir,
@@ -3404,6 +3689,7 @@ def main():
                 local_client=local_client,
                 target_lang=args.target_lang,
                 source_lang=args.source_lang,
+                gendic_json_path=gendic_json_path,
             )
             return
 
@@ -3456,6 +3742,7 @@ def main():
             dry_run=(args.mode == "dry-run"),
             target_lang=args.target_lang,
             source_lang=args.source_lang,
+            translate_names=not args.no_translate_names,
         )
         return
 
@@ -3472,6 +3759,7 @@ def main():
         gt_in_dir = Path(args.gt_input_dir)
         dict_path = Path(args.dict_file) if args.dict_file else (gt_in_dir.parent / "项目GPT字典.txt")
         jp_txt_path = Path(args.jp_txt) if args.jp_txt else None
+        gendic_json_path = Path(args.gendic_json) if args.gendic_json.strip() else None
         run_gendic(
             jp_txt_path=jp_txt_path,
             gt_input_dir=gt_in_dir,
@@ -3484,6 +3772,7 @@ def main():
             workers=args.gendic_workers,
             target_lang=args.target_lang,
             source_lang=args.source_lang,
+            gendic_json_path=gendic_json_path,
         )
         return
 
@@ -3591,6 +3880,7 @@ def main():
             force=args.force,
             target_lang=args.target_lang,
             source_lang=args.source_lang,
+            translate_names=not args.no_translate_names,
         )
         if not requests:
             print(f"[DONE] Nothing to translate (skipped {meta['skipped_files']} already-translated files).", flush=True)

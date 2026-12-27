@@ -1846,6 +1846,11 @@ def build_command_for_action(action: str, params: dict) -> tuple[list[str], Path
         jp_txt_raw = str(params.get("jp_txt") or "").strip()
         if jp_txt_raw:
             cmd.extend(["--jp-txt", to_pipeline_rel(resolve_safe_path(jp_txt_raw))])
+        gendic_json_raw = str(params.get("gendic_json") or "").strip()
+        if gendic_json_raw:
+            cmd.extend(["--gendic-json", to_pipeline_rel(resolve_safe_path(gendic_json_raw))])
+        if params.get("translate_names") is False:
+            cmd.append("--no-translate-names")
         rev_txt_raw = str(params.get("review_txt") or "").strip()
         if rev_txt_raw:
             cmd.extend(["--review-txt", to_pipeline_rel(resolve_safe_path(rev_txt_raw))])
@@ -2820,6 +2825,10 @@ HTML_PAGE = r"""<!DOCTYPE html>
             <label data-i18n="lblChapterRegex">章节拆分正则（可选）</label>
             <input type="text" id="gt_chapter_regex" data-i18n-ph="phChapterRegex" placeholder="可选自定义分章正则"/>
           </div>
+          <div class="field full">
+            <label data-i18n="lblGtGendicJson">从 JSON 提取字典输入源（单个 .json 文件或目录，自动识别 name/names 角色名）</label>
+            <input type="text" id="gt_gendic_json" value="translation/input" data-i18n-ph="phGtGendicJson" placeholder="例如 translation/input 或 translation/input/part_001.json"/>
+          </div>
         </div>
         <div class="checks">
           <label class="check-item"><input type="checkbox" id="gt_cross_only"/> <span data-i18n="chkCrossOnly">仅跨页合行</span></label>
@@ -2831,6 +2840,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
           <button class="btn primary" onclick="runToGaltransl()" data-i18n="btnRunToGt">执行清洗并生成 JSON</button>
           <button class="btn" onclick="copyDictPrompt()" data-i18n="btnCopyDictPrompt">复制术语表提取 Prompt</button>
           <button class="btn" onclick="runGeminiBatch('gendic')" data-i18n="btnBatchGendic">一键提取全书 GPT 字典 (Gendic)</button>
+          <button class="btn ok" id="btnGendicFromJsonTab3" onclick="runGendicFromJson()" data-i18n="btnBatchGendicJson">从 JSON 提取字典 (Gendic JSON)</button>
         </div>
       </div>
 
@@ -3048,10 +3058,12 @@ HTML_PAGE = r"""<!DOCTYPE html>
         </div>
         <div class="checks">
           <label class="check-item"><input type="checkbox" id="batch_force"/> <span data-i18n="chkBatchForce">忽略已有 gt_output 文件全部重翻 (--force)</span></label>
+          <label class="check-item"><input type="checkbox" id="batch_translate_names" checked/> <span data-i18n="chkTranslateNames">按字典自动翻译 JSON 中的 name/names 角色名</span></label>
           <label class="check-item" data-provider="gemini"><input type="checkbox" id="batch_remember_key"/> <span data-i18n="chkRememberKey">记住 Gemini API Key（仅存本机浏览器）</span></label>
         </div>
         <div class="btn-row">
           <button class="btn" onclick="runGeminiBatch('gendic')" data-i18n="btnBatchGendic">一键提取全书 GPT 字典 (Gendic)</button>
+          <button class="btn ok" id="btnGendicFromJsonTab4" onclick="runGendicFromJson()" data-i18n="btnBatchGendicJson">从 JSON 提取字典 (Gendic JSON)</button>
           <button class="btn" onclick="runGeminiBatch('dry-run')" data-i18n="btnBatchDryRun">预览打包 &amp; 估算费用 (Dry Run)</button>
           <button class="btn" data-provider="gemini" onclick="runGeminiBatch('submit')" data-i18n="btnBatchSubmit">仅提交 Batch 任务</button>
           <button class="btn primary" data-provider="gemini" onclick="runGeminiBatch('run')" data-i18n="btnBatchRun">提交并等待完成</button>
@@ -3534,8 +3546,12 @@ const I18N = {
     lblBatchLimit: "限制测试文件数 (--limit-files, 0=全书)",
     lblBatchPoll: "轮询间隔秒数 (--poll-interval)",
     chkBatchForce: "忽略已有 gt_output 文件全部重翻 (--force)",
+    chkTranslateNames: "按字典自动翻译 JSON 中的 name/names 角色名",
     chkRememberKey: "记住 Gemini API Key（仅存本机浏览器）",
     btnBatchGendic: "一键提取全书 GPT 字典 (Gendic)",
+    btnBatchGendicJson: "从 JSON 提取字典 (Gendic JSON)",
+    lblGtGendicJson: "从 JSON 提取字典输入源（单个 .json 文件或目录，自动识别 name/names 角色名）",
+    phGtGendicJson: "例如 translation/input 或 translation/input/part_001.json",
     btnBatchDryRun: "预览打包 & 估算费用 (Dry Run)",
     btnBatchSubmit: "仅提交 Batch 任务",
     btnBatchRun: "提交并等待完成",
@@ -3932,8 +3948,12 @@ const I18N = {
     lblBatchLimit: "Limit Files (--limit-files, 0=all)",
     lblBatchPoll: "Poll Interval Seconds (--poll-interval)",
     chkBatchForce: "Re-translate existing gt_output files (--force)",
+    chkTranslateNames: "Auto-translate GalTransl JSON name/names via glossary",
     chkRememberKey: "Remember Gemini API Key (browser localStorage only)",
     btnBatchGendic: "Auto-Extract GPT Dictionary (Gendic)",
+    btnBatchGendicJson: "Extract Dict from JSON (Gendic JSON)",
+    lblGtGendicJson: "JSON Source for Dict Extraction (single .json file or folder, auto-extracts name/names)",
+    phGtGendicJson: "e.g. translation/input or translation/input/part_001.json",
     btnBatchDryRun: "Dry Run & Estimate Cost",
     btnBatchSubmit: "Submit Only",
     btnBatchRun: "Submit & Wait",
@@ -4596,6 +4616,8 @@ function syncPipelineWorkDir(newWorkDir, opts = {}) {
   }
   document.getElementById("gt_jp_txt").value = `${workDir}/book_jp_clean.txt`;
   document.getElementById("gt_json_dir").value = `${gtDir}/${inSub}`;
+  const gendicJsonEl = document.getElementById("gt_gendic_json");
+  if (gendicJsonEl) gendicJsonEl.value = `${gtDir}/${inSub}`;
   document.getElementById("gt_manifest").value = `${workDir}/manifest.json`;
   document.getElementById("gt_merge_log").value = `${workDir}/merge_audit.log`;
   document.getElementById("batch_gt_in").value = `${gtDir}/${inSub}`;
@@ -5668,9 +5690,10 @@ function getLocalLlmParams() {
   };
 }
 
-function runGeminiBatch(mode) {
+function runGeminiBatch(mode, extraOpts = {}) {
   const localParams = getLocalLlmParams();
   const isLocal = localParams.provider === "local";
+  const transNamesEl = document.getElementById("batch_translate_names");
   startTask("gemini_batch", {
     mode,
     ...localParams,
@@ -5690,7 +5713,22 @@ function runGeminiBatch(mode) {
     limit_files: document.getElementById("batch_limit_files").value,
     poll_interval: document.getElementById("batch_poll_interval").value,
     force: document.getElementById("batch_force").checked,
+    translate_names: transNamesEl ? transNamesEl.checked : true,
+    ...extraOpts,
   });
+}
+
+function runGendicFromJson() {
+  const jsonEl = document.getElementById("gt_gendic_json");
+  const gtInEl = document.getElementById("batch_gt_in");
+  const gtDirEl = document.getElementById("gt_json_dir");
+  const gendicJson = (
+    (jsonEl && jsonEl.value.trim()) ||
+    (gtInEl && gtInEl.value.trim()) ||
+    (gtDirEl && gtDirEl.value.trim()) ||
+    "translation/input"
+  );
+  runGeminiBatch("gendic", { gendic_json: gendicJson });
 }
 
 function syncRevTxtPick() {
