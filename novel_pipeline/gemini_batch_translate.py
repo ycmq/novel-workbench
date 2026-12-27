@@ -17,6 +17,7 @@ import signal
 import sys
 import threading
 import time
+import unicodedata
 import urllib.error
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -145,38 +146,59 @@ def _source_lang_phrase(source_lang: str, lang_style: str = "en") -> str:
     return label
 
 
+DEFAULT_CONTENT_MODE = "auto"
+
+
+def normalize_content_mode(raw: str | None) -> str:
+    val = str(raw or "").strip().lower()
+    if val in ("novel", "book", "doc"):
+        return "novel"
+    if val in ("galgame", "gal", "galtransl", "vn"):
+        return "galgame"
+    return DEFAULT_CONTENT_MODE
+
+
 def get_translation_system_instruction(
     target_lang: str = DEFAULT_TARGET_LANG,
     source_lang: str = DEFAULT_SOURCE_LANG,
+    content_mode: str = "novel",
 ) -> str:
     code, label = _target_lang_display(target_lang)
     norm_src = normalize_source_lang(source_lang)
+    is_gal = normalize_content_mode(content_mode) == "galgame"
     if code == "zh-CN":
         if norm_src == "auto":
-            return SYSTEM_INSTRUCTION
-        src_label = _source_lang_phrase(norm_src, "zh-CN")
-        return f"""你是一位专业的书籍与文档翻译专家，擅长将{src_label}文本精准、自然地翻译为符合出版级阅读习惯的简体中文。
+            base = SYSTEM_INSTRUCTION
+        else:
+            src_label = _source_lang_phrase(norm_src, "zh-CN")
+            base = f"""你是一位专业的书籍与文档翻译专家，擅长将{src_label}文本精准、自然地翻译为符合出版级阅读习惯的简体中文。
 严格遵守以下规则：
 1. 必须按输入数组中的 `id` 逐条一一对应翻译，绝对不能合并、拆分、遗漏或增删条目。
 2. 保留原有的标点/对话结构与特殊标记（如 ** 等），不要自行改写排版结构。
 3. 若提供了术语表（Glossary），人名、地名、组织名和专有名词必须严格按术语表翻译。
 4. 仅翻译 `items` 数组中的条目；`context` 仅供理解前文语境，绝对不要翻译或输出 `context` 的内容。
 5. 只输出符合 JSON Schema 的 JSON 对象 `{{"translations": [{{"id": ..., "zh": "..."}}]}}`，不要输出任何额外解释。"""
+        if is_gal:
+            base += "\n6. 若条目包含说话人字段 `name`，仅供结合角色身份、性别与口吻润色台词，切勿把 `name` 拼进 `zh` 输出中。"
+        return base
     if code == "zh-TW":
         src_desc = "原文" if norm_src == "auto" else f"{_source_lang_phrase(norm_src, 'zh-TW')}文本"
-        return f"""你是一位專業的書籍與文件翻譯專家，擅長將{src_desc}精準、自然地翻譯為符合出版級閱讀習慣的繁體中文。
+        base = f"""你是一位專業的書籍與文件翻譯專家，擅長將{src_desc}精準、自然地翻譯為符合出版級閱讀習慣的繁體中文。
 嚴格遵守以下規則：
 1. 必須按輸入陣列中的 `id` 逐條一一對應翻譯，絕對不能合併、拆分、遺漏或增刪條目。
 2. 保留原有的標點/對話結構與特殊標記（如 ** 等），不要自行改寫排版結構。
 3. 若提供了術語表（Glossary），人名、地名、組織名與專有名詞必須嚴格按術語表翻譯。
 4. 僅翻譯 `items` 陣列中的條目；`context` 僅供理解前文語境，絕對不要翻譯或輸出 `context` 的內容。
 5. 只輸出符合 JSON Schema 的 JSON 物件 `{{"translations": [{{"id": ..., "zh": "..."}}]}}`（保留欄位名 `zh`），不要輸出任何額外解釋。"""
+        if is_gal:
+            base += "\n6. 若條目包含說話人欄位 `name`，僅供結合角色身分、性別與口吻潤色台詞，切勿把 `name` 拼進 `zh` 輸出中。"
+        return base
     src_clause = (
         "auto-detecting the source language"
         if norm_src == "auto"
         else f"from {_source_lang_phrase(norm_src, 'en')}"
     )
-    return (
+    base = (
         f"You are a professional literary, book, and document translator specializing in accurate, natural, "
         f"publication-quality translations ({src_clause}) into {label}.\n"
         f"Follow these rules strictly:\n"
@@ -188,6 +210,12 @@ def get_translation_system_instruction(
         f'5. Output ONLY valid JSON matching the schema `{{"translations": [{{"id": ..., "zh": "..."}}]}}` '
         f'(keep the JSON key name `"zh"` for the translated {label} text as required by the schema), with no extra commentary.'
     )
+    if is_gal:
+        base += (
+            "\n6. If an entry includes a speaker `name` field, use it only for tone, register, and pronouns; "
+            "never include the speaker name inside the translated `zh` string."
+        )
+    return base
 
 
 def get_review_system_instruction(
@@ -416,6 +444,146 @@ def _build_output_item(
     return out
 
 
+_BOILERPLATE_NOTE_RE = re.compile(
+    r"^(?:JSON\s*角色名字段(?:\([^)]*\))?(?:[，,、。\s]*请补全译名)?)$",
+    flags=re.IGNORECASE,
+)
+
+
+def is_passthrough_line(text: str) -> bool:
+    """
+    Return True for empty or punctuation/symbol-only lines (e.g. 「……」「――！」)
+    that contain zero letters or digits and can safely bypass LLM translation.
+    """
+    stripped = str(text or "").strip()
+    if not stripped:
+        return True
+    for ch in stripped:
+        cat = unicodedata.category(ch)
+        if cat and cat[0] in ("L", "N"):
+            return False
+    return True
+
+
+def _clean_glossary_note(note: str) -> str:
+    s = str(note or "").strip()
+    if not s or _BOILERPLATE_NOTE_RE.match(s):
+        return ""
+    return s
+
+
+def _filter_glossary_for_chunk(
+    glossary: list[tuple[str, str, str]],
+    chunk_texts: list[str],
+    chunk_items: list[dict] | None = None,
+    ctx_lines: list[str] | None = None,
+    compact_glossary: bool = True,
+    limit: int = 120,
+) -> list[tuple[str, str, str]]:
+    """
+    Match glossary entries relevant to the current chunk.
+    When compact_glossary=True:
+      - Matches against active chunk text only (not stale rolling Context).
+      - Includes speaker-name-only entries only when they provide a meaningful non-boilerplate note.
+      - Strips boilerplate `JSON角色名字段` notes to save prompt tokens.
+    """
+    if not glossary:
+        return []
+    if not compact_glossary:
+        speaker_haystack = [nm for it in (chunk_items or []) for nm in _extract_item_names(it)]
+        haystack = "\n".join(list(ctx_lines or []) + list(chunk_texts) + speaker_haystack)
+        return [(jp, zh, note) for jp, zh, note in glossary if jp in haystack][:limit]
+
+    text_haystack = "\n".join(chunk_texts)
+    speaker_set = {nm for it in (chunk_items or []) for nm in _extract_item_names(it)}
+    matched: list[tuple[str, str, str]] = []
+    for jp, zh, note in glossary:
+        clean_note = _clean_glossary_note(note)
+        if jp in text_haystack:
+            matched.append((jp, zh, clean_note))
+        elif jp in speaker_set and clean_note:
+            matched.append((jp, zh, clean_note))
+        if len(matched) >= limit:
+            break
+    return matched
+
+
+def _plan_translation_chunks(
+    pending_files: list[dict],
+    chunk_size: int,
+    skip_punct_lines: bool = True,
+    pack_small_files: bool = True,
+) -> tuple[list[dict], dict[str, set[int]], int]:
+    """
+    Shared chunk planner for both Gemini Batch and Local LLM (Novel & Galgame).
+    - Optionally skips pure-punctuation/empty lines (passthrough) so they consume 0 LLM tokens.
+    - Optionally packs consecutive short files/tails into full `chunk_size` requests.
+    Single-file chunks keep canonical `<fname>::<idx>` keys for backward-compatible checkpoints.
+    """
+    step = max(1, int(chunk_size or 20))
+    passthrough_map: dict[str, set[int]] = {}
+    passthrough_count = 0
+    planned_chunks: list[dict] = []
+    per_file_chunk_counter: dict[str, int] = {}
+    pack_counter = 0
+
+    def _emit_chunk(entries: list[dict]) -> None:
+        nonlocal pack_counter
+        if not entries:
+            return
+        fnames = list(dict.fromkeys(e["filename"] for e in entries))
+        if len(fnames) == 1:
+            fn = fnames[0]
+            c_idx = per_file_chunk_counter.get(fn, 0)
+            per_file_chunk_counter[fn] = c_idx + 1
+            key = f"{fn}::{c_idx}"
+        else:
+            key = f"pack::{pack_counter}::{fnames[0]}+{len(fnames) - 1}"
+            pack_counter += 1
+        planned_chunks.append({
+            "key": key,
+            "entries": list(entries),
+            "files": fnames,
+        })
+
+    buf: list[dict] = []
+    for pf in pending_files:
+        fname = pf["fname"]
+        items = pf["items"]
+        texts = pf["texts"]
+        ctx_texts = pf["ctx_texts"]
+        pt_set: set[int] = set()
+        active: list[dict] = []
+        for idx, (item, txt, ctx_t) in enumerate(zip(items, texts, ctx_texts)):
+            if skip_punct_lines and is_passthrough_line(txt):
+                pt_set.add(idx)
+                passthrough_count += 1
+            else:
+                active.append({
+                    "filename": fname,
+                    "index": idx,
+                    "item": item,
+                    "text": txt,
+                    "ctx_text": ctx_t,
+                })
+        passthrough_map[fname] = pt_set
+
+        if not pack_small_files:
+            for start in range(0, len(active), step):
+                _emit_chunk(active[start : start + step])
+        else:
+            for entry in active:
+                buf.append(entry)
+                if len(buf) >= step:
+                    _emit_chunk(buf)
+                    buf = []
+
+    if buf:
+        _emit_chunk(buf)
+
+    return planned_chunks, passthrough_map, passthrough_count
+
+
 def should_skip_output(in_items: list[dict], out_file: Path, force: bool) -> bool:
     if force or not out_file.is_file():
         return False
@@ -439,6 +607,10 @@ def build_batch_requests(
     target_lang: str = DEFAULT_TARGET_LANG,
     source_lang: str = DEFAULT_SOURCE_LANG,
     translate_names: bool = True,
+    content_mode: str = DEFAULT_CONTENT_MODE,
+    skip_punct_lines: bool = True,
+    pack_small_files: bool = True,
+    compact_glossary: bool = True,
 ) -> tuple[list[dict], dict]:
     """Build JSONL request records and chunk metadata map for reassembly."""
     if not gt_input_dir.is_dir():
@@ -446,7 +618,7 @@ def build_batch_requests(
 
     norm_src = normalize_source_lang(source_lang)
     norm_lang = normalize_target_lang(target_lang)
-    sys_instruction = get_translation_system_instruction(norm_lang, norm_src)
+    req_mode = normalize_content_mode(content_mode)
     full_name_map = _build_name_glossary_map(glossary) if translate_names else {}
     used_name_map: dict[str, str] = {}
 
@@ -457,12 +629,12 @@ def build_batch_requests(
     if limit_files > 0:
         json_files = json_files[:limit_files]
 
-    requests: list[dict] = []
     file_records: dict[str, dict] = {}
-    chunk_map: dict[str, dict] = {}
+    pending_files: list[dict] = []
     rolling_context: list[str] = []
     skipped_files = 0
     total_paras = 0
+    has_any_speaker_name = False
 
     for jf in json_files:
         in_items = json.loads(jf.read_text(encoding="utf-8"))
@@ -474,11 +646,16 @@ def build_batch_requests(
         if should_skip_output(in_items, out_file, force):
             skipped_files += 1
             if context_num > 0 and ctx_texts:
-                rolling_context = (rolling_context + ctx_texts)[-context_num:]
+                non_pt_ctx = [c for c, t in zip(ctx_texts, texts) if not (skip_punct_lines and is_passthrough_line(t))]
+                if non_pt_ctx:
+                    rolling_context = (rolling_context + non_pt_ctx)[-context_num:]
             continue
 
         for item in in_items:
-            for nm in _extract_item_names(item):
+            names = _extract_item_names(item)
+            if names:
+                has_any_speaker_name = True
+            for nm in names:
                 if nm in full_name_map:
                     used_name_map[nm] = full_name_map[nm]
 
@@ -488,103 +665,144 @@ def build_batch_requests(
             "orig_items": in_items,
         }
         total_paras += len(texts)
+        pending_files.append({
+            "fname": jf.name,
+            "items": in_items,
+            "texts": texts,
+            "ctx_texts": ctx_texts,
+        })
 
-        for chunk_idx, start in enumerate(range(0, len(texts), max(1, chunk_size))):
-            chunk_texts = texts[start : start + max(1, chunk_size)]
-            chunk_items = in_items[start : start + max(1, chunk_size)]
-            chunk_ctx_texts = ctx_texts[start : start + max(1, chunk_size)]
-            ctx_slice = rolling_context[-context_num:] if context_num > 0 else []
+    eff_content_mode = (
+        ("galgame" if has_any_speaker_name else "novel")
+        if req_mode == "auto"
+        else req_mode
+    )
+    sys_instruction = get_translation_system_instruction(norm_lang, norm_src, content_mode=eff_content_mode)
 
-            speaker_haystack = [nm for it in chunk_items for nm in _extract_item_names(it)]
-            haystack = "\n".join(ctx_slice + chunk_texts + speaker_haystack)
-            matched_terms = [
-                (jp, zh, note) for jp, zh, note in glossary if jp in haystack
-            ][:120]
+    planned_chunks, passthrough_map, passthrough_count = _plan_translation_chunks(
+        pending_files,
+        chunk_size=chunk_size,
+        skip_punct_lines=skip_punct_lines,
+        pack_small_files=pack_small_files,
+    )
 
-            prompt_parts: list[str] = []
-            if matched_terms:
-                lines = ["【术语表 Glossary（必须严格遵守）】"]
-                for jp, zh, note in matched_terms:
-                    lines.append(f"- {jp} -> {zh}" + (f" ({note})" if note else ""))
-                prompt_parts.append("\n".join(lines))
+    requests: list[dict] = []
+    chunk_map: dict[str, dict] = {}
+    active_paras = 0
 
-            if ctx_slice:
-                ctx_lines = ["【前文参考 Context（仅供理解语境，勿输出）】"]
-                for c in ctx_slice:
-                    if c.strip():
-                        ctx_lines.append(c.strip())
-                prompt_parts.append("\n".join(ctx_lines))
+    for pchunk in planned_chunks:
+        key = pchunk["key"]
+        entries = pchunk["entries"]
+        chunk_texts = [e["text"] for e in entries]
+        chunk_items = [e["item"] for e in entries]
+        chunk_ctx_texts = [e["ctx_text"] for e in entries]
+        ctx_slice = rolling_context[-context_num:] if context_num > 0 else []
+        active_paras += len(chunk_texts)
 
-            items_payload = [
-                _format_item_for_prompt(i, chunk_items[i], txt)
-                for i, txt in enumerate(chunk_texts)
-            ]
-            prompt_parts.append(
-                "【待翻译正文 Items（请逐条翻译并按 id 原样返回）】\n"
-                + json.dumps(items_payload, ensure_ascii=False)
-            )
+        matched_terms = _filter_glossary_for_chunk(
+            glossary,
+            chunk_texts=chunk_texts,
+            chunk_items=chunk_items,
+            ctx_lines=ctx_slice,
+            compact_glossary=compact_glossary,
+            limit=120,
+        )
 
-            gen_cfg: dict = {
-                "temperature": 0.3,
-                "responseMimeType": "application/json",
-                "responseSchema": {
-                    "type": "OBJECT",
-                    "properties": {
-                        "translations": {
-                            "type": "ARRAY",
-                            "items": {
-                                "type": "OBJECT",
-                                "properties": {
-                                    "id": {"type": "INTEGER"},
-                                    "zh": {"type": "STRING"},
-                                },
-                                "required": ["id", "zh"],
+        prompt_parts: list[str] = []
+        if matched_terms:
+            lines = ["【术语表 Glossary（必须严格遵守）】"]
+            for jp, zh, note in matched_terms:
+                lines.append(f"- {jp} -> {zh}" + (f" ({note})" if note else ""))
+            prompt_parts.append("\n".join(lines))
+
+        if ctx_slice:
+            ctx_lines = ["【前文参考 Context（仅供理解语境，勿输出）】"]
+            for c in ctx_slice:
+                if c.strip():
+                    ctx_lines.append(c.strip())
+            prompt_parts.append("\n".join(ctx_lines))
+
+        items_payload = [
+            _format_item_for_prompt(i, chunk_items[i], txt)
+            for i, txt in enumerate(chunk_texts)
+        ]
+        prompt_parts.append(
+            "【待翻译正文 Items（请逐条翻译并按 id 原样返回）】\n"
+            + json.dumps(items_payload, ensure_ascii=False)
+        )
+
+        gen_cfg: dict = {
+            "temperature": 0.3,
+            "responseMimeType": "application/json",
+            "responseSchema": {
+                "type": "OBJECT",
+                "properties": {
+                    "translations": {
+                        "type": "ARRAY",
+                        "items": {
+                            "type": "OBJECT",
+                            "properties": {
+                                "id": {"type": "INTEGER"},
+                                "zh": {"type": "STRING"},
                             },
-                        }
-                    },
-                    "required": ["translations"],
+                            "required": ["id", "zh"],
+                        },
+                    }
                 },
-            }
-            tl = thinking_level.strip().lower()
-            if tl and tl not in ("off", "none", "disabled"):
-                gen_cfg["thinkingConfig"] = {"thinkingLevel": tl}
+                "required": ["translations"],
+            },
+        }
+        tl = thinking_level.strip().lower()
+        if tl and tl not in ("off", "none", "disabled"):
+            gen_cfg["thinkingConfig"] = {"thinkingLevel": tl}
 
-            key = f"{jf.name}::{chunk_idx}"
-            chunk_map[key] = {
-                "filename": jf.name,
-                "start": start,
-                "length": len(chunk_texts),
-            }
-            requests.append({
-                "key": key,
-                "request": {
-                    "systemInstruction": {"parts": [{"text": sys_instruction}]},
-                    "contents": [{"role": "user", "parts": [{"text": "\n\n".join(prompt_parts)}]}],
-                    "generationConfig": gen_cfg,
-                    "safetySettings": [
-                        {"category": "HARM_CATEGORY_HARASSMENT", "threshold": "BLOCK_NONE"},
-                        {"category": "HARM_CATEGORY_HATE_SPEECH", "threshold": "BLOCK_NONE"},
-                        {"category": "HARM_CATEGORY_SEXUALLY_EXPLICIT", "threshold": "BLOCK_NONE"},
-                        {"category": "HARM_CATEGORY_DANGEROUS_CONTENT", "threshold": "BLOCK_NONE"},
-                    ],
-                },
-            })
+        item_refs = [{"filename": e["filename"], "index": e["index"]} for e in entries]
+        chunk_info: dict = {
+            "length": len(entries),
+            "item_refs": item_refs,
+        }
+        if len(pchunk["files"]) == 1:
+            chunk_info["filename"] = pchunk["files"][0]
+            chunk_info["start"] = entries[0]["index"]
+        chunk_map[key] = chunk_info
 
-            if context_num > 0:
-                rolling_context = (rolling_context + chunk_ctx_texts)[-context_num:]
+        requests.append({
+            "key": key,
+            "request": {
+                "systemInstruction": {"parts": [{"text": sys_instruction}]},
+                "contents": [{"role": "user", "parts": [{"text": "\n\n".join(prompt_parts)}]}],
+                "generationConfig": gen_cfg,
+                "safetySettings": [
+                    {"category": "HARM_CATEGORY_HARASSMENT", "threshold": "BLOCK_NONE"},
+                    {"category": "HARM_CATEGORY_HATE_SPEECH", "threshold": "BLOCK_NONE"},
+                    {"category": "HARM_CATEGORY_SEXUALLY_EXPLICIT", "threshold": "BLOCK_NONE"},
+                    {"category": "HARM_CATEGORY_DANGEROUS_CONTENT", "threshold": "BLOCK_NONE"},
+                ],
+            },
+        })
+
+        if context_num > 0:
+            rolling_context = (rolling_context + chunk_ctx_texts)[-context_num:]
 
     meta = {
         "model": model,
         "thinking_level": thinking_level,
         "source_lang": norm_src,
         "target_lang": norm_lang,
+        "content_mode": eff_content_mode,
         "translate_names": bool(translate_names),
+        "skip_punct_lines": bool(skip_punct_lines),
+        "pack_small_files": bool(pack_small_files),
+        "compact_glossary": bool(compact_glossary),
         "name_map": used_name_map,
         "gt_input_dir": str(gt_input_dir),
         "gt_output_dir": str(gt_output_dir),
         "total_files": len(file_records),
         "skipped_files": skipped_files,
         "total_paras": total_paras,
+        "active_paras": active_paras,
+        "passthrough_paras": passthrough_count,
+        "passthrough_indices": {fn: sorted(idxs) for fn, idxs in passthrough_map.items() if idxs},
         "total_requests": len(requests),
         "files": file_records,
         "chunk_map": chunk_map,
@@ -764,53 +982,73 @@ def assemble_responses_jsonl(responses_jsonl_path: Path, state: dict) -> dict:
     translated_flags: dict[str, list[bool]] = {
         fname: [False] * int(info["count"]) for fname, info in files_meta.items()
     }
+    pt_indices_map = state.get("passthrough_indices") or {}
+    passthrough_paras = 0
+    for fname, idxs in pt_indices_map.items():
+        if fname in translated_flags and isinstance(idxs, list):
+            for idx_val in idxs:
+                i_pt = int(idx_val)
+                if 0 <= i_pt < len(translated_flags[fname]):
+                    translated_flags[fname][i_pt] = True
+                    passthrough_paras += 1
 
     total_in_tok = 0
     total_out_tok = 0
     total_thought_tok = 0
     failed_chunks: list[str] = []
 
-    for line_no, raw_line in enumerate(
-        responses_jsonl_path.read_text(encoding="utf-8", errors="replace").splitlines(),
-        start=1,
-    ):
-        line = raw_line.strip()
-        if not line:
-            continue
-        rec = json.loads(line)
-        key = str(rec.get("key") or "")
-        if key not in chunk_map:
-            continue
-        cinfo = chunk_map[key]
-        fname = cinfo["filename"]
-        start = int(cinfo["start"])
-        length = int(cinfo["length"])
+    if responses_jsonl_path.is_file():
+        for line_no, raw_line in enumerate(
+            responses_jsonl_path.read_text(encoding="utf-8", errors="replace").splitlines(),
+            start=1,
+        ):
+            line = raw_line.strip()
+            if not line:
+                continue
+            rec = json.loads(line)
+            key = str(rec.get("key") or "")
+            if key not in chunk_map:
+                continue
+            cinfo = chunk_map[key]
 
-        if rec.get("error"):
-            failed_chunks.append(f"{key} (API error: {rec['error']})")
-            continue
+            if rec.get("error"):
+                failed_chunks.append(f"{key} (API error: {rec['error']})")
+                continue
 
-        resp_obj = rec.get("response") or {}
-        usage = resp_obj.get("usageMetadata") or {}
-        total_in_tok += int(usage.get("promptTokenCount") or 0)
-        total_out_tok += int(usage.get("candidatesTokenCount") or 0)
-        total_thought_tok += int(usage.get("thoughtsTokenCount") or 0)
+            resp_obj = rec.get("response") or {}
+            usage = resp_obj.get("usageMetadata") or {}
+            total_in_tok += int(usage.get("promptTokenCount") or 0)
+            total_out_tok += int(usage.get("candidatesTokenCount") or 0)
+            total_thought_tok += int(usage.get("thoughtsTokenCount") or 0)
 
-        raw_text = _extract_text_from_response(resp_obj)
-        if not raw_text:
-            failed_chunks.append(f"{key} (empty text at response line {line_no})")
-            continue
+            raw_text = _extract_text_from_response(resp_obj)
+            if not raw_text:
+                failed_chunks.append(f"{key} (empty text at response line {line_no})")
+                continue
 
-        try:
-            id_to_zh = _parse_translations_json(raw_text)
-        except Exception as exc:
-            failed_chunks.append(f"{key} (JSON parse error: {exc})")
-            continue
+            try:
+                id_to_zh = _parse_translations_json(raw_text)
+            except Exception as exc:
+                failed_chunks.append(f"{key} (JSON parse error: {exc})")
+                continue
 
-        for rel_idx in range(length):
-            if rel_idx in id_to_zh:
-                assembled[fname][start + rel_idx] = id_to_zh[rel_idx]
-                translated_flags[fname][start + rel_idx] = True
+            item_refs = cinfo.get("item_refs")
+            if isinstance(item_refs, list):
+                for rel_idx, ref in enumerate(item_refs):
+                    if rel_idx in id_to_zh:
+                        r_fn = str(ref["filename"])
+                        r_idx = int(ref["index"])
+                        if r_fn in assembled and 0 <= r_idx < len(assembled[r_fn]):
+                            assembled[r_fn][r_idx] = id_to_zh[rel_idx]
+                            translated_flags[r_fn][r_idx] = True
+            else:
+                fname = cinfo["filename"]
+                start = int(cinfo["start"])
+                length = int(cinfo["length"])
+                for rel_idx in range(length):
+                    if rel_idx in id_to_zh:
+                        assembled[fname][start + rel_idx] = id_to_zh[rel_idx]
+                        translated_flags[fname][start + rel_idx] = True
 
     written_files = 0
     translated_paras = 0
@@ -841,6 +1079,7 @@ def assemble_responses_jsonl(responses_jsonl_path: Path, state: dict) -> dict:
     return {
         "written_files": written_files,
         "translated_paras": translated_paras,
+        "passthrough_paras": passthrough_paras,
         "fallback_paras": fallback_paras,
         "failed_chunks": failed_chunks,
         "prompt_tokens": total_in_tok,
@@ -1710,10 +1949,11 @@ class LocalLLMClient:
                 raise
 
 
-def _format_glossary_lines(terms: list[tuple[str, str, str]]) -> str:
+def _format_glossary_lines(terms: list[tuple[str, str, str]], compact_glossary: bool = True) -> str:
     lines = ["【术语表 Glossary（必须严格遵守）】"]
     for jp, zh, note in terms:
-        lines.append(f"- {jp} -> {zh}" + (f" ({note})" if note else ""))
+        clean_note = _clean_glossary_note(note) if compact_glossary else str(note or "").strip()
+        lines.append(f"- {jp} -> {zh}" + (f" ({clean_note})" if clean_note else ""))
     return "\n".join(lines)
 
 
@@ -1721,11 +1961,12 @@ def _build_local_system_with_glossary(
     base_system: str,
     glossary: list[tuple[str, str, str]],
     context_length: int,
+    compact_glossary: bool = True,
 ) -> tuple[str, bool]:
     """Attach the full glossary to the system prompt for KV-cache prefix reuse when within budget."""
     if not glossary:
         return base_system, False
-    glossary_block = _format_glossary_lines(glossary)
+    glossary_block = _format_glossary_lines(glossary, compact_glossary=compact_glossary)
     if _estimate_tokens(glossary_block) <= min(int(context_length * 0.18), 18000):
         return f"{base_system}\n\n{glossary_block}", True
     return base_system, False
@@ -2413,17 +2654,19 @@ def _translate_local_chunk_with_fallback(
     chunk_texts: list[str],
     ctx_header: str,
     chunk_items: list[dict] | None = None,
+    compact_glossary: bool = True,
 ) -> tuple[dict[int, str], tuple[int, int, int], list[str]]:
     """Translate one chunk with targeted mini-retry for missing IDs and recursive bisect fallback."""
     matched_terms: list[tuple[str, str, str]] = []
     if not glossary_in_system and glossary:
-        speaker_haystack = (
-            [nm for it in chunk_items for nm in _extract_item_names(it)]
-            if chunk_items
-            else []
+        matched_terms = _filter_glossary_for_chunk(
+            glossary,
+            chunk_texts=chunk_texts,
+            chunk_items=chunk_items,
+            ctx_lines=ctx_lines,
+            compact_glossary=compact_glossary,
+            limit=300,
         )
-        haystack = "\n".join(ctx_lines + chunk_texts + speaker_haystack)
-        matched_terms = [(jp, zh, note) for jp, zh, note in glossary if jp in haystack][:300]
 
     items_payload = [
         _format_item_for_prompt(i, chunk_items[i] if chunk_items and i < len(chunk_items) else None, txt)
@@ -2546,6 +2789,7 @@ def _translate_local_chunk_with_fallback(
             chunk_texts=left_texts,
             ctx_header=ctx_header,
             chunk_items=left_items,
+            compact_glossary=compact_glossary,
         )
         right_ctx_lines = list(ctx_lines) + _format_bilingual_ctx_lines(
             [
@@ -2565,6 +2809,7 @@ def _translate_local_chunk_with_fallback(
             chunk_texts=right_texts,
             ctx_header=ctx_header,
             chunk_items=right_items,
+            compact_glossary=compact_glossary,
         )
         merged: dict[int, str] = {}
         merged.update(left_map)
@@ -2595,6 +2840,10 @@ def run_local_translate(
     target_lang: str = DEFAULT_TARGET_LANG,
     source_lang: str = DEFAULT_SOURCE_LANG,
     translate_names: bool = True,
+    content_mode: str = DEFAULT_CONTENT_MODE,
+    skip_punct_lines: bool = True,
+    pack_small_files: bool = True,
+    compact_glossary: bool = True,
 ) -> dict:
     """Translate gt_input/*.json synchronously/concurrently using a local OpenAI-compatible LLM."""
     if not gt_input_dir.is_dir():
@@ -2602,6 +2851,7 @@ def run_local_translate(
 
     norm_src = normalize_source_lang(source_lang)
     norm_lang = normalize_target_lang(target_lang)
+    req_mode = normalize_content_mode(content_mode)
     name_map = _build_name_glossary_map(glossary) if translate_names else {}
     json_files = sorted(
         [p for p in gt_input_dir.iterdir() if p.is_file() and p.suffix.lower() == ".json"],
@@ -2610,9 +2860,6 @@ def run_local_translate(
     if limit_files > 0:
         json_files = json_files[:limit_files]
 
-    system_prompt, glossary_in_system = _build_local_system_with_glossary(
-        get_translation_system_instruction(norm_lang, norm_src), glossary, client.context_length
-    )
     step = max(1, int(chunk_size or 20))
     ctx_n = max(0, int(context_num))
     is_parallel = int(workers or 1) > 1
@@ -2622,75 +2869,121 @@ def run_local_translate(
         else "【前文双语参考 Context（仅供理解人称、语气与剧情，勿翻译或输出）】"
     )
 
+    # Pre-scan input files to detect content mode, seed initial context from skipped files, and plan chunks
+    skipped_files = 0
+    pending_files: list[dict] = []
+    seed_pairs: list[tuple[str, str]] = []
+    seed_jp: list[str] = []
+    has_any_speaker_name = False
+
+    for jf in json_files:
+        in_items = json.loads(jf.read_text(encoding="utf-8"))
+        if not isinstance(in_items, list):
+            continue
+        texts = [extract_item_text(item) for item in in_items]
+        ctx_texts = [_format_context_text(item, txt) for item, txt in zip(in_items, texts)]
+        out_file = gt_output_dir / jf.name
+        if should_skip_output(in_items, out_file, force):
+            skipped_files += 1
+            if ctx_n > 0 and texts:
+                if is_parallel:
+                    non_pt = [c for c, t in zip(ctx_texts, texts) if not (skip_punct_lines and is_passthrough_line(t))]
+                    if non_pt:
+                        seed_jp = (seed_jp + non_pt)[-ctx_n:]
+                else:
+                    out_items = json.loads(out_file.read_text(encoding="utf-8"))
+                    pairs = [
+                        (ctx_texts[i], extract_item_text(out_items[i]))
+                        for i in range(len(texts))
+                        if not (skip_punct_lines and is_passthrough_line(texts[i]))
+                    ]
+                    if pairs:
+                        seed_pairs = (seed_pairs + pairs)[-ctx_n:]
+            continue
+
+        if any(_extract_item_names(it) for it in in_items):
+            has_any_speaker_name = True
+        pending_files.append({
+            "fname": jf.name,
+            "items": in_items,
+            "texts": texts,
+            "ctx_texts": ctx_texts,
+        })
+
+    eff_content_mode = (
+        ("galgame" if has_any_speaker_name else "novel")
+        if req_mode == "auto"
+        else req_mode
+    )
+    system_prompt, glossary_in_system = _build_local_system_with_glossary(
+        get_translation_system_instruction(norm_lang, norm_src, content_mode=eff_content_mode),
+        glossary,
+        client.context_length,
+        compact_glossary=compact_glossary,
+    )
+
+    planned_chunks, passthrough_map, passthrough_count = _plan_translation_chunks(
+        pending_files,
+        chunk_size=step,
+        skip_punct_lines=skip_punct_lines,
+        pack_small_files=pack_small_files,
+    )
+
     if dry_run:
-        skipped_files = 0
-        pending_files = 0
-        pending_paras = 0
-        total_chunks = 0
+        pending_paras = sum(len(pf["texts"]) for pf in pending_files)
+        active_paras = sum(len(pc["entries"]) for pc in planned_chunks)
+        total_chunks = len(planned_chunks)
         max_est_prompt_tok = 0
         total_est_in_tok = 0
         total_est_out_tok = 0
-        rolling_pairs: list[tuple[str, str]] = []
-        rolling_jp: list[str] = []
+        rolling_pairs = list(seed_pairs)
+        rolling_jp = list(seed_jp)
 
-        for jf in json_files:
-            in_items = json.loads(jf.read_text(encoding="utf-8"))
-            if not isinstance(in_items, list):
-                continue
-            texts = [extract_item_text(item) for item in in_items]
-            out_file = gt_output_dir / jf.name
-            if should_skip_output(in_items, out_file, force):
-                skipped_files += 1
-                if ctx_n > 0 and texts:
-                    if is_parallel:
-                        rolling_jp = (rolling_jp + texts)[-ctx_n:]
-                    else:
-                        out_items = json.loads(out_file.read_text(encoding="utf-8"))
-                        pairs = [(texts[i], extract_item_text(out_items[i])) for i in range(len(texts))]
-                        rolling_pairs = (rolling_pairs + pairs)[-ctx_n:]
-                continue
-
-            pending_files += 1
-            pending_paras += len(texts)
-            for start in range(0, len(texts), step):
-                chunk_texts = texts[start : start + step]
-                chunk_items = in_items[start : start + step]
-                total_chunks += 1
-                ctx_lines = (
-                    [c.strip() for c in rolling_jp[-ctx_n:] if c.strip()]
-                    if is_parallel
-                    else _format_bilingual_ctx_lines(rolling_pairs[-ctx_n:])
-                ) if ctx_n > 0 else []
-                matched_terms = []
-                if not glossary_in_system and glossary:
-                    speaker_haystack = [nm for it in chunk_items for nm in _extract_item_names(it)]
-                    haystack = "\n".join(ctx_lines + chunk_texts + speaker_haystack)
-                    matched_terms = [(jp, zh, note) for jp, zh, note in glossary if jp in haystack][:300]
-                items_block = (
-                    "【待翻译正文 Items（请逐条翻译并按 id 原样返回）】\n"
-                    + json.dumps(
-                        [_format_item_for_prompt(i, chunk_items[i], txt) for i, txt in enumerate(chunk_texts)],
-                        ensure_ascii=False,
-                    )
-                )
-                _, _, est_prompt_tok = _fit_local_prompt_budget(
-                    system_prompt=system_prompt,
-                    matched_terms=matched_terms,
+        for pchunk in planned_chunks:
+            entries = pchunk["entries"]
+            chunk_texts = [e["text"] for e in entries]
+            chunk_items = [e["item"] for e in entries]
+            chunk_ctx_texts = [e["ctx_text"] for e in entries]
+            ctx_lines = (
+                [c.strip() for c in rolling_jp[-ctx_n:] if c.strip()]
+                if is_parallel
+                else _format_bilingual_ctx_lines(rolling_pairs[-ctx_n:])
+            ) if ctx_n > 0 else []
+            matched_terms = []
+            if not glossary_in_system and glossary:
+                matched_terms = _filter_glossary_for_chunk(
+                    glossary,
+                    chunk_texts=chunk_texts,
+                    chunk_items=chunk_items,
                     ctx_lines=ctx_lines,
-                    items_block=items_block,
-                    context_length=client.context_length,
-                    max_tokens=client.max_tokens,
-                    ctx_header=ctx_header,
-                    thinking_on=client.thinking_enabled,
+                    compact_glossary=compact_glossary,
+                    limit=300,
                 )
-                max_est_prompt_tok = max(max_est_prompt_tok, est_prompt_tok)
-                total_est_in_tok += est_prompt_tok
-                total_est_out_tok += int(sum(_estimate_tokens(t) for t in chunk_texts) * 0.9)
-                if ctx_n > 0:
-                    if is_parallel:
-                        rolling_jp = (rolling_jp + chunk_texts)[-ctx_n:]
-                    else:
-                        rolling_pairs = (rolling_pairs + [(t, "") for t in chunk_texts])[-ctx_n:]
+            items_block = (
+                "【待翻译正文 Items（请逐条翻译并按 id 原样返回）】\n"
+                + json.dumps(
+                    [_format_item_for_prompt(i, chunk_items[i], txt) for i, txt in enumerate(chunk_texts)],
+                    ensure_ascii=False,
+                )
+            )
+            _, _, est_prompt_tok = _fit_local_prompt_budget(
+                system_prompt=system_prompt,
+                matched_terms=matched_terms,
+                ctx_lines=ctx_lines,
+                items_block=items_block,
+                context_length=client.context_length,
+                max_tokens=client.max_tokens,
+                ctx_header=ctx_header,
+                thinking_on=client.thinking_enabled,
+            )
+            max_est_prompt_tok = max(max_est_prompt_tok, est_prompt_tok)
+            total_est_in_tok += est_prompt_tok
+            total_est_out_tok += int(sum(_estimate_tokens(t) for t in chunk_texts) * 0.9)
+            if ctx_n > 0:
+                if is_parallel:
+                    rolling_jp = (rolling_jp + chunk_ctx_texts)[-ctx_n:]
+                else:
+                    rolling_pairs = (rolling_pairs + [(c, "") for c in chunk_ctx_texts])[-ctx_n:]
 
         glossary_mode = (
             f"full-system KV-cache ({len(glossary)} entries)"
@@ -2698,12 +2991,12 @@ def run_local_translate(
             else f"per-chunk matched ({len(glossary)} total)"
         )
         print(
-            f"[LOCAL DRY-RUN] Requests: {total_chunks} chunks ({pending_files} files, "
-            f"{pending_paras} paragraphs, skipped {skipped_files} files)",
+            f"[LOCAL DRY-RUN] Requests: {total_chunks} chunks ({len(pending_files)} files, "
+            f"{active_paras}/{pending_paras} active paras, passthrough={passthrough_count}, skipped {skipped_files} files)",
             flush=True,
         )
         print(
-            f"[LOCAL DRY-RUN] Endpoint: {client.api_base} | Model: {client.model} | "
+            f"[LOCAL DRY-RUN] Endpoint: {client.api_base} | Model: {client.model} | Mode: {eff_content_mode} | "
             f"Lang: {norm_src} -> {norm_lang} | Context: {client.context_length:,} | Thinking: {client.thinking} | Workers: {workers}",
             flush=True,
         )
@@ -2726,9 +3019,11 @@ def run_local_translate(
         print("[DONE] Local dry-run complete. No API call was made.", flush=True)
         return {
             "total_chunks": total_chunks,
-            "pending_files": pending_files,
+            "pending_files": len(pending_files),
             "skipped_files": skipped_files,
             "pending_paras": pending_paras,
+            "active_paras": active_paras,
+            "passthrough_paras": passthrough_count,
             "max_est_prompt_tokens": max_est_prompt_tok,
         }
 
@@ -2765,6 +3060,7 @@ def run_local_translate(
                 "model": client.model,
                 "source_lang": norm_src,
                 "target_lang": norm_lang,
+                "content_mode": eff_content_mode,
                 "api_base": client.api_base,
                 "context_length": client.context_length,
                 "gt_input_dir": str(gt_input_dir),
@@ -2798,7 +3094,6 @@ def run_local_translate(
     written_files = 0
     translated_paras = 0
     fallback_paras = 0
-    skipped_files = 0
     total_in_tok = 0
     total_out_tok = 0
     total_reason_tok = 0
@@ -2811,295 +3106,235 @@ def run_local_translate(
             else f"per-chunk matched ({len(glossary)} total)"
         )
         print(
-            f"[LOCAL] Endpoint: {client.api_base} | Model: {client.model} | "
+            f"[LOCAL] Endpoint: {client.api_base} | Model: {client.model} | Mode: {eff_content_mode} | "
             f"Lang: {norm_src} -> {norm_lang} | Context: {client.context_length:,} | Thinking: {client.thinking} | "
-            f"Workers: {workers} | Glossary: {glossary_mode}",
+            f"Workers: {workers} | Glossary: {glossary_mode} | Passthrough: {passthrough_count}",
             flush=True,
         )
         if completed_chunks:
             print(f"[LOCAL] Resuming from checkpoint ({len(completed_chunks)} cached chunk(s)).", flush=True)
 
-        if not is_parallel:
-            # Prepare file list and count total chunks for ETA
-            file_work: list[tuple[Path, list[dict], list[str], list[list[str]], list[list[dict]]]] = []
-            rolling_pairs: list[tuple[str, str]] = []
-            total_pending_chunks = 0
+        if not pending_files:
+            print(
+                f"[DONE] Nothing to translate (skipped {skipped_files} already-translated files).",
+                flush=True,
+            )
+            return {
+                "written_files": 0,
+                "skipped_files": skipped_files,
+                "translated_paras": 0,
+                "passthrough_paras": 0,
+                "fallback_paras": 0,
+                "failed_chunks": [],
+                "prompt_tokens": 0,
+                "output_tokens": 0,
+                "thought_tokens": 0,
+            }
 
-            for jf in json_files:
-                in_items = json.loads(jf.read_text(encoding="utf-8"))
-                if not isinstance(in_items, list):
-                    continue
-                texts = [extract_item_text(item) for item in in_items]
-                out_file = gt_output_dir / jf.name
-                if should_skip_output(in_items, out_file, force):
-                    skipped_files += 1
-                    if ctx_n > 0 and texts:
-                        out_items = json.loads(out_file.read_text(encoding="utf-8"))
-                        pairs = [
-                            (_format_context_text(in_items[i], texts[i]), extract_item_text(out_items[i]))
-                            for i in range(len(texts))
-                        ]
-                        rolling_pairs = (rolling_pairs + pairs)[-ctx_n:]
-                    continue
-                chunks = [texts[start : start + step] for start in range(0, len(texts), step)]
-                item_chunks = [in_items[start : start + step] for start in range(0, len(in_items), step)]
-                total_pending_chunks += len(chunks)
-                file_work.append((jf, in_items, texts, chunks, item_chunks))
+        # Shared per-file assembly state across both sequential and concurrent paths
+        file_state: dict[str, dict] = {}
+        chunk_keys_by_file: dict[str, set[str]] = {pf["fname"]: set() for pf in pending_files}
+        for pchunk in planned_chunks:
+            for fn in pchunk["files"]:
+                chunk_keys_by_file[fn].add(pchunk["key"])
 
-            if not file_work:
+        for pf in pending_files:
+            fn = pf["fname"]
+            pt_set = passthrough_map.get(fn, set())
+            file_state[fn] = {
+                "orig_items": pf["items"],
+                "translations": list(pf["texts"]),
+                "flags": [i in pt_set for i in range(len(pf["texts"]))],
+                "needed_chunks": set(chunk_keys_by_file[fn]),
+                "done_chunks": set(),
+                "failed": False,
+                "written": False,
+            }
+
+        def _try_flush_file(fname: str) -> None:
+            nonlocal written_files, translated_paras, fallback_paras
+            fs = file_state[fname]
+            if fs["written"]:
+                return
+            if fs["done_chunks"] != fs["needed_chunks"]:
+                return
+            if fs["failed"]:
+                _save_state()
                 print(
-                    f"[DONE] Nothing to translate (skipped {skipped_files} already-translated files).",
+                    f"[WARN] Skipped writing {fname} to gt_output because at least one chunk failed completely; "
+                    "succeeded chunks are checkpointed for retry.",
+                    file=sys.stderr,
                     flush=True,
                 )
-                return {
-                    "written_files": 0,
-                    "skipped_files": skipped_files,
-                    "translated_paras": 0,
-                    "fallback_paras": 0,
-                    "failed_chunks": [],
-                    "prompt_tokens": 0,
-                    "output_tokens": 0,
-                    "thought_tokens": 0,
-                }
+                return
+            out_arr = [
+                _build_output_item(fs["orig_items"][i], txt, name_map=name_map, translate_names=translate_names)
+                for i, txt in enumerate(fs["translations"])
+            ]
+            _atomic_write_json(gt_output_dir / fname, out_arr)
+            fs["written"] = True
+            written_files += 1
+            t_cnt = sum(1 for f in fs["flags"] if f)
+            translated_paras += t_cnt
+            fallback_paras += len(out_arr) - t_cnt
+            # Evict chunk keys only when every file touched by that chunk has been written
+            for ck in list(fs["needed_chunks"]):
+                if all(file_state[other_fn]["written"] for other_fn in chunk_files_map.get(ck, [fname])):
+                    completed_chunks.pop(ck, None)
+            if fname not in completed_files:
+                completed_files.append(fname)
+            _save_state()
 
+        chunk_files_map: dict[str, list[str]] = {pc["key"]: pc["files"] for pc in planned_chunks}
+
+        # Flush any 100%-passthrough files immediately
+        for pf in pending_files:
+            _try_flush_file(pf["fname"])
+
+        if not is_parallel:
+            rolling_pairs = list(seed_pairs)
+            total_pending_chunks = len(planned_chunks)
             done_chunks = 0
             executed_chunks = 0
-            run_out_tokens = 0
             exec_elapsed = 0.0
 
-            for jf, in_items, texts, chunks, item_chunks in file_work:
+            for pchunk in planned_chunks:
                 if stop_requested:
                     break
-                file_translations: list[str] = list(texts)
-                file_flags: list[bool] = [False] * len(texts)
-                offset = 0
-                file_completed = True
-                file_had_total_chunk_fail = False
+                key = pchunk["key"]
+                entries = pchunk["entries"]
+                chunk_texts = [e["text"] for e in entries]
+                chunk_items = [e["item"] for e in entries]
 
-                for chunk_idx, chunk_texts in enumerate(chunks):
-                    if stop_requested:
-                        file_completed = False
-                        break
-                    chunk_items = item_chunks[chunk_idx]
-                    key = f"{jf.name}::{chunk_idx}"
-                    if key in completed_chunks:
-                        id_to_zh = {int(k): str(v) for k, v in completed_chunks[key].items()}
-                        for rel_i, src_txt in enumerate(chunk_texts):
-                            zh_val = id_to_zh.get(rel_i)
-                            if zh_val is not None and (zh_val.strip() or not src_txt.strip()):
-                                file_translations[offset + rel_i] = zh_val
-                                file_flags[offset + rel_i] = True
-                            if ctx_n > 0:
-                                rolling_pairs.append((
-                                    _format_context_text(chunk_items[rel_i], src_txt),
-                                    zh_val if zh_val is not None else src_txt,
-                                ))
-                        if ctx_n > 0:
-                            rolling_pairs = rolling_pairs[-ctx_n:]
-                        done_chunks += 1
-                        offset += len(chunk_texts)
-                        continue
-
-                    ctx_lines = _format_bilingual_ctx_lines(rolling_pairs[-ctx_n:]) if ctx_n > 0 else []
-                    print(
-                        f"[LOCAL {done_chunks + 1}/{total_pending_chunks}] Sending {jf.name} "
-                        f"chunk {chunk_idx + 1}/{len(chunks)} ({len(chunk_texts)} paras)...",
-                        flush=True,
-                    )
-                    c_t0 = time.time()
-                    id_to_zh, (pi, po, pr), chunk_fails = _translate_local_chunk_with_fallback(
-                        client=client,
-                        system_prompt=system_prompt,
-                        glossary_in_system=glossary_in_system,
-                        glossary=glossary,
-                        ctx_lines=ctx_lines,
-                        chunk_texts=chunk_texts,
-                        ctx_header=ctx_header,
-                        chunk_items=chunk_items,
-                    )
-                    c_dt = max(0.01, time.time() - c_t0)
-                    total_in_tok += pi
-                    total_out_tok += po
-                    total_reason_tok += pr
-                    run_out_tokens += po
-                    exec_elapsed += c_dt
-                    executed_chunks += 1
-                    done_chunks += 1
-
-                    if chunk_fails:
-                        failed_chunks.extend(f"{key} ({cf})" for cf in chunk_fails)
-
-                    has_non_empty_src = any(t.strip() for t in chunk_texts)
-                    ok_cnt = 0
-                    for rel_i, src_txt in enumerate(chunk_texts):
+                if key in completed_chunks:
+                    id_to_zh = {int(k): str(v) for k, v in completed_chunks[key].items()}
+                    for rel_i, ent in enumerate(entries):
+                        fn = ent["filename"]
+                        abs_i = ent["index"]
+                        src_txt = ent["text"]
                         zh_val = id_to_zh.get(rel_i)
                         if zh_val is not None and (zh_val.strip() or not src_txt.strip()):
-                            file_translations[offset + rel_i] = zh_val
-                            file_flags[offset + rel_i] = True
-                            ok_cnt += 1
+                            file_state[fn]["translations"][abs_i] = zh_val
+                            file_state[fn]["flags"][abs_i] = True
                         if ctx_n > 0:
-                            rolling_pairs.append((
-                                _format_context_text(chunk_items[rel_i], src_txt),
-                                zh_val if zh_val is not None else src_txt,
-                            ))
+                            rolling_pairs.append((ent["ctx_text"], zh_val if zh_val is not None else src_txt))
                     if ctx_n > 0:
                         rolling_pairs = rolling_pairs[-ctx_n:]
-
-                    if has_non_empty_src and ok_cnt == 0:
-                        file_had_total_chunk_fail = True
-                    else:
-                        completed_chunks[key] = {str(k): v for k, v in id_to_zh.items()}
-                        _save_state()
-
-                    tps = po / c_dt if po > 0 else 0.0
-                    avg_dt = exec_elapsed / max(1, executed_chunks)
-                    eta_s = int(avg_dt * max(0, total_pending_chunks - done_chunks))
-                    print(
-                        f"[LOCAL {done_chunks}/{total_pending_chunks}] {jf.name} chunk {chunk_idx + 1}/{len(chunks)} "
-                        f"({ok_cnt}/{len(chunk_texts)} paras) | {c_dt:.1f}s | tok: {pi}/{po} ({tps:.1f} tok/s) | ETA {eta_s}s",
-                        flush=True,
-                    )
-                    offset += len(chunk_texts)
-
-                if file_completed and not file_had_total_chunk_fail:
-                    out_arr = [
-                        _build_output_item(in_items[i], txt, name_map=name_map, translate_names=translate_names)
-                        for i, txt in enumerate(file_translations)
-                    ]
-                    _atomic_write_json(gt_output_dir / jf.name, out_arr)
-                    written_files += 1
-                    t_cnt = sum(1 for f in file_flags if f)
-                    translated_paras += t_cnt
-                    fallback_paras += len(out_arr) - t_cnt
-                    prefix = f"{jf.name}::"
-                    for ck in [k for k in completed_chunks if k.startswith(prefix)]:
-                        completed_chunks.pop(ck, None)
-                    if jf.name not in completed_files:
-                        completed_files.append(jf.name)
-                    _save_state()
-                elif file_had_total_chunk_fail:
-                    _save_state()
-                    print(
-                        f"[WARN] Skipped writing {jf.name} to gt_output because at least one chunk failed completely; "
-                        "succeeded chunks are checkpointed for retry.",
-                        file=sys.stderr,
-                        flush=True,
-                    )
-        else:
-            # Concurrent path: pre-build pending tasks using Japanese-only rolling context
-            rolling_jp: list[str] = []
-            file_meta: dict[str, dict] = {}
-            tasks: list[dict] = []
-
-            for jf in json_files:
-                in_items = json.loads(jf.read_text(encoding="utf-8"))
-                if not isinstance(in_items, list):
-                    continue
-                texts = [extract_item_text(item) for item in in_items]
-                ctx_texts = [_format_context_text(item, txt) for item, txt in zip(in_items, texts)]
-                out_file = gt_output_dir / jf.name
-                if should_skip_output(in_items, out_file, force):
-                    skipped_files += 1
-                    if ctx_n > 0 and ctx_texts:
-                        rolling_jp = (rolling_jp + ctx_texts)[-ctx_n:]
+                    for fn in pchunk["files"]:
+                        file_state[fn]["done_chunks"].add(key)
+                        _try_flush_file(fn)
+                    done_chunks += 1
                     continue
 
-                chunks = [texts[start : start + step] for start in range(0, len(texts), step)]
-                item_chunks = [in_items[start : start + step] for start in range(0, len(in_items), step)]
-                ctx_chunks = [ctx_texts[start : start + step] for start in range(0, len(ctx_texts), step)]
-                file_meta[jf.name] = {
-                    "orig_items": in_items,
-                    "texts": texts,
-                    "num_chunks": len(chunks),
-                    "chunk_results": {},
-                }
-                for chunk_idx, chunk_texts in enumerate(chunks):
-                    key = f"{jf.name}::{chunk_idx}"
-                    ctx_lines = [c.strip() for c in rolling_jp[-ctx_n:] if c.strip()] if ctx_n > 0 else []
-                    if key in completed_chunks:
-                        file_meta[jf.name]["chunk_results"][chunk_idx] = {
-                            int(k): str(v) for k, v in completed_chunks[key].items()
-                        }
-                    else:
-                        tasks.append({
-                            "key": key,
-                            "fname": jf.name,
-                            "chunk_idx": chunk_idx,
-                            "num_chunks": len(chunks),
-                            "chunk_texts": chunk_texts,
-                            "chunk_items": item_chunks[chunk_idx],
-                            "ctx_lines": ctx_lines,
-                        })
-                    if ctx_n > 0:
-                        rolling_jp = (rolling_jp + ctx_chunks[chunk_idx])[-ctx_n:]
-
-            if not file_meta:
+                ctx_lines = _format_bilingual_ctx_lines(rolling_pairs[-ctx_n:]) if ctx_n > 0 else []
                 print(
-                    f"[DONE] Nothing to translate (skipped {skipped_files} already-translated files).",
+                    f"[LOCAL {done_chunks + 1}/{total_pending_chunks}] Sending {key} "
+                    f"({len(chunk_texts)} paras)...",
                     flush=True,
                 )
-                return {
-                    "written_files": 0,
-                    "skipped_files": skipped_files,
-                    "translated_paras": 0,
-                    "fallback_paras": 0,
-                    "failed_chunks": [],
-                    "prompt_tokens": 0,
-                    "output_tokens": 0,
-                    "thought_tokens": 0,
-                }
+                c_t0 = time.time()
+                id_to_zh, (pi, po, pr), chunk_fails = _translate_local_chunk_with_fallback(
+                    client=client,
+                    system_prompt=system_prompt,
+                    glossary_in_system=glossary_in_system,
+                    glossary=glossary,
+                    ctx_lines=ctx_lines,
+                    chunk_texts=chunk_texts,
+                    ctx_header=ctx_header,
+                    chunk_items=chunk_items,
+                    compact_glossary=compact_glossary,
+                )
+                c_dt = max(0.01, time.time() - c_t0)
+                total_in_tok += pi
+                total_out_tok += po
+                total_reason_tok += pr
+                exec_elapsed += c_dt
+                executed_chunks += 1
+                done_chunks += 1
+
+                if chunk_fails:
+                    failed_chunks.extend(f"{key} ({cf})" for cf in chunk_fails)
+
+                has_non_empty_src = any(t.strip() for t in chunk_texts)
+                ok_cnt = 0
+                for rel_i, ent in enumerate(entries):
+                    fn = ent["filename"]
+                    abs_i = ent["index"]
+                    src_txt = ent["text"]
+                    zh_val = id_to_zh.get(rel_i)
+                    if zh_val is not None and (zh_val.strip() or not src_txt.strip()):
+                        file_state[fn]["translations"][abs_i] = zh_val
+                        file_state[fn]["flags"][abs_i] = True
+                        ok_cnt += 1
+                    if ctx_n > 0:
+                        rolling_pairs.append((ent["ctx_text"], zh_val if zh_val is not None else src_txt))
+                if ctx_n > 0:
+                    rolling_pairs = rolling_pairs[-ctx_n:]
+
+                if has_non_empty_src and ok_cnt == 0:
+                    for fn in pchunk["files"]:
+                        file_state[fn]["failed"] = True
+                        file_state[fn]["done_chunks"].add(key)
+                        _try_flush_file(fn)
+                else:
+                    completed_chunks[key] = {str(k): v for k, v in id_to_zh.items()}
+                    _save_state()
+                    for fn in pchunk["files"]:
+                        file_state[fn]["done_chunks"].add(key)
+                        _try_flush_file(fn)
+
+                tps = po / c_dt if po > 0 else 0.0
+                avg_dt = exec_elapsed / max(1, executed_chunks)
+                eta_s = int(avg_dt * max(0, total_pending_chunks - done_chunks))
+                print(
+                    f"[LOCAL {done_chunks}/{total_pending_chunks}] {key} "
+                    f"({ok_cnt}/{len(chunk_texts)} paras) | {c_dt:.1f}s | tok: {pi}/{po} ({tps:.1f} tok/s) | ETA {eta_s}s",
+                    flush=True,
+                )
+        else:
+            # Concurrent path: pre-build pending tasks using rolling context
+            rolling_jp = list(seed_jp)
+            tasks: list[dict] = []
+
+            for pchunk in planned_chunks:
+                key = pchunk["key"]
+                entries = pchunk["entries"]
+                chunk_texts = [e["text"] for e in entries]
+                chunk_items = [e["item"] for e in entries]
+                chunk_ctx_texts = [e["ctx_text"] for e in entries]
+                ctx_lines = [c.strip() for c in rolling_jp[-ctx_n:] if c.strip()] if ctx_n > 0 else []
+
+                if key in completed_chunks:
+                    id_to_zh = {int(k): str(v) for k, v in completed_chunks[key].items()}
+                    for rel_i, ent in enumerate(entries):
+                        fn = ent["filename"]
+                        abs_i = ent["index"]
+                        src_txt = ent["text"]
+                        zh_val = id_to_zh.get(rel_i)
+                        if zh_val is not None and (zh_val.strip() or not src_txt.strip()):
+                            file_state[fn]["translations"][abs_i] = zh_val
+                            file_state[fn]["flags"][abs_i] = True
+                    for fn in pchunk["files"]:
+                        file_state[fn]["done_chunks"].add(key)
+                        _try_flush_file(fn)
+                else:
+                    tasks.append({
+                        "key": key,
+                        "entries": entries,
+                        "files": pchunk["files"],
+                        "chunk_texts": chunk_texts,
+                        "chunk_items": chunk_items,
+                        "ctx_lines": ctx_lines,
+                    })
+                if ctx_n > 0:
+                    rolling_jp = (rolling_jp + chunk_ctx_texts)[-ctx_n:]
 
             state_lock = threading.Lock()
-
-            def _flush_if_file_ready(fname: str) -> None:
-                nonlocal written_files, translated_paras, fallback_paras
-                fm = file_meta[fname]
-                if len(fm["chunk_results"]) < fm["num_chunks"]:
-                    return
-                texts = fm["texts"]
-                orig_items = fm.get("orig_items") or []
-                out_arr: list[dict] = []
-                t_cnt = 0
-                offset = 0
-                for c_idx in range(fm["num_chunks"]):
-                    c_len = min(step, len(texts) - offset)
-                    cmap = fm["chunk_results"].get(c_idx) or {}
-                    for rel_i in range(c_len):
-                        abs_i = offset + rel_i
-                        src_txt = texts[abs_i]
-                        orig_it = orig_items[abs_i] if abs_i < len(orig_items) else None
-                        zh_val = cmap.get(rel_i)
-                        if zh_val is not None and (zh_val.strip() or not src_txt.strip()):
-                            out_arr.append(
-                                _build_output_item(orig_it, zh_val, name_map=name_map, translate_names=translate_names)
-                            )
-                            t_cnt += 1
-                        else:
-                            out_arr.append(
-                                _build_output_item(orig_it, src_txt, name_map=name_map, translate_names=translate_names)
-                            )
-                    offset += c_len
-                _atomic_write_json(gt_output_dir / fname, out_arr)
-                written_files += 1
-                translated_paras += t_cnt
-                fallback_paras += len(out_arr) - t_cnt
-                prefix = f"{fname}::"
-                for ck in [k for k in completed_chunks if k.startswith(prefix)]:
-                    completed_chunks.pop(ck, None)
-                if fname not in completed_files:
-                    completed_files.append(fname)
-                _save_state()
-
-            # Flush any files whose chunks were already 100% cached
-            for fname in sorted(file_meta.keys(), key=natural_key):
-                _flush_if_file_ready(fname)
-
             total_tasks = len(tasks)
             if total_tasks > 0:
                 def _run_one(task: dict):
                     print(
-                        f"[LOCAL] Sending {task['fname']} chunk {task['chunk_idx'] + 1}/{task['num_chunks']} "
-                        f"({len(task['chunk_texts'])} paras)...",
+                        f"[LOCAL] Sending {task['key']} ({len(task['chunk_texts'])} paras)...",
                         flush=True,
                     )
                     t0 = time.time()
@@ -3112,6 +3347,7 @@ def run_local_translate(
                         chunk_texts=task["chunk_texts"],
                         ctx_header=ctx_header,
                         chunk_items=task.get("chunk_items"),
+                        compact_glossary=compact_glossary,
                     )
                     return task, id_to_zh, toks, cfails, max(0.01, time.time() - t0)
 
@@ -3132,19 +3368,31 @@ def run_local_translate(
                             if cfails:
                                 failed_chunks.extend(f"{task['key']} ({cf})" for cf in cfails)
                             has_non_empty_src = any(t.strip() for t in task["chunk_texts"])
-                            ok_cnt = sum(
-                                1 for rel_i, src_txt in enumerate(task["chunk_texts"])
-                                if rel_i in id_to_zh and (str(id_to_zh[rel_i]).strip() or not src_txt.strip())
-                            )
-                            if not (has_non_empty_src and ok_cnt == 0):
-                                file_meta[task["fname"]]["chunk_results"][task["chunk_idx"]] = id_to_zh
+                            ok_cnt = 0
+                            for rel_i, ent in enumerate(task["entries"]):
+                                fn = ent["filename"]
+                                abs_i = ent["index"]
+                                src_txt = ent["text"]
+                                zh_val = id_to_zh.get(rel_i)
+                                if zh_val is not None and (zh_val.strip() or not src_txt.strip()):
+                                    file_state[fn]["translations"][abs_i] = zh_val
+                                    file_state[fn]["flags"][abs_i] = True
+                                    ok_cnt += 1
+                            if has_non_empty_src and ok_cnt == 0:
+                                for fn in task["files"]:
+                                    file_state[fn]["failed"] = True
+                                    file_state[fn]["done_chunks"].add(task["key"])
+                                    _try_flush_file(fn)
+                            else:
                                 completed_chunks[task["key"]] = {str(k): v for k, v in id_to_zh.items()}
-                            _save_state()
-                            _flush_if_file_ready(task["fname"])
+                                _save_state()
+                                for fn in task["files"]:
+                                    file_state[fn]["done_chunks"].add(task["key"])
+                                    _try_flush_file(fn)
                             tps = po / c_dt if po > 0 else 0.0
                             print(
-                                f"[LOCAL {done_cnt}/{total_tasks}] {task['fname']} chunk "
-                                f"{task['chunk_idx'] + 1}/{task['num_chunks']} | {c_dt:.1f}s | tok: {pi}/{po} ({tps:.1f} tok/s)",
+                                f"[LOCAL {done_cnt}/{total_tasks}] {task['key']} "
+                                f"| {c_dt:.1f}s | tok: {pi}/{po} ({tps:.1f} tok/s)",
                                 flush=True,
                             )
     finally:
@@ -3164,7 +3412,7 @@ def run_local_translate(
     else:
         print(
             f"[DONE] Wrote {written_files} files to {gt_output_dir} (skipped={skipped_files}) | "
-            f"translated={translated_paras}, fallback={fallback_paras}",
+            f"translated={translated_paras}, passthrough={passthrough_count}, fallback={fallback_paras}",
             flush=True,
         )
     if total_in_tok or total_out_tok:
@@ -3182,6 +3430,7 @@ def run_local_translate(
         "written_files": written_files,
         "skipped_files": skipped_files,
         "translated_paras": translated_paras,
+        "passthrough_paras": passthrough_count,
         "fallback_paras": fallback_paras,
         "failed_chunks": failed_chunks,
         "prompt_tokens": total_in_tok,
@@ -3603,6 +3852,27 @@ def main():
         action="store_true",
         help="Preserve GalTransl JSON `name`/`names` fields untranslated instead of applying glossary replacement",
     )
+    parser.add_argument(
+        "--content-mode",
+        choices=["auto", "novel", "galgame"],
+        default=DEFAULT_CONTENT_MODE,
+        help="Content mode: auto (detects speaker name fields), novel, or galgame (default: auto)",
+    )
+    parser.add_argument(
+        "--no-skip-punct-lines",
+        action="store_true",
+        help="Do not bypass pure-punctuation/symbol-only lines (send every line to LLM)",
+    )
+    parser.add_argument(
+        "--no-pack-small-files",
+        action="store_true",
+        help="Do not pack consecutive small JSON files into shared chunk requests",
+    )
+    parser.add_argument(
+        "--no-compact-glossary",
+        action="store_true",
+        help="Disable active-text-only & de-bloated glossary filtering (legacy full-context matching)",
+    )
     parser.add_argument("--review-txt", default="")
     parser.add_argument("--review-output", default="")
     parser.add_argument("--review-report", default="work/review_audit.log")
@@ -3743,6 +4013,10 @@ def main():
             target_lang=args.target_lang,
             source_lang=args.source_lang,
             translate_names=not args.no_translate_names,
+            content_mode=args.content_mode,
+            skip_punct_lines=not args.no_skip_punct_lines,
+            pack_small_files=not args.no_pack_small_files,
+            compact_glossary=not args.no_compact_glossary,
         )
         return
 
@@ -3881,19 +4155,36 @@ def main():
             target_lang=args.target_lang,
             source_lang=args.source_lang,
             translate_names=not args.no_translate_names,
+            content_mode=args.content_mode,
+            skip_punct_lines=not args.no_skip_punct_lines,
+            pack_small_files=not args.no_pack_small_files,
+            compact_glossary=not args.no_compact_glossary,
         )
         if not requests:
-            print(f"[DONE] Nothing to translate (skipped {meta['skipped_files']} already-translated files).", flush=True)
+            if meta.get("total_files", 0) > 0 and args.mode != "dry-run":
+                summary = assemble_responses_jsonl(responses_path, meta)
+                print(
+                    f"[DONE] All {summary['written_files']} pending file(s) were pure passthrough "
+                    f"({summary['passthrough_paras']} lines); wrote directly without API calls.",
+                    flush=True,
+                )
+            else:
+                print(
+                    f"[DONE] Nothing to translate (skipped {meta['skipped_files']} already-translated files, "
+                    f"passthrough={meta.get('passthrough_paras', 0)}).",
+                    flush=True,
+                )
             return
 
         with jsonl_path.open("w", encoding="utf-8") as f:
             for req in requests:
                 f.write(json.dumps(req, ensure_ascii=False) + "\n")
 
-        est = estimate_cost(jsonl_path, meta["total_paras"], args.model.strip())
+        est = estimate_cost(jsonl_path, meta.get("active_paras", meta["total_paras"]), args.model.strip())
         print(
             f"[BATCH] Prepared {meta['total_requests']} requests "
-            f"({meta['total_files']} files, {meta['total_paras']} paragraphs, skipped {meta['skipped_files']} files)",
+            f"({meta['total_files']} files, {meta.get('active_paras', meta['total_paras'])}/{meta['total_paras']} active paras, "
+            f"passthrough={meta.get('passthrough_paras', 0)}, skipped={meta['skipped_files']} files, mode={meta.get('content_mode', 'auto')})",
             flush=True,
         )
         print(

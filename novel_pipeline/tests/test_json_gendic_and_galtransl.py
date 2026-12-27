@@ -295,27 +295,273 @@ class TestJsonGendicAndGalTransl(unittest.TestCase):
                     ],
                 )
 
+    def test_is_passthrough_line_and_compact_glossary_filter(self):
+        for sym in ("", "   ", "「……」", "「…………」", "「……！？」", "「――！」", "――！", "***"):
+            self.assertTrue(gbt.is_passthrough_line(sym), f"Expected passthrough for {sym!r}")
+        for real in ("「ッ……」", "「……ん」", "「あ……」", "８分", "Hello", "123"):
+            self.assertFalse(gbt.is_passthrough_line(real), f"Expected non-passthrough for {real!r}")
+
+        glossary = [
+            ("旧シーン語", "旧场景词", "只在上文出现"),
+            ("女学生１", "女学生1", "JSON角色名字段"),
+            ("唯依", "唯依", "女主角，篁唯依"),
+            ("ＢＥＴＡ", "BETA", "宇宙生物"),
+        ]
+        matched = gbt._filter_glossary_for_chunk(
+            glossary,
+            chunk_texts=["「ＢＥＴＡが来る！」"],
+            chunk_items=[{"name": "唯依", "message": "「ＢＥＴＡが来る！」"}, {"name": "女学生１", "message": "「……」"}],
+            ctx_lines=["旧シーン語が登場した。"],
+            compact_glossary=True,
+        )
+        matched_jps = [m[0] for m in matched]
+        self.assertIn("ＢＥＴＡ", matched_jps)
+        self.assertIn("唯依", matched_jps)
+        self.assertNotIn("旧シーン語", matched_jps)
+        self.assertNotIn("女学生１", matched_jps)
+
+    def test_batch_pack_small_files_skip_punct_and_content_mode(self):
+        gt_in = self.tmp_dir / "pack_in"
+        gt_out = self.tmp_dir / "pack_out"
+        gt_in.mkdir()
+        (gt_in / "scene_01.json").write_text(
+            json.dumps(
+                [
+                    {"name": "唯依", "message": "「……」"},
+                    {"name": "唯依", "message": "「私は……」"},
+                    {"name": "女学生１", "message": "「――！」"},
+                ],
+                ensure_ascii=False,
+            ),
+            encoding="utf-8",
+        )
+        (gt_in / "scene_02.json").write_text(
+            json.dumps(
+                [
+                    {"name": "女学生１", "message": "「おはよう」"},
+                    {"message": "「…………」"},
+                ],
+                ensure_ascii=False,
+            ),
+            encoding="utf-8",
+        )
+        glossary = [
+            ("唯依", "唯依", "女主角，篁唯依"),
+            ("女学生１", "女学生1", "JSON角色名字段"),
+        ]
+
+        reqs, meta = gbt.build_batch_requests(
+            gt_input_dir=gt_in,
+            gt_output_dir=gt_out,
+            glossary=glossary,
+            model="gemini-4-helium",
+            thinking_level="low",
+            chunk_size=10,
+            context_num=5,
+            limit_files=0,
+            force=True,
+            translate_names=True,
+            content_mode="auto",
+            skip_punct_lines=True,
+            pack_small_files=True,
+            compact_glossary=True,
+        )
+        # Packed both small files into 1 request with only 2 active items (3 punct lines skipped!)
+        self.assertEqual(len(reqs), 1)
+        self.assertEqual(meta["content_mode"], "galgame")
+        self.assertEqual(meta["active_paras"], 2)
+        self.assertEqual(meta["passthrough_paras"], 3)
+        sys_text = reqs[0]["request"]["systemInstruction"]["parts"][0]["text"]
+        self.assertIn("说话人字段", sys_text)
+        prompt_text = reqs[0]["request"]["contents"][0]["parts"][0]["text"]
+        self.assertIn("唯依 -> 唯依", prompt_text)
+        self.assertNotIn("女学生１ -> 女学生1", prompt_text)
+        self.assertNotIn("「……」", prompt_text)
+        self.assertNotIn("「…………」", prompt_text)
+
+        # Assemble response and verify both files are cleanly restored with passthrough + name translation
+        resp_jsonl = self.tmp_dir / "pack_resp.jsonl"
+        resp_jsonl.write_text(
+            json.dumps(
+                {
+                    "key": reqs[0]["key"],
+                    "response": {
+                        "candidates": [
+                            {
+                                "content": {
+                                    "parts": [
+                                        {
+                                            "text": json.dumps(
+                                                {
+                                                    "translations": [
+                                                        {"id": 0, "zh": "「我……」"},
+                                                        {"id": 1, "zh": "「早上好」"},
+                                                    ]
+                                                },
+                                                ensure_ascii=False,
+                                            )
+                                        }
+                                    ]
+                                }
+                            }
+                        ]
+                    },
+                },
+                ensure_ascii=False,
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        summary = gbt.assemble_responses_jsonl(resp_jsonl, meta)
+        self.assertEqual(summary["written_files"], 2)
+        self.assertEqual(summary["passthrough_paras"], 3)
+        self.assertEqual(summary["fallback_paras"], 0)
+        s1 = json.loads((gt_out / "scene_01.json").read_text(encoding="utf-8"))
+        s2 = json.loads((gt_out / "scene_02.json").read_text(encoding="utf-8"))
+        self.assertEqual(
+            s1,
+            [
+                {"name": "唯依", "message": "「……」"},
+                {"name": "唯依", "message": "「我……」"},
+                {"name": "女学生1", "message": "「――！」"},
+            ],
+        )
+        self.assertEqual(
+            s2,
+            [
+                {"name": "女学生1", "message": "「早上好」"},
+                {"message": "「…………」"},
+            ],
+        )
+
+        # Opting out of packing + skipping sends 2 separate requests with all 5 items
+        reqs_raw, meta_raw = gbt.build_batch_requests(
+            gt_input_dir=gt_in,
+            gt_output_dir=gt_out,
+            glossary=glossary,
+            model="gemini-4-helium",
+            thinking_level="low",
+            chunk_size=10,
+            context_num=5,
+            limit_files=0,
+            force=True,
+            skip_punct_lines=False,
+            pack_small_files=False,
+            compact_glossary=False,
+        )
+        self.assertEqual(len(reqs_raw), 2)
+        self.assertEqual(meta_raw["active_paras"], 5)
+        self.assertEqual(meta_raw["passthrough_paras"], 0)
+
+    def test_local_translate_shared_token_savings_pack_and_skip_punct(self):
+        for workers in (1, 2):
+            with self.subTest(workers=workers):
+                sub_dir = self.tmp_dir / f"local_pack_w{workers}"
+                gt_in = sub_dir / "input"
+                gt_out = sub_dir / "output"
+                gt_in.mkdir(parents=True)
+                (gt_in / "a.json").write_text(
+                    json.dumps(
+                        [
+                            {"name": "アリス", "message": "「……」"},
+                            {"name": "アリス", "message": "「行くよ」"},
+                        ],
+                        ensure_ascii=False,
+                    ),
+                    encoding="utf-8",
+                )
+                (gt_in / "b.json").write_text(
+                    json.dumps(
+                        [
+                            {"name": "ボブ", "message": "「了解」"},
+                            {"message": "「――！」"},
+                        ],
+                        ensure_ascii=False,
+                    ),
+                    encoding="utf-8",
+                )
+                client = gbt.LocalLLMClient(model="qwen4-35b-a3b", thinking="off")
+                call_count = 0
+
+                def fake_call_json(system_prompt, user_prompt, **kwargs):
+                    nonlocal call_count
+                    call_count += 1
+                    self.assertNotIn("「……」", user_prompt)
+                    self.assertNotIn("「――！」", user_prompt)
+                    return (
+                        {"translations": [{"id": 0, "zh": "「走吧」"}, {"id": 1, "zh": "「明白」"}]},
+                        (50, 20, 0),
+                    )
+
+                with mock.patch.object(client, "call_json", side_effect=fake_call_json):
+                    res = gbt.run_local_translate(
+                        gt_input_dir=gt_in,
+                        gt_output_dir=gt_out,
+                        state_file=sub_dir / "state.json",
+                        glossary=[("アリス", "爱丽丝", "女主"), ("ボブ", "鲍勃", "男主")],
+                        client=client,
+                        chunk_size=10,
+                        context_num=2,
+                        workers=workers,
+                        force=True,
+                        skip_punct_lines=True,
+                        pack_small_files=True,
+                        compact_glossary=True,
+                    )
+
+                self.assertEqual(call_count, 1)
+                self.assertEqual(res["written_files"], 2)
+                self.assertEqual(res["passthrough_paras"], 2)
+                self.assertEqual(
+                    json.loads((gt_out / "a.json").read_text(encoding="utf-8")),
+                    [{"name": "爱丽丝", "message": "「……」"}, {"name": "爱丽丝", "message": "「走吧」"}],
+                )
+                self.assertEqual(
+                    json.loads((gt_out / "b.json").read_text(encoding="utf-8")),
+                    [{"name": "鲍勃", "message": "「明白」"}, {"message": "「――！」"}],
+                )
+
     def test_gui_build_command_and_html_controls_for_json_gendic(self):
         cmd, _cwd = gui_app.build_command_for_action(
             "gemini_batch",
             {
                 "mode": "gendic",
                 "provider": "gemini",
+                "content_mode": "galgame",
                 "gendic_json": "translation/input/part_001.json",
                 "translate_names": False,
+                "skip_punct_lines": False,
+                "pack_small_files": False,
+                "compact_glossary": False,
             },
         )
         self.assertIn("--gendic-json", cmd)
         idx = cmd.index("--gendic-json")
         self.assertTrue(cmd[idx + 1].endswith("translation/input/part_001.json"))
+        self.assertIn("--content-mode", cmd)
+        self.assertEqual(cmd[cmd.index("--content-mode") + 1], "galgame")
         self.assertIn("--no-translate-names", cmd)
+        self.assertIn("--no-skip-punct-lines", cmd)
+        self.assertIn("--no-pack-small-files", cmd)
+        self.assertIn("--no-compact-glossary", cmd)
 
         for token in (
-            "gt_gendic_json",
+            "btnModeNovel",
+            "btnModeGalgame",
+            "switchWorkflowMode",
+            "tab-galgame",
+            "gal_gendic_json",
+            "btnGendicFromJsonGal",
+            "runGalgameTask",
             "batch_translate_names",
-            "btnGendicFromJsonTab3",
-            "btnGendicFromJsonTab4",
-            "runGendicFromJson",
+            "gal_translate_names",
+            "batch_skip_punct",
+            "gal_skip_punct",
+            "batch_pack_small",
+            "gal_pack_small",
+            "batch_compact_glossary",
+            "gal_compact_glossary",
+            "syncTokenSavingOpt",
         ):
             self.assertIn(token, gui_app.HTML_PAGE)
 

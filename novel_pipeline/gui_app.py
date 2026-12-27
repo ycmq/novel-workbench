@@ -1849,8 +1849,17 @@ def build_command_for_action(action: str, params: dict) -> tuple[list[str], Path
         gendic_json_raw = str(params.get("gendic_json") or "").strip()
         if gendic_json_raw:
             cmd.extend(["--gendic-json", to_pipeline_rel(resolve_safe_path(gendic_json_raw))])
+        content_mode = str(params.get("content_mode") or "").strip().lower()
+        if content_mode in ("auto", "novel", "galgame"):
+            cmd.extend(["--content-mode", content_mode])
         if params.get("translate_names") is False:
             cmd.append("--no-translate-names")
+        if params.get("skip_punct_lines") is False:
+            cmd.append("--no-skip-punct-lines")
+        if params.get("pack_small_files") is False:
+            cmd.append("--no-pack-small-files")
+        if params.get("compact_glossary") is False:
+            cmd.append("--no-compact-glossary")
         rev_txt_raw = str(params.get("review_txt") or "").strip()
         if rev_txt_raw:
             cmd.extend(["--review-txt", to_pipeline_rel(resolve_safe_path(rev_txt_raw))])
@@ -1983,6 +1992,57 @@ HTML_PAGE = r"""<!DOCTYPE html>
     background: #0c4a6e;
     color: #e0f2fe;
     border-color: var(--accent);
+  }
+  .mode-switch {
+    display: inline-flex;
+    background: var(--bg);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 2px;
+    gap: 2px;
+  }
+  .mode-btn {
+    background: transparent;
+    color: var(--muted);
+    border: none;
+    padding: 5px 11px;
+    border-radius: 6px;
+    cursor: pointer;
+    font-size: 12px;
+    font-weight: 600;
+    transition: all 0.15s ease;
+  }
+  .mode-btn:hover { color: var(--text); }
+  .mode-btn.active {
+    background: #0c4a6e;
+    color: #e0f2fe;
+  }
+  .engine-banner {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    flex-wrap: wrap;
+    background: var(--bg);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 8px 12px;
+    margin-bottom: 12px;
+    font-size: 12px;
+    color: var(--muted);
+  }
+  .token-opt-box {
+    background: rgba(14, 165, 233, 0.06);
+    border: 1px solid rgba(56, 189, 248, 0.25);
+    border-radius: 8px;
+    padding: 10px 12px;
+    margin-top: 10px;
+  }
+  .token-opt-title {
+    font-size: 12px;
+    font-weight: 600;
+    color: var(--accent);
+    margin-bottom: 6px;
   }
 
   .tab-panel { display: none; }
@@ -2477,6 +2537,11 @@ HTML_PAGE = r"""<!DOCTYPE html>
     <span class="sub" id="wsSubtitle"></span>
   </div>
   <div class="top-actions">
+    <input type="hidden" id="workflow_mode" value="novel"/>
+    <div class="mode-switch" role="group" aria-label="Workflow Mode">
+      <button type="button" class="mode-btn active" id="btnModeNovel" onclick="switchWorkflowMode('novel')" data-i18n="modeNovel">轻小说 / 文档</button>
+      <button type="button" class="mode-btn" id="btnModeGalgame" onclick="switchWorkflowMode('galgame')" data-i18n="modeGalgame">Galgame / JSON</button>
+    </div>
     <select id="activeProjectSelect" onchange="selectProject(this.value)" style="width:auto; min-width:170px; padding:4px 8px; font-size:12px;"></select>
     <span id="jobBadge" class="badge" data-i18n="status_idle">空闲</span>
     <button class="btn sm" onclick="refreshState()" data-i18n="btnRefresh">刷新资产</button>
@@ -2486,14 +2551,15 @@ HTML_PAGE = r"""<!DOCTYPE html>
 
 <div class="container">
   <div class="tabs">
-    <button class="tab-btn active" data-tab="tab-projects" onclick="switchTab('tab-projects')" data-i18n="tabProjects">0. 项目管理</button>
-    <button class="tab-btn" data-tab="tab-capture" onclick="switchTab('tab-capture')" data-i18n="tabCapture">1. 截图采集</button>
-    <button class="tab-btn" data-tab="tab-ocr" onclick="switchTab('tab-ocr')" data-i18n="tabOcr">2. 批量 OCR</button>
-    <button class="tab-btn" data-tab="tab-galtransl" onclick="switchTab('tab-galtransl')" data-i18n="tabGaltransl">3. 清洗 &amp; GalTransl 准备</button>
-    <button class="tab-btn" data-tab="tab-batch" onclick="switchTab('tab-batch')" data-i18n="tabBatch">3.5. AI 翻译 &amp; 审校 (Gemini / 本地 LLM)</button>
-    <button class="tab-btn" data-tab="tab-reconstruct" onclick="switchTab('tab-reconstruct')" data-i18n="tabReconstruct">4. GalTransl 译文还原</button>
-    <button class="tab-btn" data-tab="tab-epub" onclick="switchTab('tab-epub')" data-i18n="tabEpub">5. TXT 校对 &amp; 目录转 EPUB</button>
-    <button class="tab-btn" data-tab="tab-images" onclick="switchTab('tab-images')" data-i18n="tabImages">6. 图像工作台</button>
+    <button class="tab-btn active" data-wf="both" data-tab="tab-projects" onclick="switchTab('tab-projects')" data-i18n="tabProjects">0. 项目管理</button>
+    <button class="tab-btn" data-wf="novel" data-tab="tab-capture" onclick="switchTab('tab-capture')" data-i18n="tabCapture">1. 截图采集</button>
+    <button class="tab-btn" data-wf="novel" data-tab="tab-ocr" onclick="switchTab('tab-ocr')" data-i18n="tabOcr">2. 批量 OCR</button>
+    <button class="tab-btn" data-wf="novel" data-tab="tab-galtransl" onclick="switchTab('tab-galtransl')" data-i18n="tabGaltransl">3. 清洗 &amp; 分段准备</button>
+    <button class="tab-btn" data-wf="galgame" data-tab="tab-galgame" onclick="switchTab('tab-galgame')" style="display:none;" data-i18n="tabGalgame">1. Galgame JSON &amp; 字典翻译</button>
+    <button class="tab-btn" data-wf="both" data-tab="tab-batch" onclick="switchTab('tab-batch')" data-i18n="tabBatch">3.5. AI 翻译 &amp; 审校 (Gemini / 本地 LLM)</button>
+    <button class="tab-btn" data-wf="novel" data-tab="tab-reconstruct" onclick="switchTab('tab-reconstruct')" data-i18n="tabReconstruct">4. 译文还原</button>
+    <button class="tab-btn" data-wf="novel" data-tab="tab-epub" onclick="switchTab('tab-epub')" data-i18n="tabEpub">5. TXT 校对 &amp; 目录转 EPUB</button>
+    <button class="tab-btn" data-wf="novel" data-tab="tab-images" onclick="switchTab('tab-images')" data-i18n="tabImages">6. 图像工作台</button>
   </div>
 
   <!-- TAB 0: PROJECTS -->
@@ -2825,10 +2891,6 @@ HTML_PAGE = r"""<!DOCTYPE html>
             <label data-i18n="lblChapterRegex">章节拆分正则（可选）</label>
             <input type="text" id="gt_chapter_regex" data-i18n-ph="phChapterRegex" placeholder="可选自定义分章正则"/>
           </div>
-          <div class="field full">
-            <label data-i18n="lblGtGendicJson">从 JSON 提取字典输入源（单个 .json 文件或目录，自动识别 name/names 角色名）</label>
-            <input type="text" id="gt_gendic_json" value="translation/input" data-i18n-ph="phGtGendicJson" placeholder="例如 translation/input 或 translation/input/part_001.json"/>
-          </div>
         </div>
         <div class="checks">
           <label class="check-item"><input type="checkbox" id="gt_cross_only"/> <span data-i18n="chkCrossOnly">仅跨页合行</span></label>
@@ -2840,7 +2902,6 @@ HTML_PAGE = r"""<!DOCTYPE html>
           <button class="btn primary" onclick="runToGaltransl()" data-i18n="btnRunToGt">执行清洗并生成 JSON</button>
           <button class="btn" onclick="copyDictPrompt()" data-i18n="btnCopyDictPrompt">复制术语表提取 Prompt</button>
           <button class="btn" onclick="runGeminiBatch('gendic')" data-i18n="btnBatchGendic">一键提取全书 GPT 字典 (Gendic)</button>
-          <button class="btn ok" id="btnGendicFromJsonTab3" onclick="runGendicFromJson()" data-i18n="btnBatchGendicJson">从 JSON 提取字典 (Gendic JSON)</button>
         </div>
       </div>
 
@@ -2881,6 +2942,112 @@ HTML_PAGE = r"""<!DOCTYPE html>
         <div class="btn-row">
           <button class="btn ok" onclick="saveAuxFile()" data-i18n="btnSaveAux">保存当前文件</button>
           <button class="btn" onclick="downloadFileById('aux_file_path')" data-i18n="btnDownloadFile">下载该文件</button>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- TAB GALGAME: DEDICATED GALTRANSL JSON & DICTIONARY WORKBENCH -->
+  <section id="tab-galgame" class="tab-panel">
+    <div class="grid-2">
+      <div class="card">
+        <h2 data-i18n="galTitle">Galgame / GalTransl JSON 工作台</h2>
+        <p class="desc" data-i18n="galDesc">专用于 GalTransl JSON（含 name/names 说话人字段）：直接从单个 JSON 或目录提取 GPT 字典，完整保留原字段并按字典自动替换角色名。引擎与 API 配置共用「AI 引擎设置」页。</p>
+        <div class="engine-banner">
+          <span id="galEngineSummary">Gemini · gemini-4-helium · thinking=low · auto -> zh-CN</span>
+          <button class="btn sm" type="button" onclick="switchTab('tab-batch')" data-i18n="btnGalEngineCfg">切换模型 / API 设置</button>
+        </div>
+        <div class="form-grid">
+          <div class="field full">
+            <label data-i18n="lblGtGendicJson">从 JSON 提取字典输入源（单个 .json 文件或目录，自动识别 name/names 角色名）</label>
+            <input type="text" id="gal_gendic_json" value="translation/input" data-i18n-ph="phGtGendicJson" placeholder="例如 translation/input 或 translation/input/part_001.json"/>
+          </div>
+          <div class="field">
+            <label data-i18n="lblBatchDict">术语表路径 (项目GPT字典.txt)</label>
+            <input type="text" id="gal_dict" value="translation/项目GPT字典.txt"/>
+          </div>
+          <div class="field">
+            <label data-i18n="lblBatchState">状态 / 断点记录文件 (--state-file)</label>
+            <input type="text" id="gal_state" value="work/gal_batch_state.json"/>
+          </div>
+          <div class="field">
+            <label data-i18n="lblBatchGtIn">输入目录 (--gt-input-dir)</label>
+            <input type="text" id="gal_gt_in" value="translation/input"/>
+          </div>
+          <div class="field">
+            <label data-i18n="lblBatchGtOut">输出目录 (--gt-output-dir)</label>
+            <input type="text" id="gal_gt_out" value="translation/output"/>
+          </div>
+          <div class="field">
+            <label data-i18n="lblGalChunk">每批台词条数 (--chunk-size，Gal 推荐 100~150)</label>
+            <input type="number" id="gal_chunk_size" value="120" min="1" max="300"/>
+          </div>
+          <div class="field">
+            <label data-i18n="lblGalCtx">附带前文台词数 (--context-num，Gal 推荐 5~8)</label>
+            <input type="number" id="gal_context_num" value="6" min="0" max="100"/>
+          </div>
+          <div class="field">
+            <label data-i18n="lblBatchLimit">限制测试文件数 (--limit-files, 0=全书)</label>
+            <input type="number" id="gal_limit_files" value="0" min="0"/>
+          </div>
+          <div class="field" data-provider="gemini">
+            <label data-i18n="lblBatchJobName">指定 Batch 任务 ID（可选，用于查询旧任务）</label>
+            <input type="text" id="gal_job_name" placeholder="batches/..."/>
+          </div>
+        </div>
+        <div class="token-opt-box">
+          <div class="token-opt-title" data-i18n="tokenSaveTitle">通用省 Token 优化（轻小说与 Galgame 双向同步生效）</div>
+          <div class="checks" style="margin-top:0;">
+            <label class="check-item"><input type="checkbox" id="gal_skip_punct" checked onchange="syncTokenSavingOpt('skip_punct', this.checked)"/> <span data-i18n="chkSkipPunct">跳过纯标点/省略号行直通（不消耗输入与输出 Token）</span></label>
+            <label class="check-item"><input type="checkbox" id="gal_pack_small" checked onchange="syncTokenSavingOpt('pack_small', this.checked)"/> <span data-i18n="chkPackSmall">跨文件合包短文件/尾包（减少请求数与 Thinking 起步费）</span></label>
+            <label class="check-item"><input type="checkbox" id="gal_compact_glossary" checked onchange="syncTokenSavingOpt('compact_glossary', this.checked)"/> <span data-i18n="chkCompactGlossary">精准术语表过滤与去冗余（仅按当前正文匹配，剔除无关旧词与占位备注）</span></label>
+          </div>
+        </div>
+        <div class="checks">
+          <label class="check-item"><input type="checkbox" id="gal_translate_names" checked onchange="syncTokenSavingOpt('translate_names', this.checked)"/> <span data-i18n="chkTranslateNames">按字典自动翻译 JSON 中的 name/names 角色名</span></label>
+          <label class="check-item"><input type="checkbox" id="gal_force"/> <span data-i18n="chkBatchForce">忽略已有 gt_output 文件全部重翻 (--force)</span></label>
+        </div>
+        <div class="btn-row">
+          <button class="btn ok" id="btnGendicFromJsonGal" onclick="runGalgameTask('gendic')" data-i18n="btnBatchGendicJson">从 JSON 提取字典 (Gendic JSON)</button>
+          <button class="btn" onclick="runGalgameTask('dry-run')" data-i18n="btnBatchDryRun">预览打包 &amp; 估算费用 (Dry Run)</button>
+          <button class="btn" data-provider="gemini" onclick="runGalgameTask('submit')" data-i18n="btnBatchSubmit">仅提交 Batch 任务</button>
+          <button class="btn primary" data-provider="gemini" onclick="runGalgameTask('run')" data-i18n="btnBatchRun">提交并等待完成</button>
+          <button class="btn ok" data-provider="gemini" onclick="runGalgameTask('status')" data-i18n="btnBatchStatus">查询进度 / 拉取译文</button>
+          <button class="btn danger" data-provider="gemini" onclick="stopJob()" data-i18n="btnBatchStopPoll">停止本地轮询 (云端继续)</button>
+          <button class="btn primary" data-provider="local" style="display:none;" onclick="runGalgameTask('run')" data-i18n="btnLocalRun">开始本地 LLM 翻译 (支持断点续传)</button>
+          <button class="btn danger" data-provider="local" style="display:none;" onclick="stopJob()" data-i18n="btnLocalStop">安全停止并保留断点</button>
+        </div>
+      </div>
+
+      <div class="card">
+        <h2 data-i18n="galEditorTitle">Galgame 字典 &amp; JSON 查看编辑</h2>
+        <p class="desc" data-i18n="galEditorDesc">快速加载编辑「项目GPT字典.txt」、检查翻译前后的 GalTransl JSON 或 Batch 状态文件。</p>
+        <div class="btn-row" style="margin-top:0; margin-bottom:10px;">
+          <button class="btn sm" onclick="loadGalQuick('dict')" data-i18n="btnLoadDict">项目GPT字典.txt</button>
+          <button class="btn sm" onclick="loadGalQuick('state')" data-i18n="btnGalLoadState">Batch 状态文件</button>
+          <button class="btn sm" onclick="browseGalDir('in')" data-i18n="btnGalBrowseIn">浏览输入 JSON</button>
+          <button class="btn sm" onclick="browseGalDir('out')" data-i18n="btnGalBrowseOut">浏览输出 JSON</button>
+        </div>
+        <div class="field">
+          <label data-i18n="lblCurrentFile">当前编辑/查看文件</label>
+          <div class="inline-row">
+            <input type="text" id="gal_aux_path" value="translation/项目GPT字典.txt" onkeydown="if(event.key==='Enter'){event.preventDefault();loadGalAuxFile();}"/>
+            <button class="btn sm primary" onclick="loadGalAuxFile()" data-i18n="btnLoadTxt">加载</button>
+          </div>
+        </div>
+        <div id="galBrowserBox" class="browser-box" style="display:none; margin-top:8px;">
+          <div class="browser-toolbar">
+            <span class="muted" id="galBrowserPath">.</span>
+            <button class="btn sm" onclick="document.getElementById('galBrowserBox').style.display='none'" data-i18n="btnClose">关闭</button>
+          </div>
+          <div id="galBrowserList" class="browser-list"></div>
+        </div>
+        <div class="field" style="margin-top:8px;">
+          <textarea id="gal_aux_content" rows="16" spellcheck="false" autocomplete="off"></textarea>
+        </div>
+        <div class="btn-row">
+          <button class="btn ok" onclick="saveGalAuxFile()" data-i18n="btnSaveAux">保存当前文件</button>
+          <button class="btn" onclick="downloadFileById('gal_aux_path')" data-i18n="btnDownloadFile">下载该文件</button>
         </div>
       </div>
     </div>
@@ -3056,14 +3223,21 @@ HTML_PAGE = r"""<!DOCTYPE html>
             <input type="number" id="batch_poll_interval" value="20" min="5"/>
           </div>
         </div>
+        <div class="token-opt-box">
+          <div class="token-opt-title" data-i18n="tokenSaveTitle">通用省 Token 优化（轻小说与 Galgame 双向同步生效）</div>
+          <div class="checks" style="margin-top:0;">
+            <label class="check-item"><input type="checkbox" id="batch_skip_punct" checked onchange="syncTokenSavingOpt('skip_punct', this.checked)"/> <span data-i18n="chkSkipPunct">跳过纯标点/省略号行直通（不消耗输入与输出 Token）</span></label>
+            <label class="check-item"><input type="checkbox" id="batch_pack_small" checked onchange="syncTokenSavingOpt('pack_small', this.checked)"/> <span data-i18n="chkPackSmall">跨文件合包短文件/尾包（减少请求数与 Thinking 起步费）</span></label>
+            <label class="check-item"><input type="checkbox" id="batch_compact_glossary" checked onchange="syncTokenSavingOpt('compact_glossary', this.checked)"/> <span data-i18n="chkCompactGlossary">精准术语表过滤与去冗余（仅按当前正文匹配，剔除无关旧词与占位备注）</span></label>
+          </div>
+        </div>
         <div class="checks">
           <label class="check-item"><input type="checkbox" id="batch_force"/> <span data-i18n="chkBatchForce">忽略已有 gt_output 文件全部重翻 (--force)</span></label>
-          <label class="check-item"><input type="checkbox" id="batch_translate_names" checked/> <span data-i18n="chkTranslateNames">按字典自动翻译 JSON 中的 name/names 角色名</span></label>
+          <label class="check-item"><input type="checkbox" id="batch_translate_names" checked onchange="syncTokenSavingOpt('translate_names', this.checked)"/> <span data-i18n="chkTranslateNames">按字典自动翻译 JSON 中的 name/names 角色名</span></label>
           <label class="check-item" data-provider="gemini"><input type="checkbox" id="batch_remember_key"/> <span data-i18n="chkRememberKey">记住 Gemini API Key（仅存本机浏览器）</span></label>
         </div>
         <div class="btn-row">
           <button class="btn" onclick="runGeminiBatch('gendic')" data-i18n="btnBatchGendic">一键提取全书 GPT 字典 (Gendic)</button>
-          <button class="btn ok" id="btnGendicFromJsonTab4" onclick="runGendicFromJson()" data-i18n="btnBatchGendicJson">从 JSON 提取字典 (Gendic JSON)</button>
           <button class="btn" onclick="runGeminiBatch('dry-run')" data-i18n="btnBatchDryRun">预览打包 &amp; 估算费用 (Dry Run)</button>
           <button class="btn" data-provider="gemini" onclick="runGeminiBatch('submit')" data-i18n="btnBatchSubmit">仅提交 Batch 任务</button>
           <button class="btn primary" data-provider="gemini" onclick="runGeminiBatch('run')" data-i18n="btnBatchRun">提交并等待完成</button>
@@ -3483,10 +3657,29 @@ const I18N = {
     tabProjects: "0. 项目管理",
     tabCapture: "1. 截图采集",
     tabOcr: "2. 批量 OCR",
-    tabGaltransl: "3. 清洗 & GalTransl 准备",
+    modeNovel: "轻小说 / 文档",
+    modeGalgame: "Galgame / JSON",
+    tabGaltransl: "3. 清洗 & 分段准备",
+    tabGalgame: "1. Galgame JSON & 字典翻译",
     tabBatch: "3.5. AI 翻译 & 审校 (Gemini / 本地 LLM)",
-    tabReconstruct: "4. GalTransl 译文还原",
+    tabBatchEngine: "2. AI 引擎设置 (Gemini / 本地 LLM)",
+    tabReconstruct: "4. 译文还原",
     tabEpub: "5. TXT 校对 & 目录转 EPUB",
+    galTitle: "Galgame / GalTransl JSON 工作台",
+    galDesc: "专用于 GalTransl JSON（含 name/names 说话人字段）：直接从单个 JSON 或目录提取 GPT 字典，完整保留原字段并按字典自动替换角色名。引擎与 API 配置共用「AI 引擎设置」页。",
+    btnGalEngineCfg: "切换模型 / API 设置",
+    lblGalChunk: "每批台词条数 (--chunk-size，Gal 推荐 100~150)",
+    lblGalCtx: "附带前文台词数 (--context-num，Gal 推荐 5~8)",
+    galEditorTitle: "Galgame 字典 & JSON 查看编辑",
+    galEditorDesc: "快速加载编辑「项目GPT字典.txt」、检查翻译前后的 GalTransl JSON 或 Batch 状态文件。",
+    btnGalLoadState: "Batch 状态文件",
+    btnGalBrowseIn: "浏览输入 JSON",
+    btnGalBrowseOut: "浏览输出 JSON",
+    btnClose: "关闭",
+    tokenSaveTitle: "通用省 Token 优化（轻小说与 Galgame 双向同步生效）",
+    chkSkipPunct: "跳过纯标点/省略号行直通（不消耗输入与输出 Token）",
+    chkPackSmall: "跨文件合包短文件/尾包（减少请求数与 Thinking 起步费）",
+    chkCompactGlossary: "精准术语表过滤与去冗余（仅按当前正文匹配，剔除无关旧词与占位备注）",
     batchTitle: "Gemini Batch API 异步半价翻译 (Helium / Flash)",
     batchDesc: "读取 gt_input/*.json 与项目术语表，通过 Google 官方 Batch API 半价异步翻译并写回 gt_output/，无需担心 429 并发限速（通常几分钟至 24 小时内完成）。",
     localBatchTitle: "本地 LLM 同步/并发翻译 (qwen4-35b-a3b / 100k 上下文)",
@@ -3885,10 +4078,29 @@ const I18N = {
     tabProjects: "0. Projects",
     tabCapture: "1. Capture",
     tabOcr: "2. Batch OCR",
-    tabGaltransl: "3. Clean & GalTransl",
+    modeNovel: "Novel / Document",
+    modeGalgame: "Galgame / JSON",
+    tabGaltransl: "3. Clean & Split Prep",
+    tabGalgame: "1. Galgame JSON & Glossary",
     tabBatch: "3.5. AI Translate & Review (Gemini / Local)",
+    tabBatchEngine: "2. AI Engine Settings (Gemini / Local)",
     tabReconstruct: "4. Reconstruct",
     tabEpub: "5. Proofread & EPUB",
+    galTitle: "Galgame / GalTransl JSON Workbench",
+    galDesc: "Dedicated workflow for GalTransl JSONs (with name/names speaker fields): extract GPT dictionaries directly from a single JSON or folder, preserve original fields, and auto-translate speaker names. Shares model and API settings with AI Engine Settings.",
+    btnGalEngineCfg: "Switch Model / API Settings",
+    lblGalChunk: "Lines per Request (--chunk-size, 100-150 recommended for Galgame)",
+    lblGalCtx: "Preceding Context Lines (--context-num, 5-8 recommended)",
+    galEditorTitle: "Galgame Glossary & JSON Inspector",
+    galEditorDesc: "Quickly load and edit your project GPT dictionary, inspect input/output GalTransl JSONs, or check batch state.",
+    btnGalLoadState: "Batch State File",
+    btnGalBrowseIn: "Browse Input JSONs",
+    btnGalBrowseOut: "Browse Output JSONs",
+    btnClose: "Close",
+    tokenSaveTitle: "Shared Token-Saving Optimizations (Synced Across Novel & Galgame)",
+    chkSkipPunct: "Bypass punctuation/symbol-only lines (0 input & output tokens)",
+    chkPackSmall: "Pack short files & tail chunks across files (fewer requests & thinking overhead)",
+    chkCompactGlossary: "Precise active-text glossary matching & strip boilerplate notes",
     batchTitle: "Gemini Batch API Translator (50% Off / Helium & Flash)",
     batchDesc: "Packs gt_input/*.json + glossary and submits async jobs via Google Batch API at 50% discount without 429 rate limits, then writes gt_output/*.json.",
     localBatchTitle: "Local LLM Translator (qwen4-35b-a3b / 100k Context)",
@@ -4334,6 +4546,71 @@ function toggleLang() {
   applyI18n();
 }
 
+function switchWorkflowMode(mode, opts = {}) {
+  const m = (mode === "galgame") ? "galgame" : "novel";
+  const hiddenEl = document.getElementById("workflow_mode");
+  if (hiddenEl) hiddenEl.value = m;
+  const btnN = document.getElementById("btnModeNovel");
+  const btnG = document.getElementById("btnModeGalgame");
+  if (btnN) btnN.classList.toggle("active", m === "novel");
+  if (btnG) btnG.classList.toggle("active", m === "galgame");
+
+  document.querySelectorAll(".tab-btn[data-wf]").forEach(btn => {
+    const wf = btn.dataset.wf;
+    const show = (wf === "both" || wf === m);
+    btn.style.display = show ? "" : "none";
+  });
+
+  const batchTabBtn = document.querySelector('.tab-btn[data-tab="tab-batch"]');
+  if (batchTabBtn) {
+    batchTabBtn.textContent = t(m === "galgame" ? "tabBatchEngine" : "tabBatch");
+  }
+
+  const activeBtn = document.querySelector(".tab-btn.active");
+  if (!activeBtn || activeBtn.style.display === "none") {
+    switchTab(m === "galgame" ? "tab-galgame" : "tab-galtransl");
+  }
+  updateGalEngineSummary();
+  if (!opts.silent) {
+    saveGuiSettingsDebounced();
+  }
+}
+
+function syncTokenSavingOpt(key, checked, opts = {}) {
+  const pairs = {
+    skip_punct: ["batch_skip_punct", "gal_skip_punct"],
+    pack_small: ["batch_pack_small", "gal_pack_small"],
+    compact_glossary: ["batch_compact_glossary", "gal_compact_glossary"],
+    translate_names: ["batch_translate_names", "gal_translate_names"],
+  };
+  const ids = pairs[key] || [];
+  ids.forEach(id => {
+    const el = document.getElementById(id);
+    if (el) el.checked = Boolean(checked);
+  });
+  if (!opts.silent) {
+    saveGuiSettingsDebounced();
+  }
+}
+
+function updateGalEngineSummary() {
+  const el = document.getElementById("galEngineSummary");
+  if (!el) return;
+  const p = document.getElementById("batch_provider")?.value || "gemini";
+  const src = document.getElementById("batch_source_lang")?.value || "auto";
+  const dst = document.getElementById("batch_target_lang")?.value || "zh-CN";
+  if (p === "local") {
+    const model = document.getElementById("local_model")?.value || "qwen4-35b-a3b";
+    const think = document.getElementById("local_thinking")?.value || "off";
+    const workers = document.getElementById("local_workers")?.value || "4";
+    el.textContent = `Local LLM · ${model} · thinking=${think} · workers=${workers} · ${src} -> ${dst}`;
+  } else {
+    const model = document.getElementById("batch_model")?.value || "gemini-4-helium";
+    const think = document.getElementById("batch_thinking")?.value || "low";
+    el.textContent = `Gemini Batch · ${model} · thinking=${think} · ${src} -> ${dst}`;
+  }
+}
+
 function switchTab(tabId) {
   document.querySelectorAll(".tab-btn").forEach(b => b.classList.toggle("active", b.dataset.tab === tabId));
   document.querySelectorAll(".tab-panel").forEach(p => p.classList.toggle("active", p.id === tabId));
@@ -4616,8 +4893,6 @@ function syncPipelineWorkDir(newWorkDir, opts = {}) {
   }
   document.getElementById("gt_jp_txt").value = `${workDir}/book_jp_clean.txt`;
   document.getElementById("gt_json_dir").value = `${gtDir}/${inSub}`;
-  const gendicJsonEl = document.getElementById("gt_gendic_json");
-  if (gendicJsonEl) gendicJsonEl.value = `${gtDir}/${inSub}`;
   document.getElementById("gt_manifest").value = `${workDir}/manifest.json`;
   document.getElementById("gt_merge_log").value = `${workDir}/merge_audit.log`;
   document.getElementById("batch_gt_in").value = `${gtDir}/${inSub}`;
@@ -4625,6 +4900,18 @@ function syncPipelineWorkDir(newWorkDir, opts = {}) {
   const dictPath = String(opts.dictFileOverride || "").trim() || `${gtDir}/项目GPT字典.txt`;
   document.getElementById("batch_dict").value = dictPath;
   document.getElementById("batch_state").value = `${workDir}/batch_state.json`;
+  const galGendicEl = document.getElementById("gal_gendic_json");
+  if (galGendicEl) galGendicEl.value = `${gtDir}/${inSub}`;
+  const galGtInEl = document.getElementById("gal_gt_in");
+  if (galGtInEl) galGtInEl.value = `${gtDir}/${inSub}`;
+  const galGtOutEl = document.getElementById("gal_gt_out");
+  if (galGtOutEl) galGtOutEl.value = `${gtDir}/${outSub}`;
+  const galDictEl = document.getElementById("gal_dict");
+  if (galDictEl) galDictEl.value = dictPath;
+  const galStateEl = document.getElementById("gal_state");
+  if (galStateEl) galStateEl.value = `${workDir}/gal_batch_state.json`;
+  const galAuxEl = document.getElementById("gal_aux_path");
+  if (galAuxEl) galAuxEl.value = dictPath;
   document.getElementById("rev_report_log").value = `${workDir}/review_audit.log`;
   document.getElementById("rev_state").value = `${workDir}/review_batch_state.json`;
   document.getElementById("rec_gt_out").value = `${gtDir}/${outSub}`;
@@ -5586,6 +5873,7 @@ function onProviderChange() {
   if (bd) bd.textContent = t(p === "local" ? "localBatchDesc" : "batchDesc");
   if (rt) rt.textContent = t(p === "local" ? "localRevTitle" : "revTitle");
   if (rd) rd.textContent = t(p === "local" ? "localRevDesc" : "revDesc");
+  updateGalEngineSummary();
 }
 
 function syncLocalFromOcr() {
@@ -5690,13 +5978,26 @@ function getLocalLlmParams() {
   };
 }
 
+function getSharedTokenSavingParams() {
+  const skipEl = document.getElementById("batch_skip_punct") || document.getElementById("gal_skip_punct");
+  const packEl = document.getElementById("batch_pack_small") || document.getElementById("gal_pack_small");
+  const compEl = document.getElementById("batch_compact_glossary") || document.getElementById("gal_compact_glossary");
+  return {
+    skip_punct_lines: skipEl ? Boolean(skipEl.checked) : true,
+    pack_small_files: packEl ? Boolean(packEl.checked) : true,
+    compact_glossary: compEl ? Boolean(compEl.checked) : true,
+  };
+}
+
 function runGeminiBatch(mode, extraOpts = {}) {
   const localParams = getLocalLlmParams();
   const isLocal = localParams.provider === "local";
   const transNamesEl = document.getElementById("batch_translate_names");
   startTask("gemini_batch", {
     mode,
+    content_mode: "novel",
     ...localParams,
+    ...getSharedTokenSavingParams(),
     source_lang: document.getElementById("batch_source_lang").value || "auto",
     target_lang: document.getElementById("batch_target_lang").value || "zh-CN",
     api_key: document.getElementById("batch_api_key").value,
@@ -5718,17 +6019,111 @@ function runGeminiBatch(mode, extraOpts = {}) {
   });
 }
 
+function runGalgameTask(mode) {
+  const localParams = getLocalLlmParams();
+  const isLocal = localParams.provider === "local";
+  const galIn = (document.getElementById("gal_gt_in")?.value || "translation/input").trim();
+  const gendicJson = (document.getElementById("gal_gendic_json")?.value || galIn).trim();
+  const transNamesEl = document.getElementById("gal_translate_names");
+  const payload = {
+    mode,
+    content_mode: "galgame",
+    ...localParams,
+    ...getSharedTokenSavingParams(),
+    source_lang: document.getElementById("batch_source_lang").value || "auto",
+    target_lang: document.getElementById("batch_target_lang").value || "zh-CN",
+    api_key: document.getElementById("batch_api_key").value,
+    model: isLocal ? localParams.local_model : document.getElementById("batch_model").value,
+    thinking_level: document.getElementById("batch_thinking").value,
+    dict_file: document.getElementById("gal_dict").value,
+    gt_input_dir: galIn,
+    gt_output_dir: document.getElementById("gal_gt_out").value,
+    state_file: document.getElementById("gal_state").value,
+    batch_name: document.getElementById("gal_job_name").value,
+    chunk_size: document.getElementById("gal_chunk_size").value,
+    context_num: document.getElementById("gal_context_num").value,
+    limit_files: document.getElementById("gal_limit_files").value,
+    poll_interval: document.getElementById("batch_poll_interval").value,
+    force: document.getElementById("gal_force").checked,
+    translate_names: transNamesEl ? transNamesEl.checked : true,
+  };
+  if (mode === "gendic") {
+    payload.gendic_json = gendicJson;
+  }
+  startTask("gemini_batch", payload);
+}
+
 function runGendicFromJson() {
-  const jsonEl = document.getElementById("gt_gendic_json");
-  const gtInEl = document.getElementById("batch_gt_in");
-  const gtDirEl = document.getElementById("gt_json_dir");
-  const gendicJson = (
-    (jsonEl && jsonEl.value.trim()) ||
-    (gtInEl && gtInEl.value.trim()) ||
-    (gtDirEl && gtDirEl.value.trim()) ||
-    "translation/input"
-  );
-  runGeminiBatch("gendic", { gendic_json: gendicJson });
+  runGalgameTask("gendic");
+}
+
+async function loadGalAuxFile(pathOverride) {
+  const pathEl = document.getElementById("gal_aux_path");
+  const relPath = (pathOverride !== undefined ? pathOverride : (pathEl?.value || "")).trim();
+  if (!relPath) return;
+  if (pathEl) pathEl.value = relPath;
+  try {
+    const res = await apiGet("/api/file?path=" + encodeURIComponent(relPath));
+    const ta = document.getElementById("gal_aux_content");
+    if (ta) ta.value = res.content || "";
+    showToast(t("msgLoadedFile", relPath));
+  } catch (err) {
+    alert(err.message);
+  }
+}
+
+function loadGalQuick(kind) {
+  if (kind === "dict") {
+    return loadGalAuxFile(document.getElementById("gal_dict")?.value.trim() || "translation/项目GPT字典.txt");
+  }
+  if (kind === "state") {
+    return loadGalAuxFile(document.getElementById("gal_state")?.value.trim() || "work/gal_batch_state.json");
+  }
+}
+
+async function saveGalAuxFile() {
+  const pathVal = (document.getElementById("gal_aux_path")?.value || "").trim();
+  const content = document.getElementById("gal_aux_content")?.value || "";
+  if (!pathVal) return;
+  try {
+    await apiPost("/api/file", { path: pathVal, content });
+    showToast(t("msgSavedFile", pathVal));
+    refreshState();
+  } catch (err) {
+    alert(err.message);
+  }
+}
+
+async function browseGalDir(which) {
+  const dirPath = (
+    which === "out"
+      ? document.getElementById("gal_gt_out")?.value
+      : document.getElementById("gal_gt_in")?.value
+  )?.trim() || "translation/input";
+  const box = document.getElementById("galBrowserBox");
+  const pathLabel = document.getElementById("galBrowserPath");
+  const listEl = document.getElementById("galBrowserList");
+  if (!box || !listEl) return;
+  box.style.display = "block";
+  if (pathLabel) pathLabel.textContent = dirPath;
+  try {
+    const res = await apiGet("/api/list_dir?path=" + encodeURIComponent(dirPath));
+    const entries = res.entries || [];
+    if (!entries.length) {
+      listEl.innerHTML = `<div class="muted" style="padding:8px;">(empty)</div>`;
+      return;
+    }
+    listEl.innerHTML = entries.map(ent => {
+      const icon = ent.is_dir ? "📁" : "📄";
+      const safePath = escHtml(ent.path).replace(/'/g, "&#39;");
+      if (ent.is_dir) {
+        return `<div class="browser-item"><span>${icon} ${escHtml(ent.name)}</span></div>`;
+      }
+      return `<div class="browser-item" style="cursor:pointer;" onclick="loadGalAuxFile('${safePath}')"><span>${icon} ${escHtml(ent.name)}</span><span class="muted">${ent.size} B</span></div>`;
+    }).join("");
+  } catch (err) {
+    listEl.innerHTML = `<div class="muted" style="padding:8px;">${escHtml(err.message)}</div>`;
+  }
 }
 
 function syncRevTxtPick() {
@@ -6247,7 +6642,10 @@ const PERSIST_IDS = [
   "gt_max_paras", "gt_max_merge", "gt_chapter_regex",
   "gt_cross_only", "gt_no_split", "gt_keep_indent", "gt_keep_pgnum",
   "batch_provider", "batch_source_lang", "batch_target_lang", "batch_model", "batch_thinking", "batch_chunk_size", "batch_context_num",
+  "workflow_mode",
   "batch_limit_files", "batch_poll_interval",
+  "batch_skip_punct", "batch_pack_small", "batch_compact_glossary", "batch_translate_names",
+  "gal_chunk_size", "gal_context_num", "gal_limit_files",
   "local_api_base", "local_model", "local_api_key", "local_context_length", "local_max_tokens",
   "local_thinking", "local_temperature", "local_presence_penalty", "local_workers", "local_timeout",
   "rev_chunk_size",
@@ -6291,6 +6689,11 @@ function applyGuiSettings(obj) {
     }
   });
   onEpImgCompressChange();
+  syncTokenSavingOpt("skip_punct", document.getElementById("batch_skip_punct")?.checked ?? true, { silent: true });
+  syncTokenSavingOpt("pack_small", document.getElementById("batch_pack_small")?.checked ?? true, { silent: true });
+  syncTokenSavingOpt("compact_glossary", document.getElementById("batch_compact_glossary")?.checked ?? true, { silent: true });
+  syncTokenSavingOpt("translate_names", document.getElementById("batch_translate_names")?.checked ?? true, { silent: true });
+  switchWorkflowMode(document.getElementById("workflow_mode")?.value || "novel", { silent: true });
 }
 
 let _saveSettingsTimer = null;
@@ -6378,6 +6781,11 @@ async function initGuiSettings() {
   onProviderChange();
   onOcrProviderChange();
   onBrowserChoiceChange();
+  switchWorkflowMode(document.getElementById("workflow_mode")?.value || "novel", { silent: true });
+  ["batch_model", "batch_thinking", "batch_source_lang", "batch_target_lang", "local_model", "local_thinking", "local_workers"].forEach(id => {
+    const el = document.getElementById(id);
+    if (el) el.addEventListener("change", updateGalEngineSummary);
+  });
   checkCdpStatus(false);
 }
 
