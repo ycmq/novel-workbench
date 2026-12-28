@@ -1540,46 +1540,37 @@ def _unify_gendic_batch_gemini(
     }
     try:
         parsed2, toks = _call_generate_content_with_retry(model, payload2, api_key, timeout=300)
-    except GeminiContentBlockedError as exc:
-        if _depth < _max_depth and len(cand_batch) > 1:
-            mid = len(cand_batch) // 2
+        items2 = parsed2.get("entries") if isinstance(parsed2, dict) else parsed2
+        if not isinstance(items2, list):
+            raise ValueError(f"Expected 'entries' list from gendic Stage 2, got: {type(items2)}")
+        return items2, toks
+    except Exception as exc:
+        is_blocked = isinstance(exc, GeminiContentBlockedError)
+        if is_blocked or _is_gendic_truncation_or_parse_error(exc):
+            reason = exc.reason if is_blocked else str(exc)
+            if _depth < _max_depth and len(cand_batch) > 1:
+                mid = len(cand_batch) // 2
+                print(
+                    f"[GENDIC] Stage 2 batch {batch_label} failed ({reason}, {len(cand_batch)} candidates); "
+                    f"splitting in half (depth {_depth + 1}/{_max_depth})...",
+                    flush=True,
+                )
+                left_items, (lpi, lpo, lpt) = _unify_gendic_batch_gemini(
+                    cand_batch[:mid], locked_list, f"{batch_label}.a", model, stage2_thinking, api_key,
+                    _depth=_depth + 1, _max_depth=_max_depth, stage2_prompt=stage2_prompt,
+                )
+                right_items, (rpi, rpo, rpt) = _unify_gendic_batch_gemini(
+                    cand_batch[mid:], locked_list, f"{batch_label}.b", model, stage2_thinking, api_key,
+                    _depth=_depth + 1, _max_depth=_max_depth, stage2_prompt=stage2_prompt,
+                )
+                return left_items + right_items, (lpi + rpi, lpo + rpo, lpt + rpt)
             print(
-                f"[GENDIC] Stage 2 batch {batch_label} blocked ({exc.reason}, {len(cand_batch)} candidates); "
-                f"splitting in half (depth {_depth + 1}/{_max_depth})...",
+                f"[GENDIC] WARNING: Stage 2 batch {batch_label} ({len(cand_batch)} candidates) "
+                f"failed ({reason}); keeping top Stage 1 candidates as fallback.",
                 flush=True,
             )
-            left_items, (lpi, lpo, lpt) = _unify_gendic_batch_gemini(
-                cand_batch[:mid], locked_list, f"{batch_label}.a", model, stage2_thinking, api_key,
-                _depth=_depth + 1, _max_depth=_max_depth, stage2_prompt=stage2_prompt,
-            )
-            right_items, (rpi, rpo, rpt) = _unify_gendic_batch_gemini(
-                cand_batch[mid:], locked_list, f"{batch_label}.b", model, stage2_thinking, api_key,
-                _depth=_depth + 1, _max_depth=_max_depth, stage2_prompt=stage2_prompt,
-            )
-            return left_items + right_items, (lpi + rpi, lpo + rpo, lpt + rpt)
-        print(
-            f"[GENDIC] WARNING: Stage 2 batch {batch_label} ({len(cand_batch)} candidates) "
-            f"blocked ({exc.reason}); keeping top Stage 1 candidates as fallback.",
-            flush=True,
-        )
-        fallback_items: list[dict] = []
-        for cand in cand_batch:
-            jp = cand.get("jp")
-            cands = cand.get("cands") or []
-            valid_cands = [c for c in cands if str(c.get("zh") or "").strip()]
-            if jp and valid_cands:
-                top = valid_cands[0]
-                fallback_items.append({
-                    "jp": jp,
-                    "zh": top.get("zh", ""),
-                    "category": top.get("cat", "术语"),
-                    "note": top.get("note", ""),
-                })
-        return fallback_items, (0, 0, 0)
-    items2 = parsed2.get("entries") if isinstance(parsed2, dict) else parsed2
-    if not isinstance(items2, list):
-        raise ValueError(f"Expected 'entries' list from gendic Stage 2, got: {type(items2)}")
-    return items2, toks
+            return _fallback_stage1_candidates(cand_batch), (0, 0, 0)
+        raise
 
 
 THINK_BLOCK_RE = re.compile(r"<think>.*?</think>", flags=re.DOTALL | re.IGNORECASE)
@@ -2009,6 +2000,50 @@ def _fit_local_prompt_budget(
     return user_prompt, effective_max_tokens, est_prompt_tok
 
 
+def _is_gendic_truncation_or_parse_error(exc: Exception) -> bool:
+    if isinstance(exc, (json.JSONDecodeError, ValueError)):
+        return True
+    msg = str(exc).lower()
+    return any(
+        kw in msg
+        for kw in (
+            "unterminated string",
+            "truncated",
+            "expecting",
+            "empty message content",
+            "empty text in generatecontent",
+        )
+    )
+
+
+def _fallback_stage1_candidates(cand_batch: list[dict]) -> list[dict]:
+    fallback_items: list[dict] = []
+    for cand in cand_batch:
+        jp = cand.get("jp")
+        cands = cand.get("cands") or []
+        valid_cands = [c for c in cands if str(c.get("zh") or "").strip()]
+        if jp and valid_cands:
+            top = valid_cands[0]
+            fallback_items.append({
+                "jp": jp,
+                "zh": top.get("zh", ""),
+                "category": top.get("cat", "术语"),
+                "note": top.get("note", ""),
+            })
+    return fallback_items
+
+
+def _local_gendic_stage2_max_items(local_client: "LocalLLMClient") -> int:
+    """
+    Bound Stage 2 batch item count by local_client.max_tokens so the output JSON array
+    (`entries`) does not get truncated mid-string.
+    """
+    ratio = 0.45 if local_client.thinking_enabled else 0.72
+    avail_out = max(1024, int(local_client.max_tokens * ratio))
+    # ~65 output tokens per glossary entry (jp + zh + category + note + JSON structure)
+    return max(20, min(250, avail_out // 65))
+
+
 def _extract_gendic_chunk_local(
     idx: int,
     total_chunks: int,
@@ -2016,19 +2051,103 @@ def _extract_gendic_chunk_local(
     local_client: "LocalLLMClient",
     stage1_prompt: str = GENDIC_STAGE1_PROMPT,
     system_prompt: str = "你是一位资深的书籍与文档本地化编辑，擅长从原文中精确提取专有名词与术语并严格按 JSON Schema 输出。",
+    _depth: int = 0,
+    _max_depth: int = 3,
+    _min_chars: int = 1500,
 ) -> tuple[int, list[dict], tuple[int, int, int]]:
     user_prompt = f"{stage1_prompt}\n\n【原文片段 {idx}/{total_chunks}】\n{chunk}"
-    parsed, toks = local_client.call_json(
-        system_prompt=system_prompt,
-        user_prompt=user_prompt,
-        json_schema=LOCAL_GENDIC_SCHEMA,
-        schema_name="gendic_entries",
-        temperature=0.2,
-    )
-    items = parsed.get("entries") if isinstance(parsed, dict) else parsed
-    if not isinstance(items, list):
-        raise ValueError(f"Expected 'entries' list from local gendic chunk {idx}, got: {type(items)}")
-    return idx, items, toks
+    try:
+        parsed, toks = local_client.call_json(
+            system_prompt=system_prompt,
+            user_prompt=user_prompt,
+            json_schema=LOCAL_GENDIC_SCHEMA,
+            schema_name="gendic_entries",
+            temperature=0.2,
+        )
+        items = parsed.get("entries") if isinstance(parsed, dict) else parsed
+        if not isinstance(items, list):
+            raise ValueError(f"Expected 'entries' list from local gendic chunk {idx}, got: {type(items)}")
+        return idx, items, toks
+    except Exception as exc:
+        if _is_gendic_truncation_or_parse_error(exc) and _depth < _max_depth and len(chunk) > _min_chars:
+            halves = _bisect_text_for_gendic(chunk)
+            if halves is not None:
+                left, right = halves
+                print(
+                    f"[GENDIC] Local Stage 1 chunk {idx}/{total_chunks} truncated/parse failed ({exc}); "
+                    f"splitting in half (depth {_depth + 1}/{_max_depth})...",
+                    flush=True,
+                )
+                _, left_items, (lpi, lpo, lpt) = _extract_gendic_chunk_local(
+                    idx, total_chunks, left, local_client,
+                    stage1_prompt=stage1_prompt, system_prompt=system_prompt,
+                    _depth=_depth + 1, _max_depth=_max_depth, _min_chars=_min_chars,
+                )
+                _, right_items, (rpi, rpo, rpt) = _extract_gendic_chunk_local(
+                    idx, total_chunks, right, local_client,
+                    stage1_prompt=stage1_prompt, system_prompt=system_prompt,
+                    _depth=_depth + 1, _max_depth=_max_depth, _min_chars=_min_chars,
+                )
+                return idx, left_items + right_items, (lpi + rpi, lpo + rpo, lpt + rpt)
+        raise
+
+
+def _unify_gendic_batch_local(
+    cand_batch: list[dict],
+    locked_list: list[dict],
+    batch_label: str,
+    local_client: "LocalLLMClient",
+    stage2_prompt: str = GENDIC_STAGE2_PROMPT,
+    system_prompt: str = "你是一位资深的书籍与文档本地化主编，请严格按 JSON Schema 输出统一后的术语表。",
+    _depth: int = 0,
+    _max_depth: int = 4,
+) -> tuple[list[dict], tuple[int, int, int]]:
+    stage2_input = {
+        "locked_entries": locked_list,
+        "candidates": cand_batch,
+    }
+    try:
+        parsed2, toks = local_client.call_json(
+            system_prompt=system_prompt,
+            user_prompt=(
+                f"{stage2_prompt}\n\n【候选术语 JSON ({batch_label})】\n"
+                + json.dumps(stage2_input, ensure_ascii=False)
+            ),
+            json_schema=LOCAL_GENDIC_SCHEMA,
+            schema_name="gendic_entries",
+            temperature=0.15,
+        )
+        items2 = parsed2.get("entries") if isinstance(parsed2, dict) else parsed2
+        if not isinstance(items2, list):
+            raise ValueError(f"Expected 'entries' list from gendic Stage 2, got: {type(items2)}")
+        return items2, toks
+    except Exception as exc:
+        if _is_gendic_truncation_or_parse_error(exc):
+            if _depth < _max_depth and len(cand_batch) > 1:
+                mid = len(cand_batch) // 2
+                print(
+                    f"[GENDIC] Local Stage 2 batch {batch_label} truncated/parse failed ({len(cand_batch)} candidates: {exc}); "
+                    f"splitting in half (depth {_depth + 1}/{_max_depth})...",
+                    flush=True,
+                )
+                left_items, (lpi, lpo, lpt) = _unify_gendic_batch_local(
+                    cand_batch[:mid], locked_list, f"{batch_label}.a", local_client,
+                    stage2_prompt=stage2_prompt, system_prompt=system_prompt,
+                    _depth=_depth + 1, _max_depth=_max_depth,
+                )
+                right_items, (rpi, rpo, rpt) = _unify_gendic_batch_local(
+                    cand_batch[mid:], locked_list, f"{batch_label}.b", local_client,
+                    stage2_prompt=stage2_prompt, system_prompt=system_prompt,
+                    _depth=_depth + 1, _max_depth=_max_depth,
+                )
+                return left_items + right_items, (lpi + rpi, lpo + rpo, lpt + rpt)
+            print(
+                f"[GENDIC] WARNING: Local Stage 2 batch {batch_label} ({len(cand_batch)} candidates) "
+                f"failed ({exc}); keeping top Stage 1 candidates as fallback.",
+                flush=True,
+            )
+            return _fallback_stage1_candidates(cand_batch), (0, 0, 0)
+        raise
 
 
 def run_gendic(
@@ -2207,8 +2326,9 @@ def run_gendic(
     unified_map: dict[str, tuple[str, str, str, int]] = {}  # jp -> (zh, cat, note, freq)
     if grounded_candidates:
         if local_client is not None:
-            # Dynamically pack candidate batches to fit local context budget (up to 900 per call)
+            # Dynamically pack candidate batches respecting BOTH input context and max_tokens output budget
             max_stage2_tok = max(2048, int(local_client.context_length * 0.55))
+            max_stage2_items = _local_gendic_stage2_max_items(local_client)
             base_overhead = _estimate_tokens(stage2_prompt) + _estimate_tokens(
                 json.dumps(locked_list, ensure_ascii=False)
             )
@@ -2217,7 +2337,7 @@ def run_gendic(
             cur_tok = base_overhead
             for cand in grounded_candidates:
                 cand_tok = _estimate_tokens(json.dumps(cand, ensure_ascii=False))
-                if cur_batch and (len(cur_batch) >= 900 or cur_tok + cand_tok > max_stage2_tok):
+                if cur_batch and (len(cur_batch) >= max_stage2_items or cur_tok + cand_tok > max_stage2_tok):
                     cand_batches.append(cur_batch)
                     cur_batch = []
                     cur_tok = base_overhead
@@ -2225,9 +2345,12 @@ def run_gendic(
                 cur_tok += cand_tok
             if cur_batch:
                 cand_batches.append(cur_batch)
-            stage2_desc = f"local={local_client.model}, ctx={local_client.context_length}"
+            stage2_desc = (
+                f"local={local_client.model}, ctx={local_client.context_length}, "
+                f"max_tok={local_client.max_tokens}, batch_cap={max_stage2_items}"
+            )
         else:
-            batch_limit = 900
+            batch_limit = 300
             cand_batches = [
                 grounded_candidates[i : i + batch_limit]
                 for i in range(0, len(grounded_candidates), batch_limit)
@@ -2238,24 +2361,15 @@ def run_gendic(
             flush=True,
         )
         for b_idx, cand_batch in enumerate(cand_batches, start=1):
-            stage2_input = {
-                "locked_entries": locked_list,
-                "candidates": cand_batch,
-            }
             if local_client is not None:
-                parsed2, (pi, po, pt) = local_client.call_json(
+                items2, (pi, po, pt) = _unify_gendic_batch_local(
+                    cand_batch=cand_batch,
+                    locked_list=locked_list,
+                    batch_label=f"{b_idx}/{len(cand_batches)}",
+                    local_client=local_client,
+                    stage2_prompt=stage2_prompt,
                     system_prompt=local_s2_sys,
-                    user_prompt=(
-                        f"{stage2_prompt}\n\n【候选术语 JSON ({b_idx}/{len(cand_batches)})】\n"
-                        + json.dumps(stage2_input, ensure_ascii=False)
-                    ),
-                    json_schema=LOCAL_GENDIC_SCHEMA,
-                    schema_name="gendic_entries",
-                    temperature=0.15,
                 )
-                items2 = parsed2.get("entries") if isinstance(parsed2, dict) else parsed2
-                if not isinstance(items2, list):
-                    raise ValueError(f"Expected 'entries' list from gendic Stage 2, got: {type(items2)}")
             else:
                 items2, (pi, po, pt) = _unify_gendic_batch_gemini(
                     cand_batch=cand_batch,
