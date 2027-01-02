@@ -1253,12 +1253,14 @@ def run_detect_ocr_batch(args: argparse.Namespace) -> None:
                 reading_order=args.reading_order,
                 row_tolerance=0.5,
             )
+            t_det = time.monotonic() - t0
 
             # Save mask
             mask_file = mask_dir / f"{img_path.stem}_mask.png"
             mask_img.save(mask_file, format="PNG")
 
             # Run OCR if detector didn't already extract text (i.e. non-VLM detector)
+            t_ocr0 = time.monotonic()
             if used_det != "vlm" and ordered and str(args.ocr_engine).lower() != "none":
                 texts = ocr_bubbles_on_page(
                     rgb,
@@ -1278,6 +1280,7 @@ def run_detect_ocr_batch(args: argparse.Namespace) -> None:
                 )
             else:
                 texts = [str(d.get("text") or "").strip() for d in ordered]
+            t_ocr = time.monotonic() - t_ocr0
 
             bubbles: list[dict[str, Any]] = []
             for b_idx, (det, txt) in enumerate(zip(ordered, texts), start=1):
@@ -1310,7 +1313,7 @@ def run_detect_ocr_batch(args: argparse.Namespace) -> None:
         nonempty_ocr = sum(1 for b in bubbles if str(b.get("text") or "").strip())
         print(
             f"[OK {idx}/{len(img_files)}] {pname}: {len(bubbles)} bubbles (ocr={nonempty_ocr}/{len(bubbles)}) "
-            f"via {used_det}/{args.ocr_engine} ({time.monotonic() - t0:.1f}s)",
+            f"via {used_det}/{args.ocr_engine} (det={t_det:.1f}s, ocr={t_ocr:.1f}s)",
             flush=True,
         )
 

@@ -355,10 +355,19 @@ def get_rtdetr_model(
             return cached[0], cached[1], device
 
         local_only = os.path.isdir(source)
-        processor = AutoImageProcessor.from_pretrained(source, local_files_only=local_only)
-        model = AutoModelForObjectDetection.from_pretrained(source, local_files_only=local_only)
+        if local_only:
+            processor = AutoImageProcessor.from_pretrained(source, local_files_only=True)
+            model = AutoModelForObjectDetection.from_pretrained(source, local_files_only=True)
+        else:
+            try:
+                processor = AutoImageProcessor.from_pretrained(source, local_files_only=True)
+                model = AutoModelForObjectDetection.from_pretrained(source, local_files_only=True)
+            except OSError:
+                processor = AutoImageProcessor.from_pretrained(source, local_files_only=False)
+                model = AutoModelForObjectDetection.from_pretrained(source, local_files_only=False)
         model.to(device)
         model.eval()
+        print(f"[MANGA] RT-DETR loaded on {device} ({source})", flush=True)
         _RTDETR_CACHE[cache_key] = (processor, model)
         return processor, model, device
 
@@ -495,15 +504,33 @@ def letterbox_rgb(pil_img: Any, input_size: int = 1024) -> tuple[Any, float, int
 
 
 def dilate_mask_u8(mask_uint8: Any, radius: int) -> Any:
-    """Dilate a 2D uint8 (0/255) mask using PIL MaxFilter (no cv2 required)."""
+    """Dilate a 2D uint8 (0/255) mask rapidly using cv2.dilate (preferred) or separable/PIL fallback."""
     if radius <= 0:
         return mask_uint8
     import numpy as np
-    from PIL import Image, ImageFilter
 
     ksize = radius * 2 + 1
-    pil_m = Image.fromarray(mask_uint8, mode="L").filter(ImageFilter.MaxFilter(size=ksize))
-    return np.asarray(pil_m, dtype=np.uint8)
+    try:
+        import cv2
+
+        kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (ksize, ksize))
+        return cv2.dilate(mask_uint8, kernel, iterations=1)
+    except ImportError:
+        pass
+
+    # Pure-NumPy separable 1D box max (O(H*W*K) instead of PIL MaxFilter's O(H*W*K^2))
+    try:
+        from numpy.lib.stride_tricks import sliding_window_view
+
+        pad_x = np.pad(mask_uint8, ((0, 0), (radius, radius)), mode="edge")
+        h_max = sliding_window_view(pad_x, ksize, axis=1).max(axis=-1)
+        pad_y = np.pad(h_max, ((radius, radius), (0, 0)), mode="edge")
+        return sliding_window_view(pad_y, ksize, axis=0).max(axis=-1).astype(np.uint8)
+    except Exception:
+        from PIL import Image, ImageFilter
+
+        pil_m = Image.fromarray(mask_uint8, mode="L").filter(ImageFilter.MaxFilter(size=ksize))
+        return np.asarray(pil_m, dtype=np.uint8)
 
 
 def resolve_ctd_model_path(model_path: str = "", auto_download: bool = True) -> str:
@@ -584,6 +611,7 @@ def get_ctd_session(
             ] or ["CPUExecutionProvider"]
 
         session = ort.InferenceSession(resolved, providers=providers)
+        print(f"[MANGA] CTD ONNX loaded with {session.get_providers()} ({resolved})", flush=True)
         _CTD_SESSION_CACHE[cache_key] = session
         return session
 
