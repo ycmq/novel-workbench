@@ -197,6 +197,9 @@ def _find_cached_big_lama_pt(models_dir: Path | None = None) -> Path | None:
 
 def probe_manga_capabilities() -> dict[str, Any]:
     """Return runtime dependency readiness, cached model paths, and recommended defaults."""
+    import importlib
+
+    importlib.invalidate_caches()
     has_pil = _has_module("PIL")
     has_numpy = _has_module("numpy")
     has_ort = _has_module("onnxruntime")
