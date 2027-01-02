@@ -293,11 +293,67 @@ class TestImageWorkbench(unittest.TestCase):
         self.assertEqual(lines[0], "第一段正文。")
         self.assertEqual(lines[-1], "【插画：001.png】")
 
+    def test_batch_crop_images_dir_copy_and_overwrite(self):
+        cropped_boxes = []
+
+        class _FakeCropped:
+            mode = "RGB"
+
+            def save(self, path, format="PNG", **_kw):
+                Path(path).write_bytes(b"\x89PNG\r\n\x1a\n" + b"\x00" * 32)
+
+        class _FakeImg:
+            size = (1000, 2000)
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def rotate(self, angle, expand=False):
+                return self
+
+            def crop(self, box):
+                cropped_boxes.append(box)
+                return _FakeCropped()
+
+        fake_pil = mock.MagicMock()
+        fake_pil.open.return_value = _FakeImg()
+
+        with mock.patch.object(gui_app, "HAS_PIL", True), mock.patch.object(gui_app, "PILImage", fake_pil):
+            res_copy = gui_app.batch_crop_images_dir(
+                images_dir_raw="images",
+                bbox=[0, 20, 1000, 850],
+                rotate=0,
+                overwrite=False,
+            )
+            self.assertTrue(res_copy["ok"])
+            self.assertEqual(res_copy["count"], 3)
+            self.assertTrue(res_copy["output_dir"].endswith("images_cropped"))
+            self.assertEqual(cropped_boxes, [(0, 40, 1000, 1700)] * 3)
+            self.assertTrue((self.pipeline_dir / "images_cropped" / "001.png").is_file())
+            self.assertTrue((self.pipeline_dir / "images_cropped" / "002.png").is_file())
+
+            res_over = gui_app.batch_crop_images_dir(
+                images_dir_raw="images",
+                bbox=[100, 100, 900, 900],
+                rotate=0,
+                overwrite=True,
+            )
+            self.assertTrue(res_over["ok"])
+            self.assertTrue(res_over["overwrite"])
+            self.assertEqual(res_over["count"], 3)
+
     def test_html_contains_image_workbench_and_cropper(self):
         self.assertIn('data-tab="tab-images"', gui_app.HTML_PAGE)
         self.assertIn('id="wbCropCanvas"', gui_app.HTML_PAGE)
         self.assertIn('id="wbPreviewCanvas"', gui_app.HTML_PAGE)
         self.assertIn('id="wbLightboxDialog"', gui_app.HTML_PAGE)
+        self.assertIn('id="wb_lock_crop"', gui_app.HTML_PAGE)
+        self.assertIn('id="btnBatchCropCopy"', gui_app.HTML_PAGE)
+        self.assertIn('id="btnBatchCropOverwrite"', gui_app.HTML_PAGE)
+        self.assertIn("/api/images/batch_crop", gui_app.HTML_PAGE)
         self.assertIn('id="wbFilterManifest"', gui_app.HTML_PAGE)
         self.assertIn('id="themeToggleBtn"', gui_app.HTML_PAGE)
         self.assertIn('id="consoleCard"', gui_app.HTML_PAGE)

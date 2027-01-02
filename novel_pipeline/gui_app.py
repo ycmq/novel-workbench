@@ -1656,6 +1656,137 @@ def crop_and_save_illustration(
     raise ValueError("Cannot crop image: Pillow unavailable and no valid cropped_data_url provided")
 
 
+def batch_crop_images_dir(
+    images_dir_raw: str,
+    bbox: list,
+    rotate: int = 0,
+    overwrite: bool = False,
+    output_dir_raw: str = "",
+) -> dict:
+    """Apply the same normalized [x1, y1, x2, y2] (0..1000) crop box and rotation to every image in images_dir."""
+    src_dir = resolve_safe_path(images_dir_raw or "../output")
+    if not src_dir.is_dir():
+        raise ValueError(f"Source images directory not found: {images_dir_raw}")
+
+    if not isinstance(bbox, list) or len(bbox) != 4:
+        raise ValueError("Invalid bbox: expected [x1, y1, x2, y2] in 0..1000")
+    vals = [max(0.0, min(1000.0, float(v))) for v in bbox]
+    x1, y1, x2, y2 = vals
+    if x2 <= x1 or y2 <= y1:
+        raise ValueError("Invalid crop box coordinates")
+
+    rot = int(rotate or 0) % 360
+    if rot not in (0, 90, 180, 270):
+        raise ValueError(f"Unsupported rotation angle (must be 0/90/180/270): {rotate}")
+
+    if overwrite:
+        out_dir = src_dir
+    else:
+        if str(output_dir_raw or "").strip():
+            out_dir = resolve_safe_path(str(output_dir_raw).strip())
+        else:
+            out_dir = resolve_safe_path(str(src_dir.parent / f"{src_dir.name}_cropped"))
+        out_dir.mkdir(parents=True, exist_ok=True)
+
+    img_files = sorted(
+        [p for p in src_dir.iterdir() if p.is_file() and p.suffix.lower() in IMAGE_EXTS],
+        key=lambda p: natural_key(p.name),
+    )
+    if not img_files:
+        raise ValueError(f"No images found in {images_dir_raw}")
+
+    if HAS_PIL and PILImage is not None:
+        cropped_count = 0
+        for p in img_files:
+            dst = out_dir / p.name
+            tmp_path = dst.with_suffix(dst.suffix + ".tmp")
+            with PILImage.open(p) as img:
+                work_img = img.rotate(-rot, expand=True) if rot != 0 else img
+                w, h = work_img.size
+                px1 = max(0, min(w, int(round(w * (x1 / 1000.0)))))
+                py1 = max(0, min(h, int(round(h * (y1 / 1000.0)))))
+                px2 = max(0, min(w, int(round(w * (x2 / 1000.0)))))
+                py2 = max(0, min(h, int(round(h * (y2 / 1000.0)))))
+                if (px2 - px1) < 8 or (py2 - py1) < 8:
+                    raise ValueError(f"Crop region too small on {p.name} ({px2 - px1}x{py2 - py1})")
+                cropped = work_img.crop((px1, py1, px2, py2))
+                suf = dst.suffix.lower()
+                if suf in (".jpg", ".jpeg"):
+                    fmt = "JPEG"
+                    if cropped.mode not in ("RGB", "L"):
+                        cropped = cropped.convert("RGB")
+                    cropped.save(tmp_path, format=fmt, quality=95)
+                elif suf == ".webp":
+                    cropped.save(tmp_path, format="WEBP", quality=95)
+                else:
+                    cropped.save(tmp_path, format="PNG")
+            tmp_path.replace(dst)
+            cropped_count += 1
+        with _THUMB_CACHE_LOCK:
+            _THUMB_CACHE.clear()
+        return {
+            "ok": True,
+            "count": cropped_count,
+            "source_dir": to_pipeline_rel(src_dir),
+            "output_dir": to_pipeline_rel(out_dir),
+            "overwrite": bool(overwrite),
+            "bbox": [round(x1, 2), round(y1, 2), round(x2, 2), round(y2, 2)],
+            "rotate": rot,
+            "method": "pillow",
+        }
+
+    # Fallback: invoke VENV_PYTHON if GUI process lacks Pillow
+    if VENV_PYTHON.is_file():
+        script = (
+            "import json, sys; from pathlib import Path; from PIL import Image; "
+            "src_dir, out_dir = Path(sys.argv[1]), Path(sys.argv[2]); "
+            "x1, y1, x2, y2 = [float(v) for v in json.loads(sys.argv[3])]; "
+            "rot = int(sys.argv[4]); "
+            "exts = {'.png','.jpg','.jpeg','.webp','.bmp','.gif'}; "
+            "files = sorted([p for p in src_dir.iterdir() if p.is_file() and p.suffix.lower() in exts]); "
+            "out_dir.mkdir(parents=True, exist_ok=True); cnt = 0\n"
+            "for p in files:\n"
+            "  dst = out_dir / p.name; tmp = dst.with_suffix(dst.suffix + '.tmp')\n"
+            "  with Image.open(p) as im:\n"
+            "    wim = im.rotate(-rot, expand=True) if rot else im\n"
+            "    w, h = wim.size\n"
+            "    px1, py1 = max(0, min(w, int(round(w*x1/1000)))), max(0, min(h, int(round(h*y1/1000))))\n"
+            "    px2, py2 = max(0, min(w, int(round(w*x2/1000)))), max(0, min(h, int(round(h*y2/1000))))\n"
+            "    if px2-px1 < 8 or py2-py1 < 8: raise ValueError(f'Crop too small on {p.name}')\n"
+            "    cr = wim.crop((px1, py1, px2, py2))\n"
+            "    suf = dst.suffix.lower()\n"
+            "    if suf in ('.jpg','.jpeg'): (cr.convert('RGB') if cr.mode not in ('RGB','L') else cr).save(tmp, format='JPEG', quality=95)\n"
+            "    elif suf == '.webp': cr.save(tmp, format='WEBP', quality=95)\n"
+            "    else: cr.save(tmp, format='PNG')\n"
+            "  tmp.replace(dst); cnt += 1\n"
+            "print(json.dumps({'count': cnt}))\n"
+        )
+        proc = subprocess.run(
+            [str(VENV_PYTHON), "-c", script, str(src_dir), str(out_dir), json.dumps(vals), str(rot)],
+            capture_output=True,
+            text=True,
+            timeout=300,
+            check=False,
+        )
+        if proc.returncode != 0:
+            raise RuntimeError(proc.stderr.strip() or proc.stdout.strip() or "Batch crop subprocess failed")
+        data = json.loads(proc.stdout.strip().splitlines()[-1])
+        with _THUMB_CACHE_LOCK:
+            _THUMB_CACHE.clear()
+        return {
+            "ok": True,
+            "count": int(data.get("count") or 0),
+            "source_dir": to_pipeline_rel(src_dir),
+            "output_dir": to_pipeline_rel(out_dir),
+            "overwrite": bool(overwrite),
+            "bbox": [round(x1, 2), round(y1, 2), round(x2, 2), round(y2, 2)],
+            "rotate": rot,
+            "method": "venv_pillow",
+        }
+
+    raise ValueError("Batch crop requires Pillow (install Pillow in your Python/venv environment)")
+
+
 def search_txt_lines(txt_path_raw: str, query: str, max_results: int = 25) -> dict:
     """Search non-tag lines in a translated TXT file for interactive illustration placement."""
     txt_path = resolve_safe_path(txt_path_raw)
@@ -3562,8 +3693,6 @@ HTML_PAGE = r"""<!DOCTYPE html>
   .crop-stage {
     position: relative;
     display: flex;
-    align-items: center;
-    justify-content: center;
     min-height: 340px;
     max-height: 600px;
     overflow: auto;
@@ -3584,6 +3713,8 @@ HTML_PAGE = r"""<!DOCTYPE html>
     user-select: none;
     touch-action: none;
     display: block;
+    margin: auto;
+    flex-shrink: 0;
     box-shadow: 0 4px 20px rgba(0, 0, 0, 0.4);
     border-radius: 3px;
   }
@@ -3979,12 +4110,12 @@ HTML_PAGE = r"""<!DOCTYPE html>
     max-height: 76vh;
     overflow: auto;
     display: flex;
-    align-items: center;
-    justify-content: center;
     padding: 10px;
   }
   .mb-stage canvas {
     display: block;
+    margin: auto;
+    flex-shrink: 0;
     max-width: 100%;
     height: auto;
     cursor: crosshair;
@@ -4091,7 +4222,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
     <div class="grid-2">
       <div class="card">
         <h2 data-i18n="projFormTitle">创建 / 编辑项目</h2>
-        <p class="desc" data-i18n="projFormDesc">填写项目标识与书名后，可一键生成独立工作目录、GalTransl 项目目录、config.yaml 及空白术语字典，并自动同步后续所有步骤路径。</p>
+        <p class="desc" data-i18n="projFormDesc">填写项目标识与书名后，可一键生成独立工作目录、翻译目录、config.yaml 及空白术语字典，并自动同步后续所有步骤路径。</p>
         <div class="form-grid">
           <div class="field full">
             <label data-i18n="lblProjSeries">所属书籍系列 (可选，用于归类与共享系列字典)</label>
@@ -4461,8 +4592,8 @@ HTML_PAGE = r"""<!DOCTYPE html>
   <section id="tab-galtransl" class="tab-panel">
     <div class="grid-2">
       <div class="card">
-        <h2 data-i18n="gtPrepTitle">阶段二：跨页合行清洗 &amp; 转换 GalTransl JSON</h2>
-        <p class="desc" data-i18n="gtPrepDesc">自动合并同页折行与跨页断句（带防失控引号熔断保护），拆分句首粘连的对话+旁白，导出全书日文 TXT 与 GalTransl 原生 JSON。</p>
+        <h2 data-i18n="gtPrepTitle">阶段二：跨页合行清洗 &amp; 导出翻译 JSON</h2>
+        <p class="desc" data-i18n="gtPrepDesc">自动合并同页折行与跨页断句（带防失控引号熔断保护），拆分句首粘连的对话+旁白，导出全书日文 TXT 与分段翻译 JSON。</p>
         <div class="form-grid">
           <div class="field full">
             <label data-i18n="lblGtSource">OCR 输入源 (ocr_pages.json / 原始 .txt / 文件夹)</label>
@@ -4511,7 +4642,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
       </div>
 
       <div class="card">
-        <h2 data-i18n="gtFilesTitle">辅助查看与编辑（合行日志 / 字典 / GalTransl 配置）</h2>
+        <h2 data-i18n="gtFilesTitle">辅助查看与编辑（合行日志 / 字典 / 翻译配置）</h2>
         <p class="desc" data-i18n="gtFilesDesc">可直接查看合行审计日志、编辑 galtransl_config.yaml、浏览任意工作目录文件，或粘贴「项目GPT字典.txt」（日文\t中文\t备注）。</p>
         <div class="btn-row" style="margin-top:0; margin-bottom:10px;">
           <button class="btn sm" onclick="loadAuxQuick('merge_log')" data-i18n="btnLoadMergeLog">合行审计日志</button>
@@ -4535,7 +4666,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
               <button class="btn sm" id="auxBrowserUpBtn" onclick="browseAuxParent()" data-i18n="btnParentDir">上一级</button>
               <button class="btn sm" onclick="browseAuxDir('.')">pipeline</button>
               <button class="btn sm" onclick="browseAuxWorkDir()" data-i18n="btnCurWorkDir">当前工作目录</button>
-              <button class="btn sm" onclick="browseAuxGtDir()" data-i18n="btnCurGtDir">当前 GalTransl</button>
+              <button class="btn sm" onclick="browseAuxGtDir()" data-i18n="btnCurGtDir">当前翻译目录</button>
               <button class="btn sm" onclick="browseAuxDir('..')" data-i18n="btnWorkspaceRoot">根目录</button>
             </div>
           </div>
@@ -4556,8 +4687,8 @@ HTML_PAGE = r"""<!DOCTYPE html>
   <section id="tab-galgame" class="tab-panel">
     <div class="grid-2">
       <div class="card">
-        <h2 data-i18n="galTitle">Galgame / GalTransl JSON 工作台</h2>
-        <p class="desc" data-i18n="galDesc">专用于 GalTransl JSON（含 name/names 说话人字段）：直接从单个 JSON 或目录提取 GPT 字典，完整保留原字段并按字典自动替换角色名。引擎与 API 配置共用「AI 引擎设置」页。</p>
+        <h2 data-i18n="galTitle">Galgame / JSON 工作台</h2>
+        <p class="desc" data-i18n="galDesc">专用于对话脚本 JSON（含 name/names 说话人字段）：直接从单个 JSON 或目录提取术语字典，完整保留原字段并按字典自动替换角色名。引擎与 API 配置共用「AI 引擎设置」页。</p>
         <div class="engine-banner">
           <span id="galEngineSummary">Gemini · gemini-4-helium · thinking=low · auto -> zh-CN</span>
           <button class="btn sm" type="button" onclick="switchTab('tab-batch')" data-i18n="btnGalEngineCfg">切换模型 / API 设置</button>
@@ -4626,7 +4757,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
 
       <div class="card">
         <h2 data-i18n="galEditorTitle">Galgame 字典 &amp; JSON 查看编辑</h2>
-        <p class="desc" data-i18n="galEditorDesc">快速加载编辑「项目GPT字典.txt」、检查翻译前后的 GalTransl JSON 或 Batch 状态文件。</p>
+        <p class="desc" data-i18n="galEditorDesc">快速加载编辑「项目GPT字典.txt」、检查翻译前后的 JSON 或 Batch 状态文件。</p>
         <div class="btn-row" style="margin-top:0; margin-bottom:10px;">
           <button class="btn sm" onclick="loadGalQuick('dict')" data-i18n="btnLoadDict">项目GPT字典.txt</button>
           <button class="btn sm" onclick="loadGalQuick('state')" data-i18n="btnGalLoadState">Batch 状态文件</button>
@@ -4905,8 +5036,8 @@ HTML_PAGE = r"""<!DOCTYPE html>
   <section id="tab-reconstruct" class="tab-panel">
     <div class="grid-2">
       <div class="card">
-        <h2 data-i18n="recTitle">阶段三：从 GalTransl 译文 JSON 还原 TXT / EPUB</h2>
-        <p class="desc" data-i18n="recDesc">读取 GalTransl 翻译完成的 gt_output JSON，按 manifest 顺序还原插画位置与段落缩进，并校验是否存在漏翻假名。</p>
+        <h2 data-i18n="recTitle">阶段三：从译文 JSON 还原 TXT / EPUB</h2>
+        <p class="desc" data-i18n="recDesc">读取翻译完成的译文 JSON，按 manifest 顺序还原插画位置与段落缩进，并校验是否存在漏翻假名。</p>
         <div class="form-grid">
           <div class="field">
             <label data-i18n="lblGtOutDir">译文 JSON 目录 (--gt-output-dir)</label>
@@ -5126,7 +5257,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
       <div style="display:flex; justify-content:space-between; align-items:center; gap:10px; flex-wrap:wrap; margin-bottom:8px;">
         <div>
           <h2 style="margin-bottom:2px;" data-i18n="mangaDetectTitle">漫画气泡检测 &amp; OCR 提取 (纯 Python 独立引擎)</h2>
-          <p class="desc" style="margin-bottom:0;" data-i18n="mangaDetectDesc">无需 ComfyUI 运行时：默认采用 Hybrid（RT-DETR 气泡框 + CTD 紧致文字掩码 + 自动剔除页边条）与批量 VLM OCR，自动导出 GalTransl JSON 供第 3 步统一 AI 翻译。</p>
+          <p class="desc" style="margin-bottom:0;" data-i18n="mangaDetectDesc">无需 ComfyUI 运行时：默认采用 Hybrid（RT-DETR 气泡框 + CTD 紧致文字掩码 + 自动剔除页边条）与批量 VLM OCR，自动导出待翻 JSON 供第 3 步统一 AI 翻译。</p>
         </div>
         <button class="btn sm" type="button" onclick="refreshMangaCapabilities(true)" data-i18n="btnMangaProbeCaps">刷新环境检测</button>
       </div>
@@ -5144,11 +5275,11 @@ HTML_PAGE = r"""<!DOCTYPE html>
           <input type="text" id="manga_work_dir" value="work" onchange="syncPipelineWorkDir(this.value)"/>
         </div>
         <div class="field">
-          <label data-i18n="lblMangaGtIn">GalTransl 待翻目录 (--gt-input-dir)</label>
+          <label data-i18n="lblMangaGtIn">待翻 JSON 目录 (--gt-input-dir)</label>
           <input type="text" id="manga_gt_in" value="translation/input"/>
         </div>
         <div class="field">
-          <label data-i18n="lblMangaGtOut">GalTransl 译文目录 (--gt-output-dir)</label>
+          <label data-i18n="lblMangaGtOut">译文 JSON 目录 (--gt-output-dir)</label>
           <input type="text" id="manga_gt_out" value="translation/output"/>
         </div>
         <div class="field">
@@ -5483,6 +5614,10 @@ HTML_PAGE = r"""<!DOCTYPE html>
               <button class="btn sm" type="button" onclick="applyCropPreset('reset')" data-i18n="btnPresetReset">重置选区</button>
             </div>
             <div class="wb-tool-group">
+              <label style="font-size:12px; display:inline-flex; align-items:center; gap:5px; cursor:pointer; margin-right:6px;">
+                <input type="checkbox" id="wb_lock_crop"/>
+                <span data-i18n="chkWbLockCrop">切页保持裁切框</span>
+              </label>
               <label for="wb_aspect_ratio" class="muted" data-i18n="lblWbAspect">比例</label>
               <select id="wb_aspect_ratio" onchange="onWbAspectChange()" style="width:auto; padding:4px 8px; font-size:12px;">
                 <option value="free" data-i18n="optAspectFree">自由</option>
@@ -5525,6 +5660,10 @@ HTML_PAGE = r"""<!DOCTYPE html>
               <div class="btn-row" style="margin-top:0;">
                 <button class="btn ok" type="button" onclick="saveCroppedImage()" data-i18n="btnSaveCrop">保存裁剪图</button>
                 <button class="btn primary" type="button" onclick="saveAndInsertCroppedImage()" data-i18n="btnSaveAndInsertCrop">保存并插入 TXT</button>
+              </div>
+              <div class="btn-row" style="margin-top:4px; padding-top:8px; border-top:1px dashed var(--border);">
+                <button class="btn sm primary" type="button" id="btnBatchCropCopy" onclick="batchApplyWbCrop(false)" data-i18n="btnWbBatchCropCopy">批量应用到全部页 → 新目录</button>
+                <button class="btn sm warn" type="button" id="btnBatchCropOverwrite" onclick="batchApplyWbCrop(true)" data-i18n="btnWbBatchCropOverwrite">批量裁切全部页 (覆盖原图)</button>
               </div>
             </div>
           </div>
@@ -5698,13 +5837,13 @@ const I18N = {
     tabBatchEngine: "2. AI 引擎设置 (Gemini / 本地 LLM)",
     tabReconstruct: "4. 译文还原",
     tabEpub: "5. TXT 校对 & 目录转 EPUB",
-    galTitle: "Galgame / GalTransl JSON 工作台",
-    galDesc: "专用于 GalTransl JSON（含 name/names 说话人字段）：直接从单个 JSON 或目录提取 GPT 字典，完整保留原字段并按字典自动替换角色名。引擎与 API 配置共用「AI 引擎设置」页。",
+    galTitle: "Galgame / JSON 工作台",
+    galDesc: "专用于对话脚本 JSON（含 name/names 说话人字段）：直接从单个 JSON 或目录提取术语字典，完整保留原字段并按字典自动替换角色名。引擎与 API 配置共用「AI 引擎设置」页。",
     btnGalEngineCfg: "切换模型 / API 设置",
     lblGalChunk: "每批台词条数 (--chunk-size，Gal 推荐 100~150)",
     lblGalCtx: "附带前文台词数 (--context-num，Gal 推荐 5~8)",
     galEditorTitle: "Galgame 字典 & JSON 查看编辑",
-    galEditorDesc: "快速加载编辑「项目GPT字典.txt」、检查翻译前后的 GalTransl JSON 或 Batch 状态文件。",
+    galEditorDesc: "快速加载编辑「项目GPT字典.txt」、检查翻译前后的 JSON 或 Batch 状态文件。",
     btnGalLoadState: "Batch 状态文件",
     btnGalBrowseIn: "浏览输入 JSON",
     btnGalBrowseOut: "浏览输出 JSON",
@@ -5802,7 +5941,7 @@ const I18N = {
     btnOpenRevTxt: "在第五步打开审校后 TXT",
     btnSendToReview: "送去 AI Batch 审校",
     projFormTitle: "创建 / 编辑项目",
-    projFormDesc: "填写项目标识与书名后，可一键生成独立工作目录、GalTransl 项目目录、config.yaml 及空白术语字典，并自动同步后续所有步骤路径。",
+    projFormDesc: "填写项目标识与书名后，可一键生成独立工作目录、翻译目录、config.yaml 及空白术语字典，并自动同步后续所有步骤路径。",
     lblProjSeries: "所属书籍系列 (可选，用于归类与共享系列字典)",
     phProjSeries: "留空为独立单卷",
     optProjSeriesPickNone: "-- 选择已有系列 --",
@@ -5954,11 +6093,11 @@ const I18N = {
     msgOcrAuditSummary: (total, failed, warn, cats) =>
       `共 ${total} 页 | 失败/异常 ${failed} 页 | 警告 ${warn} 页（重复字词: ${cats.repetition || 0}，缺失未识别: ${cats.missing_ocr || 0}，重复OCR: ${cats.duplicate_ocr || 0}）`,
     msgOcrAuditFailed: (msg) => `OCR 异常检测失败：${msg}`,
-    gtPrepTitle: "阶段二：跨页合行清洗 & 转换 GalTransl JSON",
-    gtPrepDesc: "自动合并同页折行与跨页断句（带防失控引号熔断保护），拆分句首粘连的对话+旁白，导出全书原文 TXT 与 GalTransl 原生 JSON。",
+    gtPrepTitle: "阶段二：跨页合行清洗 & 导出翻译 JSON",
+    gtPrepDesc: "自动合并同页折行与跨页断句（带防失控引号熔断保护），拆分句首粘连的对话+旁白，导出全书原文 TXT 与分段翻译 JSON。",
     lblGtSource: "OCR 输入源 (ocr_pages.json / 原始 .txt / 文件夹)",
     lblJpTxt: "输出纯净原文 TXT",
-    lblGtJsonDir: "输出 GalTransl JSON 目录",
+    lblGtJsonDir: "输出待翻 JSON 目录",
     lblManifest: "Manifest 路径",
     lblMergeLog: "合行审计日志路径",
     lblMaxParas: "单文件最大段落数 (--max-paras)",
@@ -5971,7 +6110,7 @@ const I18N = {
     chkKeepPgNum: "保留纯数字页码行",
     btnRunToGt: "执行清洗并生成 JSON",
     btnCopyDictPrompt: "复制术语表提取 Prompt",
-    gtFilesTitle: "辅助查看与编辑（合行日志 / 字典 / GalTransl 配置）",
+    gtFilesTitle: "辅助查看与编辑（合行日志 / 字典 / 翻译配置）",
     gtFilesDesc: "可直接查看合行审计日志、编辑 galtransl_config.yaml、浏览任意工作目录文件，或粘贴「项目GPT字典.txt」（原文\\t译文\\t备注）。",
     btnLoadMergeLog: "合行审计日志",
     btnLoadJpClean: "纯净原文 TXT",
@@ -5981,14 +6120,14 @@ const I18N = {
     btnBrowseDir: "浏览目录",
     btnParentDir: "上一级",
     btnCurWorkDir: "当前工作目录",
-    btnCurGtDir: "当前 GalTransl",
+    btnCurGtDir: "当前翻译目录",
     btnWorkspaceRoot: "根目录",
     lblCurrentFile: "当前编辑/查看文件",
     btnSaveAux: "保存当前文件",
     btnDownloadFile: "下载该文件",
-    recTitle: "阶段三：从 GalTransl 译文 JSON 还原 TXT / EPUB",
-    recDesc: "读取 GalTransl 翻译完成的 gt_output JSON，按 manifest 顺序还原插画位置与段落缩进，并校验是否存在漏翻假名。",
-    lblGtOutDir: "GalTransl 译文目录 (--gt-output-dir)",
+    recTitle: "阶段三：从译文 JSON 还原 TXT / EPUB",
+    recDesc: "读取翻译完成的译文 JSON，按 manifest 顺序还原插画位置与段落缩进，并校验是否存在漏翻假名。",
+    lblGtOutDir: "译文 JSON 目录 (--gt-output-dir)",
     lblGtInDirOpt: "原文对比目录 (--gt-input-dir, 双语用)",
     lblBookTitle: "书名 (--title, 决定默认文件名)",
     phBookTitle: "书名",
@@ -6184,12 +6323,12 @@ const I18N = {
     tabBatchManga: "3. 漫画 AI 翻译 & 术语表",
     tabImagesManga: "5. 气泡校对工作室",
     mangaDetectTitle: "漫画气泡检测 & OCR 提取 (纯 Python 独立引擎)",
-    mangaDetectDesc: "无需 ComfyUI 运行时：默认采用 Hybrid（RT-DETR 气泡框 + CTD 紧致文字掩码 + 自动剔除页边条）与批量 VLM OCR，自动导出 GalTransl JSON 供第 3 步统一 AI 翻译。",
+    mangaDetectDesc: "无需 ComfyUI 运行时：默认采用 Hybrid（RT-DETR 气泡框 + CTD 紧致文字掩码 + 自动剔除页边条）与批量 VLM OCR，自动导出待翻 JSON 供第 3 步统一 AI 翻译。",
     btnMangaProbeCaps: "刷新环境检测",
     lblMangaInputDir: "漫画原图目录 (--input-dir)",
     lblMangaWorkDir: "漫画工作目录 (--work-dir)",
-    lblMangaGtIn: "GalTransl 待翻目录 (--gt-input-dir)",
-    lblMangaGtOut: "GalTransl 译文目录 (--gt-output-dir)",
+    lblMangaGtIn: "待翻 JSON 目录 (--gt-input-dir)",
+    lblMangaGtOut: "译文 JSON 目录 (--gt-output-dir)",
     lblMangaDetector: "气泡检测引擎 (--detector)",
     optMangaDetHybrid: "Hybrid (RT-DETR 气泡 + CTD 紧致掩码，推荐)",
     optMangaDetRtdetr: "RT-DETR (ogkalu 气泡/自由文字检测)",
@@ -6302,6 +6441,13 @@ const I18N = {
     lblMangaVlmModel: "VLM 模型名 (--ocr-model)",
     lblMangaVlmApiKey: "VLM API Key (--ocr-api-key)",
     msgMangaVlmSynced: "已从翻译页同步本地 API 地址与模型到 VLM OCR。",
+    chkWbLockCrop: "切页保持裁切框",
+    btnWbBatchCropCopy: "批量应用到全部页 → 新目录",
+    btnWbBatchCropOverwrite: "批量裁切全部页 (覆盖原图)",
+    confirmWbBatchOverwrite: (cnt, boxStr, dir) => `确定要用当前裁切框 [${boxStr}] 批量裁切并直接覆盖 ${dir} 中的全部 ${cnt} 张原图吗？此操作不可撤销（建议优先使用「→ 新目录」）。`,
+    confirmWbBatchSwitchDir: (cnt, outDir) => `已完成 ${cnt} 张图片批量裁切并保存到：\n${outDir}\n\n是否立即将当前图片目录切换为该新目录？`,
+    msgWbBatchCropping: "正在批量裁切全部页面，请稍候...",
+    msgWbBatchCropDone: (cnt, outDir) => `批量裁切完成：共处理 ${cnt} 页 -> ${outDir}`,
   },
   en: {
     appTitle: "Multilingual Book & Document Localization Studio",
@@ -6317,13 +6463,13 @@ const I18N = {
     tabBatchEngine: "2. AI Engine Settings (Gemini / Local)",
     tabReconstruct: "4. Reconstruct",
     tabEpub: "5. Proofread & EPUB",
-    galTitle: "Galgame / GalTransl JSON Workbench",
-    galDesc: "Dedicated workflow for GalTransl JSONs (with name/names speaker fields): extract GPT dictionaries directly from a single JSON or folder, preserve original fields, and auto-translate speaker names. Shares model and API settings with AI Engine Settings.",
+    galTitle: "Galgame / JSON Workbench",
+    galDesc: "Dedicated workflow for dialogue JSONs (with name/names speaker fields): extract glossaries directly from a single JSON or folder, preserve original fields, and auto-translate speaker names. Shares model and API settings with AI Engine Settings.",
     btnGalEngineCfg: "Switch Model / API Settings",
     lblGalChunk: "Lines per Request (--chunk-size, 100-150 recommended for Galgame)",
     lblGalCtx: "Preceding Context Lines (--context-num, 5-8 recommended)",
     galEditorTitle: "Galgame Glossary & JSON Inspector",
-    galEditorDesc: "Quickly load and edit your project GPT dictionary, inspect input/output GalTransl JSONs, or check batch state.",
+    galEditorDesc: "Quickly load and edit your project glossary, inspect input/output translation JSONs, or check batch state.",
     btnGalLoadState: "Batch State File",
     btnGalBrowseIn: "Browse Input JSONs",
     btnGalBrowseOut: "Browse Output JSONs",
@@ -6391,7 +6537,7 @@ const I18N = {
     lblBatchLimit: "Limit Files (--limit-files, 0=all)",
     lblBatchPoll: "Poll Interval Seconds (--poll-interval)",
     chkBatchForce: "Re-translate existing gt_output files (--force)",
-    chkTranslateNames: "Auto-translate GalTransl JSON name/names via glossary",
+    chkTranslateNames: "Auto-translate JSON name/names via glossary",
     chkRememberKey: "Remember Gemini API Key (browser localStorage only)",
     btnBatchGendic: "Auto-Extract GPT Dictionary (Gendic)",
     btnBatchGendicJson: "Extract Dict from JSON (Gendic JSON)",
@@ -6421,7 +6567,7 @@ const I18N = {
     btnOpenRevTxt: "Open Reviewed TXT in Stage 5",
     btnSendToReview: "Send to AI Batch Review",
     projFormTitle: "Create / Edit Project",
-    projFormDesc: "Enter a project slug and book title to generate its isolated work folder, GalTransl folder, config.yaml, and empty GPT dictionary, and sync all pipeline tabs.",
+    projFormDesc: "Enter a project slug and book title to generate its isolated work folder, translation folder, config.yaml, and empty glossary, and sync all pipeline tabs.",
     lblProjSeries: "Book Series (optional; groups volumes & shares master glossary)",
     phProjSeries: "Leave blank for standalone",
     optProjSeriesPickNone: "-- Pick existing series --",
@@ -6573,11 +6719,11 @@ const I18N = {
     msgOcrAuditSummary: (total, failed, warn, cats) =>
       `${total} pages | ${failed} failed | ${warn} warn (repetition: ${cats.repetition || 0}, missing: ${cats.missing_ocr || 0}, duplicate: ${cats.duplicate_ocr || 0})`,
     msgOcrAuditFailed: (msg) => `OCR audit failed: ${msg}`,
-    gtPrepTitle: "Stage 2: Merge Lines & Export GalTransl JSON",
-    gtPrepDesc: "Merges intra-page & cross-page broken sentences with orphan-quote safeguard, splits glued dialogue+narration, and outputs clean source TXT + GalTransl JSONs.",
+    gtPrepTitle: "Stage 2: Merge Lines & Export Translation JSON",
+    gtPrepDesc: "Merges intra-page & cross-page broken sentences with orphan-quote safeguard, splits glued dialogue+narration, and outputs clean source TXT + translation JSONs.",
     lblGtSource: "OCR Input (ocr_pages.json / raw .txt / folder)",
     lblJpTxt: "Clean Source TXT",
-    lblGtJsonDir: "GalTransl JSON Output Dir",
+    lblGtJsonDir: "Translation Input JSON Dir",
     lblManifest: "Manifest Path",
     lblMergeLog: "Merge Audit Log Path",
     lblMaxParas: "Max Paragraphs per File (--max-paras)",
@@ -6590,7 +6736,7 @@ const I18N = {
     chkKeepPgNum: "Keep numeric page-number lines",
     btnRunToGt: "Clean & Build JSONs",
     btnCopyDictPrompt: "Copy Glossary Prompt",
-    gtFilesTitle: "Inspect & Edit (Audit Log / Dict / GalTransl Config)",
+    gtFilesTitle: "Inspect & Edit (Audit Log / Dict / Translation Config)",
     gtFilesDesc: "View merge_audit.log, edit galtransl_config.yaml, browse any workspace directory, or paste your tab-separated GPT dictionary file.",
     btnLoadMergeLog: "Audit Log",
     btnLoadJpClean: "Clean Source TXT",
@@ -6600,14 +6746,14 @@ const I18N = {
     btnBrowseDir: "Browse Dir",
     btnParentDir: "Up",
     btnCurWorkDir: "Current Work",
-    btnCurGtDir: "Current GalTransl",
+    btnCurGtDir: "Current Translation Dir",
     btnWorkspaceRoot: "Root",
     lblCurrentFile: "Active File Path",
     btnSaveAux: "Save Active File",
     btnDownloadFile: "Download File",
-    recTitle: "Stage 3: Reconstruct TXT / EPUB from GalTransl Output",
+    recTitle: "Stage 3: Reconstruct TXT / EPUB from Translation Output",
     recDesc: "Reads translated gt_output JSONs in manifest order, restores illustration anchors & indentation, and warns on untranslated source remnants.",
-    lblGtOutDir: "GalTransl Output Dir (--gt-output-dir)",
+    lblGtOutDir: "Translation Output Dir (--gt-output-dir)",
     lblGtInDirOpt: "Original Input Dir (for bilingual)",
     lblBookTitle: "Book Title (--title, default filename)",
     phBookTitle: "Book title",
@@ -6803,12 +6949,12 @@ const I18N = {
     tabBatchManga: "3. Manga AI Translate & Glossary",
     tabImagesManga: "5. Bubble Proofread Studio",
     mangaDetectTitle: "Manga Bubble Detection & OCR (Standalone Python)",
-    mangaDetectDesc: "Zero ComfyUI runtime required: defaults to Hybrid (RT-DETR bubble boxes + CTD tight text masks + margin filter) and batched VLM OCR, exporting GalTransl JSON for Step 3 AI translation.",
+    mangaDetectDesc: "Zero ComfyUI runtime required: defaults to Hybrid (RT-DETR bubble boxes + CTD tight text masks + margin filter) and batched VLM OCR, exporting translation JSON for Step 3 AI translation.",
     btnMangaProbeCaps: "Probe Capabilities",
     lblMangaInputDir: "Manga Source Images Dir (--input-dir)",
     lblMangaWorkDir: "Manga Work Dir (--work-dir)",
-    lblMangaGtIn: "GalTransl Input Dir (--gt-input-dir)",
-    lblMangaGtOut: "GalTransl Output Dir (--gt-output-dir)",
+    lblMangaGtIn: "Translation Input Dir (--gt-input-dir)",
+    lblMangaGtOut: "Translation Output Dir (--gt-output-dir)",
     lblMangaDetector: "Bubble Detector (--detector)",
     optMangaDetHybrid: "Hybrid (RT-DETR bubbles + CTD tight mask, Recommended)",
     optMangaDetRtdetr: "RT-DETR (ogkalu bubble/text_free detector)",
@@ -6921,6 +7067,13 @@ const I18N = {
     lblMangaVlmModel: "VLM Model Name (--ocr-model)",
     lblMangaVlmApiKey: "VLM API Key (--ocr-api-key)",
     msgMangaVlmSynced: "Synced local API URL and model from AI Translate to VLM OCR.",
+    chkWbLockCrop: "Keep Crop Box Across Pages",
+    btnWbBatchCropCopy: "Apply to All Pages -> New Folder",
+    btnWbBatchCropOverwrite: "Batch Crop All Pages (Overwrite)",
+    confirmWbBatchOverwrite: (cnt, boxStr, dir) => `Overwrite all ${cnt} source image(s) in ${dir} using crop box [${boxStr}]? This cannot be undone (use "-> New Folder" to keep originals).`,
+    confirmWbBatchSwitchDir: (cnt, outDir) => `Batch cropped ${cnt} page(s) to:\n${outDir}\n\nSwitch active images_dir to this cropped folder now?`,
+    msgWbBatchCropping: "Batch cropping all pages...",
+    msgWbBatchCropDone: (cnt, outDir) => `Batch crop complete: ${cnt} page(s) -> ${outDir}`,
   }
 };
 
@@ -10284,18 +10437,26 @@ function selectWbImage(kind, name, path, bbox, itemMeta = null) {
   };
   document.getElementById("wb_insert_page").value = name;
   document.getElementById("wb_crop_out_name").value = suggestCropFilename(name, kind);
-  wbRotateDeg = 0;
-  wbRotatedCanvas = null;
-  const rotBadge = document.getElementById("wbRotBadge");
-  if (rotBadge) rotBadge.textContent = "0°";
-  wbCropBox = [0, 0, 1000, 1000];
-  resetWbCropHistory(wbCropBox);
+  const keepCrop = Boolean(document.getElementById("wb_lock_crop")?.checked);
+  if (!keepCrop) {
+    wbRotateDeg = 0;
+    wbRotatedCanvas = null;
+    const rotBadge = document.getElementById("wbRotBadge");
+    if (rotBadge) rotBadge.textContent = "0°";
+    wbCropBox = [0, 0, 1000, 1000];
+    resetWbCropHistory(wbCropBox);
+  } else {
+    wbRotatedCanvas = null;
+  }
   updateWbContextButtons();
   updateWbGallerySelectionDom();
 
   const img = new Image();
   img.onload = () => {
     wbCropImg = img;
+    if (keepCrop && wbRotateDeg !== 0 && typeof rebuildWbRotatedCanvas === "function") {
+      rebuildWbRotatedCanvas();
+    }
     drawWbCropCanvas();
     updateWbCropMeta();
   };
@@ -10752,6 +10913,59 @@ function renderCroppedDataUrl() {
   const octx = off.getContext("2d");
   octx.drawImage(src, px1, py1, cw, ch, 0, 0, cw, ch);
   return off.toDataURL("image/png");
+}
+
+async function batchApplyWbCrop(overwrite = false) {
+  const imagesDir = (document.getElementById("wb_images_dir")?.value || "").trim();
+  if (!imagesDir) {
+    showToast(t("msgWbSelectFirst"), "error");
+    return;
+  }
+  const bbox = wbCropBox.map(v => Math.round(v));
+  const totalShots = (wbData && Array.isArray(wbData.screenshots)) ? wbData.screenshots.length : 0;
+  if (overwrite) {
+    const ok = confirm(t("confirmWbBatchOverwrite", totalShots || "?", bbox.join(", "), imagesDir));
+    if (!ok) return;
+  }
+  const btnCopy = document.getElementById("btnBatchCropCopy");
+  const btnOver = document.getElementById("btnBatchCropOverwrite");
+  if (btnCopy) btnCopy.disabled = true;
+  if (btnOver) btnOver.disabled = true;
+  showToast(t("msgWbBatchCropping"));
+  try {
+    const res = await apiPost("/api/images/batch_crop", {
+      images_dir: imagesDir,
+      bbox,
+      rotate: wbRotateDeg || 0,
+      overwrite: Boolean(overwrite),
+    });
+    showToast(t("msgWbBatchCropDone", res.count || 0, res.output_dir || imagesDir), "ok");
+    if (overwrite) {
+      wbCropBox = [0, 0, 1000, 1000];
+      wbRotateDeg = 0;
+      wbRotatedCanvas = null;
+      const rotBadge = document.getElementById("wbRotBadge");
+      if (rotBadge) rotBadge.textContent = "0°";
+      resetWbCropHistory(wbCropBox);
+      await refreshImageWorkbench();
+    } else if (res.output_dir) {
+      await refreshState(false);
+      if (confirm(t("confirmWbBatchSwitchDir", res.count || 0, res.output_dir))) {
+        document.getElementById("wb_images_dir").value = res.output_dir;
+        syncImagesDir(res.output_dir, "wb_images_dir");
+        wbCropBox = [0, 0, 1000, 1000];
+        wbRotateDeg = 0;
+        wbRotatedCanvas = null;
+        resetWbCropHistory(wbCropBox);
+        await refreshImageWorkbench();
+      }
+    }
+  } catch (err) {
+    showToast(err.message, "error");
+  } finally {
+    if (btnCopy) btnCopy.disabled = false;
+    if (btnOver) btnOver.disabled = false;
+  }
 }
 
 async function saveCroppedImage(opts = {}) {
@@ -12616,6 +12830,20 @@ class PipelineRequestHandler(BaseHTTPRequestHandler):
                     bbox=body.get("bbox"),
                     cropped_data_url=str(body.get("cropped_data_url") or ""),
                     rotate=int(body.get("rotate") or 0),
+                )
+                self._send_json(res)
+            except Exception as exc:
+                self._send_json({"error": str(exc)}, HTTPStatus.BAD_REQUEST)
+            return
+
+        if parsed.path == "/api/images/batch_crop":
+            try:
+                res = batch_crop_images_dir(
+                    images_dir_raw=str(body.get("images_dir") or ""),
+                    bbox=body.get("bbox"),
+                    rotate=int(body.get("rotate") or 0),
+                    overwrite=bool(body.get("overwrite", False)),
+                    output_dir_raw=str(body.get("output_dir") or ""),
                 )
                 self._send_json(res)
             except Exception as exc:
