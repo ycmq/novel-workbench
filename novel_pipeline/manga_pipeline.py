@@ -142,6 +142,15 @@ def _resolve_openai_chat_url(api_base: str) -> str:
     return f"{base}/v1/chat/completions"
 
 
+def _normalize_thinking(raw: str | None, default: str = "low") -> str:
+    val = str(raw or "").strip().lower()
+    if val == "on":
+        return "low"
+    if val in ("off", "low", "medium", "high", "xhigh", "server"):
+        return val
+    return default
+
+
 def _call_openai_vlm_json(
     api_base: str,
     model: str,
@@ -149,10 +158,12 @@ def _call_openai_vlm_json(
     content_parts: list[dict[str, Any]],
     system_prompt: str = "",
     temperature: float = 0.0,
-    max_tokens: int = 2048,
+    max_tokens: int = 4096,
     timeout: float = 120.0,
+    thinking: str = "low",
 ) -> str:
     url = _resolve_openai_chat_url(api_base)
+    norm_thinking = _normalize_thinking(thinking, default="low")
     messages: list[dict[str, Any]] = []
     if system_prompt:
         messages.append({"role": "system", "content": system_prompt})
@@ -163,21 +174,121 @@ def _call_openai_vlm_json(
         "temperature": float(temperature),
         "max_tokens": int(max_tokens),
     }
+    if norm_thinking == "off":
+        payload["chat_template_kwargs"] = {"enable_thinking": False}
+    elif norm_thinking in ("low", "medium", "high", "xhigh"):
+        payload["reasoning_effort"] = norm_thinking
     headers = {"Content-Type": "application/json"}
     if api_key:
         headers["Authorization"] = f"Bearer {api_key}"
-    req = urllib.request.Request(
-        url,
-        data=json.dumps(payload).encode("utf-8"),
-        headers=headers,
-        method="POST",
-    )
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        data = json.loads(resp.read().decode("utf-8", errors="replace"))
+
+    def _send(body_dict: dict[str, Any]) -> dict[str, Any]:
+        req = urllib.request.Request(
+            url,
+            data=json.dumps(body_dict).encode("utf-8"),
+            headers=headers,
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return json.loads(resp.read().decode("utf-8", errors="replace"))
+
+    data: dict[str, Any] | None = None
+    for _attempt in range(3):
+        try:
+            data = _send(payload)
+            break
+        except urllib.error.HTTPError as exc:
+            err_body = ""
+            try:
+                err_body = exc.read().decode("utf-8", errors="replace")
+            except Exception:
+                pass
+            if exc.code in (400, 422):
+                err_low = err_body.lower()
+                if "chat_template_kwargs" in payload and (
+                    "chat_template_kwargs" in err_low or "enable_thinking" in err_low or "extra_forbidden" in err_low
+                ):
+                    payload.pop("chat_template_kwargs", None)
+                    continue
+                if "reasoning_effort" in payload and (
+                    "reasoning_effort" in err_low or "reasoning" in err_low or "extra_forbidden" in err_low
+                ):
+                    payload.pop("reasoning_effort", None)
+                    continue
+            raise RuntimeError(f"VLM HTTP {exc.code} from {url} (model={model}): {err_body[:300]}") from exc
+    if data is None:
+        return ""
+
     choices = data.get("choices") or []
     if not choices:
         return ""
-    return str(choices[0].get("message", {}).get("content") or "")
+    msg = choices[0].get("message") or {}
+    content = str(msg.get("content") or "")
+    if not content.strip() and msg.get("reasoning_content"):
+        print(
+            f"[MANGA][WARN] VLM (model={model}, thinking={norm_thinking}) returned empty `content` with "
+            f"reasoning_content ({len(str(msg.get('reasoning_content')))} chars). Try increasing max_tokens or lowering thinking.",
+            flush=True,
+        )
+    return content
+
+
+def _parse_vlm_ocr_batch_output(raw: str, expected_count: int) -> list[str]:
+    """Robustly parse VLM batch OCR response (JSON list, wrapped dict, numbered lines, or single plain text)."""
+    out = [""] * expected_count
+    if expected_count <= 0:
+        return out
+    cleaned = re.sub(r"<think>.*?</think>", "", str(raw or ""), flags=re.DOTALL).strip()
+    if not cleaned:
+        return out
+
+    parsed = _extract_json_payload(cleaned)
+    if isinstance(parsed, dict):
+        # Accept {"texts": [...]}, {"bubbles": [...]}, {"ocr": [...]}, {"results": [...]}, or {"1": "...", "2": "..."}
+        list_val = None
+        for key in ("texts", "bubbles", "ocr", "results", "items", "lines"):
+            if isinstance(parsed.get(key), list):
+                list_val = parsed[key]
+                break
+        if list_val is not None:
+            parsed = list_val
+        else:
+            matched_any = False
+            for k, v in parsed.items():
+                m = re.search(r"(\d+)", str(k))
+                if m:
+                    idx = int(m.group(1)) - 1
+                    if 0 <= idx < expected_count:
+                        out[idx] = str(v or "").strip()
+                        matched_any = True
+            if matched_any:
+                return out
+
+    if isinstance(parsed, list):
+        for offset, val in enumerate(parsed[:expected_count]):
+            if isinstance(val, dict):
+                val = val.get("text") or val.get("ocr") or val.get("message") or ""
+            out[offset] = str(val or "").strip()
+        return out
+
+    # Fallback 1: numbered lines like "1. 某日都内――" or "[1] 某日都内――" or "Bubble #1: 某日都内――"
+    numbered_hits = 0
+    for line in cleaned.splitlines():
+        m = re.match(r"^\s*(?:Bubble\s*#?|\[|#)?(\d+)[\].:：)\s]+(.+?)\s*$", line, flags=re.IGNORECASE)
+        if m:
+            idx = int(m.group(1)) - 1
+            if 0 <= idx < expected_count:
+                out[idx] = m.group(2).strip().strip('"\'')
+                numbered_hits += 1
+    if numbered_hits > 0:
+        return out
+
+    # Fallback 2: single bubble plain text response
+    if expected_count == 1:
+        plain = re.sub(r"^```[a-zA-Z]*\s*|\s*```$", "", cleaned).strip().strip('"')
+        if plain:
+            out[0] = plain
+    return out
 
 
 def _call_gemini_vision(
@@ -542,6 +653,7 @@ def ocr_bubbles_on_page(
     max_side: int = 768,
     force_cpu: bool = False,
     timeout: float = 120.0,
+    thinking: str = "low",
 ) -> list[str]:
     """Run OCR on each bubble crop in `bubbles` and return a list of recognized strings."""
     if not bubbles:
@@ -597,13 +709,19 @@ def ocr_bubbles_on_page(
                 api_key=api_key,
                 content_parts=content_parts,
                 timeout=timeout,
+                thinking=thinking,
             )
-        parsed = _extract_json_payload(raw)
-        if isinstance(parsed, list):
-            for offset, val in enumerate(parsed[: len(sub_crops)]):
-                if isinstance(val, dict):
-                    val = val.get("text") or val.get("message") or ""
-                out_texts[start + offset] = str(val or "").strip()
+        batch_texts = _parse_vlm_ocr_batch_output(raw, len(sub_crops))
+        non_empty = sum(1 for t in batch_texts if t)
+        if non_empty == 0:
+            preview = str(raw or "").replace("\n", " ")[:220]
+            print(
+                f"[MANGA][WARN] VLM OCR returned 0/{len(sub_crops)} recognized bubbles "
+                f"(provider={provider}, model={model}). Raw preview: {preview!r}",
+                flush=True,
+            )
+        for offset, val in enumerate(batch_texts):
+            out_texts[start + offset] = val
     return out_texts
 
 
@@ -914,6 +1032,7 @@ def quick_ocr_page(
     gemini_api_key: str = "",
     gemini_api_base: str = "",
     force_cpu: bool = False,
+    thinking: str = "low",
 ) -> dict[str, Any]:
     """Re-run OCR on one specific bubble (bubble_id > 0) or all bubbles on `page_name`."""
     from PIL import Image
@@ -943,6 +1062,7 @@ def quick_ocr_page(
             gemini_api_key=gemini_api_key,
             gemini_api_base=gemini_api_base,
             force_cpu=force_cpu,
+            thinking=thinking,
         )
         for b, txt in zip(targets, texts):
             b["text"] = txt
@@ -1154,6 +1274,7 @@ def run_detect_ocr_batch(args: argparse.Namespace) -> None:
                     max_side=args.max_side,
                     force_cpu=args.force_cpu,
                     timeout=args.timeout,
+                    thinking=getattr(args, "ocr_thinking", "low"),
                 )
             else:
                 texts = [str(d.get("text") or "").strip() for d in ordered]
@@ -1186,8 +1307,10 @@ def run_detect_ocr_batch(args: argparse.Namespace) -> None:
         }
         save_manga_checkpoint(cp_path, cp)
         processed += 1
+        nonempty_ocr = sum(1 for b in bubbles if str(b.get("text") or "").strip())
         print(
-            f"[OK {idx}/{len(img_files)}] {pname}: {len(bubbles)} bubbles via {used_det} ({time.monotonic() - t0:.1f}s)",
+            f"[OK {idx}/{len(img_files)}] {pname}: {len(bubbles)} bubbles (ocr={nonempty_ocr}/{len(bubbles)}) "
+            f"via {used_det}/{args.ocr_engine} ({time.monotonic() - t0:.1f}s)",
             flush=True,
         )
 
@@ -1307,6 +1430,7 @@ def main():
         p.add_argument("--ocr-api-key", default="sk-local")
         p.add_argument("--ocr-gemini-model", default="gemini-3.8-flash")
         p.add_argument("--ocr-gemini-api-base", default="")
+        p.add_argument("--ocr-thinking", default="low", choices=["off", "low", "medium", "high", "xhigh", "server"])
         p.add_argument("--batch-size", type=int, default=16)
         p.add_argument("--max-side", type=int, default=768)
         p.add_argument("--timeout", type=float, default=120.0)

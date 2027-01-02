@@ -339,6 +339,24 @@ class MangaPipelineTests(unittest.TestCase):
         self.assertEqual(len(dets), 1)
         self.assertEqual(mask, "FAKE_MASK_PIL")
 
+    def test_parse_vlm_ocr_batch_output_handles_all_formats(self):
+        self.assertEqual(
+            manga_pipeline._parse_vlm_ocr_batch_output('["某日都内――", "こんにちは"]', 2),
+            ["某日都内――", "こんにちは"],
+        )
+        self.assertEqual(
+            manga_pipeline._parse_vlm_ocr_batch_output('<think>hmm</think>{"bubbles": ["某日都内――"]}', 1),
+            ["某日都内――"],
+        )
+        self.assertEqual(
+            manga_pipeline._parse_vlm_ocr_batch_output("1. 某日都内――\n2. ありがとう", 2),
+            ["某日都内――", "ありがとう"],
+        )
+        self.assertEqual(
+            manga_pipeline._parse_vlm_ocr_batch_output("某日都内――", 1),
+            ["某日都内――"],
+        )
+
 
 class MangaTranslationModeTests(unittest.TestCase):
     def test_normalize_content_mode_and_instruction(self):

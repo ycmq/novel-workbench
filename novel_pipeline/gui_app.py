@@ -181,6 +181,7 @@ ALLOWED_SETTING_KEYS = {
     "manga_export_quality",
     "manga_export_max_dim",
     "manga_force_cpu",
+    "manga_vlm_thinking",
 }
 
 
@@ -2610,7 +2611,10 @@ def build_command_for_action(action: str, params: dict) -> tuple[list[str], Path
                 "--limit", str(max(0, int(params.get("limit") or 0))),
             ])
             if ocr_eng == "vlm_batch" or det == "vlm":
-                cmd.extend(["--ocr-provider", provider])
+                ocr_think = str(params.get("ocr_thinking") or "low").strip().lower()
+                if ocr_think not in ("off", "low", "medium", "high", "xhigh", "server"):
+                    ocr_think = "low"
+                cmd.extend(["--ocr-provider", provider, "--ocr-thinking", ocr_think])
                 if provider == "gemini":
                     cmd.extend([
                         "--ocr-gemini-model",
@@ -5365,6 +5369,16 @@ HTML_PAGE = r"""<!DOCTYPE html>
             <label data-i18n="lblMangaVlmApiKey">VLM API Key (--ocr-api-key)</label>
             <input type="text" id="manga_vlm_api_key" value="sk-local" oninput="onMangaVlmFieldChange()"/>
           </div>
+          <div class="field">
+            <label data-i18n="lblMangaVlmThinking">VLM 思考强度 (--ocr-thinking，Glimmer 等思考模型请选 low)</label>
+            <select id="manga_vlm_thinking" onchange="onMangaVlmFieldChange()">
+              <option value="low" selected data-i18n="optMangaThinkLow">低强度思考 (low，兼容 Glimmer / 思考型 VLM，推荐)</option>
+              <option value="off" data-i18n="optMangaThinkOff">关闭思考 (off，仅限支持无思考模型)</option>
+              <option value="medium" data-i18n="optMangaThinkMed">中等思考 (medium)</option>
+              <option value="high" data-i18n="optMangaThinkHigh">深度思考 (high)</option>
+              <option value="server" data-i18n="optMangaThinkServer">跟随服务端默认 (server)</option>
+            </select>
+          </div>
         </div>
       </div>
       <div class="muted" id="mangaOcrEngineHint" style="margin-top:8px;"></div>
@@ -6440,6 +6454,12 @@ const I18N = {
     lblMangaVlmApiBase: "VLM API Base URL (--ocr-api-base)",
     lblMangaVlmModel: "VLM 模型名 (--ocr-model)",
     lblMangaVlmApiKey: "VLM API Key (--ocr-api-key)",
+    lblMangaVlmThinking: "VLM 思考强度 (--ocr-thinking，Glimmer 等思考模型请选 low)",
+    optMangaThinkLow: "低强度思考 (low，兼容 Glimmer / 思考型 VLM，推荐)",
+    optMangaThinkOff: "关闭思考 (off，仅限支持无思考模型)",
+    optMangaThinkMed: "中等思考 (medium)",
+    optMangaThinkHigh: "深度思考 (high)",
+    optMangaThinkServer: "跟随服务端默认 (server)",
     msgMangaVlmSynced: "已从翻译页同步本地 API 地址与模型到 VLM OCR。",
     chkWbLockCrop: "切页保持裁切框",
     btnWbBatchCropCopy: "批量应用到全部页 → 新目录",
@@ -7066,6 +7086,12 @@ const I18N = {
     lblMangaVlmApiBase: "VLM API Base URL (--ocr-api-base)",
     lblMangaVlmModel: "VLM Model Name (--ocr-model)",
     lblMangaVlmApiKey: "VLM API Key (--ocr-api-key)",
+    lblMangaVlmThinking: "VLM Thinking Level (--ocr-thinking; use low for Glimmer / reasoning VLMs)",
+    optMangaThinkLow: "Low Thinking (low, compatible with Glimmer / reasoning VLMs, Recommended)",
+    optMangaThinkOff: "Disable Thinking (off, only for non-thinking models)",
+    optMangaThinkMed: "Medium Thinking (medium)",
+    optMangaThinkHigh: "High Thinking (high)",
+    optMangaThinkServer: "Server Default (server)",
     msgMangaVlmSynced: "Synced local API URL and model from AI Translate to VLM OCR.",
     chkWbLockCrop: "Keep Crop Box Across Pages",
     btnWbBatchCropCopy: "Apply to All Pages -> New Folder",
@@ -9768,7 +9794,7 @@ const PERSIST_IDS = [
   "manga_conf_thresh", "manga_mask_dilate", "manga_inpaint_backend", "manga_font_path",
   "manga_orientation", "manga_max_font_size", "manga_min_font_size", "manga_stroke_width",
   "manga_auto_contrast", "manga_preserve_color", "manga_export_format", "manga_export_direction",
-  "manga_export_compress", "manga_export_quality", "manga_export_max_dim", "manga_force_cpu",
+  "manga_export_compress", "manga_export_quality", "manga_export_max_dim", "manga_force_cpu", "manga_vlm_thinking",
 ];
 
 function collectGuiSettings() {
@@ -11258,9 +11284,14 @@ function syncMangaVlmFromTranslate() {
     const locBase = (document.getElementById("local_api_base")?.value || "").trim();
     const locModel = (document.getElementById("local_model")?.value || "").trim();
     const locKey = (document.getElementById("local_api_key")?.value || "").trim();
+    const locThink = (document.getElementById("local_thinking")?.value || "").trim();
     if (locBase) document.getElementById("manga_vlm_api_base").value = locBase;
     if (locModel) document.getElementById("manga_vlm_model").value = locModel;
     if (locKey) document.getElementById("manga_vlm_api_key").value = locKey;
+    const mThinkEl = document.getElementById("manga_vlm_thinking");
+    if (mThinkEl && locThink && Array.from(mThinkEl.options).some(o => o.value === locThink)) {
+      mThinkEl.value = locThink;
+    }
   } else {
     if (provEl) provEl.value = "gemini";
     const gemModel = (document.getElementById("batch_model")?.value || "").trim();
@@ -11377,6 +11408,7 @@ function collectMangaPipelineParams() {
     gemini_model: document.getElementById("ocr_gemini_model")?.value || "gemini-3.8-flash",
     gemini_api_base: document.getElementById("ocr_gemini_api_base")?.value || "",
     gemini_api_key: document.getElementById("batch_api_key")?.value || "",
+    ocr_thinking: document.getElementById("manga_vlm_thinking")?.value || "low",
     backend: document.getElementById("manga_inpaint_backend")?.value || "auto",
     font_path: document.getElementById("manga_font_path")?.value || "",
     orientation: document.getElementById("manga_orientation")?.value || "auto",
@@ -12083,6 +12115,7 @@ async function quickOcrMbPage(singleBubbleId = null) {
       gemini_model: params.gemini_model,
       gemini_api_base: params.gemini_api_base,
       gemini_api_key: params.gemini_api_key,
+      ocr_thinking: params.ocr_thinking,
       force_cpu: params.force_cpu,
     });
     pg.bubbles = res.bubbles || pg.bubbles;
@@ -12983,6 +13016,7 @@ class PipelineRequestHandler(BaseHTTPRequestHandler):
                     gemini_api_key=str(body.get("gemini_api_key") or os.environ.get("GEMINI_API_KEY", "")),
                     gemini_api_base=str(body.get("gemini_api_base") or ""),
                     force_cpu=bool(body.get("force_cpu", False)),
+                    thinking=str(body.get("ocr_thinking") or "low"),
                 )
                 self._send_json({"ok": True, **res})
             except Exception as exc:
