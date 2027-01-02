@@ -1,0 +1,16 @@
+# Core runtime dependencies (Novel + Manga basic VLM/PIL mode)
+-r requirements.txt
+
+# Standalone Manga Localization ML Stack:
+#   - RT-DETR bubble/text detector (torch + transformers)
+#   - CTD ONNX tight text mask detector (onnxruntime)
+#   - Native PyTorch TorchScript big-lama.pt inpainting (zero Pillow<10 conflict!)
+#   - OpenCV fallback inpainting
+#   - Offline Japanese manga-ocr (optional)
+numpy>=2.0.0
+torch>=2.6.0
+transformers>=4.44.0
+onnxruntime>=1.19.0
+opencv-python-headless>=4.10.0
+huggingface-hub>=0.24.0
+manga-ocr>=0.1.11

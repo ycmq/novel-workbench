@@ -181,12 +181,17 @@ def probe_manga_capabilities() -> dict[str, Any]:
         alt_lama = models_dir / "lama_fp32.onnx"
         if alt_lama.is_file():
             lama_onnx = alt_lama
+    lama_pt = _find_cached_big_lama_pt(models_dir)
 
     can_rtdetr = has_torch and has_transformers and has_pil and has_numpy
     can_ctd = has_ort and has_pil and has_numpy
     can_ysg = has_ort and has_pil and has_numpy and bool(ysg_files)
     can_hybrid = can_rtdetr and can_ctd
-    can_lama = (has_simple_lama and has_pil) or (has_ort and has_numpy and has_pil and lama_onnx.is_file())
+    can_lama = (
+        (has_simple_lama and has_pil)
+        or (has_torch and has_numpy and has_pil)
+        or (has_ort and has_numpy and has_pil and lama_onnx.is_file())
+    )
 
     if can_hybrid:
         rec_detector = "hybrid"
@@ -223,6 +228,7 @@ def probe_manga_capabilities() -> dict[str, Any]:
             "rtdetr_local": str(rtdetr_dir) if (rtdetr_dir / "config.json").is_file() else "",
             "ysg_onnx": str(ysg_files[0]) if ysg_files else "",
             "lama_onnx": str(lama_onnx) if lama_onnx.is_file() else "",
+            "lama_pt": str(lama_pt) if lama_pt is not None else "",
         },
         "detectors": {
             "hybrid": can_hybrid,
@@ -422,6 +428,88 @@ def inpaint_bubble_fill_pil(
     return base
 
 
+BIG_LAMA_PT_URL = (
+    "https://github.com/enesmsahin/simple-lama-inpainting/releases/download/v0.1.0/big-lama.pt"
+)
+_TORCH_LAMA_MODEL: Any = None
+_TORCH_LAMA_DEVICE: str = ""
+
+
+def _find_cached_big_lama_pt(models_dir: Path | None = None) -> Path | None:
+    mdir = models_dir or resolve_manga_models_dir()
+    candidates = [
+        mdir / "lama" / "big-lama.pt",
+        mdir / "big-lama.pt",
+        Path.home() / ".cache" / "torch" / "hub" / "checkpoints" / "big-lama.pt",
+    ]
+    for p in candidates:
+        if p.is_file() and p.stat().st_size > 1_000_000:
+            return p
+    return None
+
+
+def _ensure_big_lama_pt() -> Path:
+    cached = _find_cached_big_lama_pt()
+    if cached is not None:
+        return cached
+    target = resolve_manga_models_dir() / "lama" / "big-lama.pt"
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp = target.with_suffix(".pt.tmp")
+    import urllib.request
+
+    print(f"[MANGA] Downloading LaMa TorchScript weights to {target} ...", flush=True)
+    req = urllib.request.Request(BIG_LAMA_PT_URL, headers={"User-Agent": "novel-workbench/1.0"})
+    with urllib.request.urlopen(req, timeout=300) as resp, open(tmp, "wb") as out_f:
+        while True:
+            chunk = resp.read(1024 * 1024)
+            if not chunk:
+                break
+            out_f.write(chunk)
+    os.replace(tmp, target)
+    return target
+
+
+def _run_torch_big_lama(rgb: Any, eff_mask: Any, force_cpu: bool = False) -> Any:
+    """Run native PyTorch TorchScript big-lama.pt without needing simple-lama-inpainting's Pillow<10 pin."""
+    global _TORCH_LAMA_MODEL, _TORCH_LAMA_DEVICE
+    import numpy as np
+    import torch
+    import torch.nn.functional as F
+    from PIL import Image
+
+    dev_str = "cpu" if force_cpu or not torch.cuda.is_available() else "cuda"
+    with _LAMA_CACHE_LOCK:
+        if _TORCH_LAMA_MODEL is None or _TORCH_LAMA_DEVICE != dev_str:
+            pt_path = _ensure_big_lama_pt()
+            model = torch.jit.load(str(pt_path), map_location=dev_str)
+            model.eval()
+            model.to(dev_str)
+            _TORCH_LAMA_MODEL = model
+            _TORCH_LAMA_DEVICE = dev_str
+        model = _TORCH_LAMA_MODEL
+
+    img_np = np.asarray(rgb, dtype=np.float32) / 255.0
+    mask_np = (np.asarray(eff_mask, dtype=np.uint8) > 127).astype(np.float32)
+    h, w = mask_np.shape
+    pad_h = (8 - (h % 8)) % 8
+    pad_w = (8 - (w % 8)) % 8
+
+    img_t = torch.from_numpy(img_np).permute(2, 0, 1).unsqueeze(0)
+    mask_t = torch.from_numpy(mask_np).unsqueeze(0).unsqueeze(0)
+    if pad_h or pad_w:
+        pad_mode = "reflect" if (h > pad_h and w > pad_w) else "replicate"
+        img_t = F.pad(img_t, (0, pad_w, 0, pad_h), mode=pad_mode)
+        mask_t = F.pad(mask_t, (0, pad_w, 0, pad_h), mode=pad_mode)
+
+    with torch.inference_mode():
+        out_t = model(img_t.to(dev_str), mask_t.to(dev_str))
+    out_t = out_t[0, :, :h, :w].detach().cpu()
+    if float(out_t.max()) <= 1.5:
+        out_t = out_t * 255.0
+    out_np = out_t.clamp(0.0, 255.0).permute(1, 2, 0).numpy().astype(np.uint8)
+    return Image.fromarray(out_np, mode="RGB")
+
+
 def _get_simple_lama(force_cpu: bool = False) -> Any:
     global _LAMA_MODEL
     with _LAMA_CACHE_LOCK:
@@ -476,11 +564,19 @@ def inpaint_image(
                     return out.convert("RGB"), "lama"
                 except Exception as exc:
                     last_err = exc
-                    if req == "lama":
+                    if req == "lama" and not (_has_module("torch") and _has_module("numpy")):
                         raise RuntimeError(f"LaMa inpainting failed: {exc}") from exc
+            if _has_module("torch") and _has_module("numpy"):
+                try:
+                    out = _run_torch_big_lama(rgb, eff_mask, force_cpu=force_cpu)
+                    return out, "lama"
+                except Exception as exc:
+                    last_err = exc
+                    if req == "lama":
+                        raise RuntimeError(f"LaMa TorchScript inpainting failed: {exc}") from exc
             elif req == "lama":
                 raise RuntimeError(
-                    "simple-lama-inpainting is not installed. Install via: pip install simple-lama-inpainting"
+                    "LaMa requires PyTorch + NumPy (pip install -r requirements-manga.txt) or simple-lama-inpainting."
                 )
         elif cand == "opencv":
             if _has_module("cv2") and _has_module("numpy"):

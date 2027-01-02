@@ -595,6 +595,14 @@ def check_cdp_status(
         with opener.open(req, timeout=timeout) as resp:
             version_data = json.loads(resp.read().decode("utf-8", errors="replace"))
     except Exception as exc:
+        state_entry = _load_browser_state(state_file).get(str(port)) if is_local else None
+        wsl_win_unreachable = bool(
+            is_local
+            and local_pids
+            and is_wsl()
+            and isinstance(state_entry, dict)
+            and state_entry.get("is_windows_exe")
+        )
         return {
             "ok": False,
             "cdp_url": base_url,
@@ -606,6 +614,7 @@ def check_cdp_status(
             "reader_tab_count": 0,
             "bookwalker_tab_count": 0,
             "local_pids": local_pids,
+            "wsl_windows_browser_unreachable": wsl_win_unreachable,
             "error": str(exc),
         }
 
@@ -1509,6 +1518,7 @@ def build_debug_browser_command(
     headless_mode: str = "headed",
     window_size: str = "1600,1200",
     xvfb_bin: str = "",
+    is_windows_exe: bool = False,
 ) -> list[str]:
     """Build safe subprocess argv list for launching a Chromium-family debug browser."""
     mode = (headless_mode or "headed").strip().lower()
@@ -1519,6 +1529,14 @@ def build_debug_browser_command(
         "--no-first-run",
         "--no-default-browser-check",
     ]
+    if (
+        mode == "headed"
+        and sys.platform == "linux"
+        and not is_windows_exe
+        and os.environ.get("WAYLAND_DISPLAY")
+        and not os.environ.get("DISPLAY")
+    ):
+        cmd.append("--ozone-platform-hint=auto")
     if mode in ("headless", "xvfb"):
         w, h = parse_window_size(window_size)
         cmd.append(f"--window-size={w},{h}")
@@ -1607,6 +1625,7 @@ def launch_debug_browser(
         target_url=clean_url,
         headless_mode=resolved_mode,
         window_size=window_size,
+        is_windows_exe=is_win_exe,
     )
 
     popen_kwargs: dict[str, Any] = {

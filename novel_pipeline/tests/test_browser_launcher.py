@@ -249,6 +249,7 @@ class TestCdpInspectionAndLaunch(unittest.TestCase):
                     cdp_url="http://localhost:9222",
                     target_url="https://bookwalker.jp/",
                     default_profile_dir=tmp_path / ".browser_profile",
+                    state_file=tmp_path / ".browser_state.json",
                     wait_ready_seconds=1.0,
                 )
 
@@ -261,6 +262,42 @@ class TestCdpInspectionAndLaunch(unittest.TestCase):
             self.assertIn("--remote-debugging-port=9222", argv)
             self.assertTrue(any(a.startswith("--user-data-dir=") for a in argv))
             self.assertEqual(argv[-1], "https://bookwalker.jp/")
+
+    def test_wayland_only_wslg_adds_ozone_platform_hint(self):
+        with mock.patch.dict(bl.os.environ, {"WAYLAND_DISPLAY": "wayland-0"}, clear=False):
+            env_without_display = dict(bl.os.environ)
+            env_without_display.pop("DISPLAY", None)
+            with mock.patch.dict(bl.os.environ, env_without_display, clear=True), \
+                 mock.patch.object(bl.sys, "platform", "linux"):
+                cmd_linux = bl.build_debug_browser_command(
+                    "/usr/bin/chrome", 9222, "/tmp/prof", headless_mode="headed", is_windows_exe=False
+                )
+                self.assertIn("--ozone-platform-hint=auto", cmd_linux)
+                cmd_win = bl.build_debug_browser_command(
+                    "/mnt/c/brave.exe", 9222, r"C:\prof", headless_mode="headed", is_windows_exe=True
+                )
+                self.assertNotIn("--ozone-platform-hint=auto", cmd_win)
+
+    def test_check_cdp_status_flags_wsl_windows_browser_unreachable(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            sf = Path(tmp) / ".browser_state.json"
+            bl._record_browser_launch(
+                port=9222,
+                pid=99999,
+                cdp_url="http://localhost:9222",
+                browser_path="/mnt/c/Program Files/BraveSoftware/Brave-Browser/Application/brave.exe",
+                profile_dir=r"C:\Users\u\AppData\Local\BookWalkerCDPProfile",
+                is_windows_exe=True,
+                state_file=sf,
+            )
+            fake_opener = mock.MagicMock()
+            fake_opener.open.side_effect = OSError("Connection refused")
+            with mock.patch.object(bl, "_no_proxy_opener", return_value=fake_opener), \
+                 mock.patch.object(bl, "find_browser_pids_for_port", return_value=[99999]), \
+                 mock.patch.object(bl, "is_wsl", return_value=True):
+                st = bl.check_cdp_status("http://localhost:9222", state_file=sf)
+            self.assertFalse(st["ok"])
+            self.assertTrue(st["wsl_windows_browser_unreachable"])
 
     def test_launch_debug_browser_rejects_remote_host(self):
         offline = {"ok": False, "cdp_url": "http://192.168.1.9:9222", "tabs": [], "error": "refused"}

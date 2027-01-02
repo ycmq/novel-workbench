@@ -5803,6 +5803,7 @@ const I18N = {
     cdpStatusReady: (url, tabs, readers) => `CDP 已就绪 (${url}) · 共 ${tabs} 个标签页` + (readers > 0 ? `（检测到 ${readers} 个阅读器）` : ""),
     cdpStatusOffline: (url) => `CDP 未连接 (${url}) — 可点击「打开采集浏览器」一键启动`,
     cdpStatusLocalWarn: (pids) => `检测到残留的 WSL/本地浏览器进程 (PID: ${pids.join(", ")})，可点击「关闭采集浏览器」清理`,
+    cdpStatusWslWinWarn: (pids, url) => `已启动 Windows 浏览器进程 (PID: ${pids.join(", ")})，但 WSL2 无法访问 ${url}。建议切换「采集浏览器」为「Auto Detect / Playwright Chromium (Linux)」走 WSLg 直连，或在 Windows .wslconfig 开启 networkingMode=mirrored（先点「关闭采集浏览器」清理）。`,
     cdpBadgeReader: "阅读器",
     cdpBadgeStore: "BookWalker",
     cdpBadgeSelected: "已选",
@@ -6411,6 +6412,7 @@ const I18N = {
     cdpStatusReady: (url, tabs, readers) => `CDP Ready (${url}) · ${tabs} tab(s)` + (readers > 0 ? ` (${readers} reader detected)` : ""),
     cdpStatusOffline: (url) => `CDP Offline (${url}) — Click "Open Capture Browser" to launch`,
     cdpStatusLocalWarn: (pids) => `Residual WSL/local browser process(es) detected (PIDs: ${pids.join(", ")}) — click "Close Capture Browser" to clean up`,
+    cdpStatusWslWinWarn: (pids, url) => `Windows browser process(es) running (PIDs: ${pids.join(", ")}), but WSL2 cannot reach ${url}. Tip: switch Capture Browser to "Auto Detect / Playwright Chromium" for direct WSLg local CDP, or enable networkingMode=mirrored in Windows .wslconfig (click "Close Capture Browser" first).`,
     cdpBadgeReader: "Reader",
     cdpBadgeStore: "BookWalker",
     cdpBadgeSelected: "Selected",
@@ -8243,7 +8245,10 @@ function renderCdpStatus(status) {
     dot.className = "cdp-dot warn";
     const localPids = Array.isArray(status.local_pids) ? status.local_pids : [];
     if (localPids.length > 0) {
-      textEl.textContent = t("cdpStatusLocalWarn", localPids);
+      const targetUrl = status.cdp_url || document.getElementById("cap_cdp_url")?.value || "http://localhost:9222";
+      textEl.textContent = status.wsl_windows_browser_unreachable
+        ? t("cdpStatusWslWinWarn", localPids, targetUrl)
+        : t("cdpStatusLocalWarn", localPids);
     } else {
       textEl.textContent = t("cdpStatusOffline", status.cdp_url || document.getElementById("cap_cdp_url")?.value || "http://localhost:9222");
     }
