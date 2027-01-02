@@ -189,6 +189,45 @@ class MangaPipelineTests(unittest.TestCase):
             self.assertEqual(out_path.name, "page_01_mask.png")
             self.assertTrue(out_path.read_bytes().startswith(b"\x89PNG\r\n\x1a\n"))
 
+    @unittest.skipUnless(HAS_PIL, "Requires Pillow")
+    def test_save_page_mask_data_url_preserves_black_background_on_opaque_rgba(self):
+        import io as _io
+
+        with tempfile.TemporaryDirectory() as tmp:
+            work_dir = Path(tmp)
+            # Simulate HTML5 canvas.toDataURL('image/png'): opaque black RGBA with a small white stroke
+            im = PILImage.new("RGBA", (64, 64), (0, 0, 0, 255))
+            for x in range(10, 20):
+                for y in range(10, 20):
+                    im.putpixel((x, y), (255, 255, 255, 255))
+            buf = _io.BytesIO()
+            im.save(buf, format="PNG")
+            data_url = "data:image/png;base64," + base64.b64encode(buf.getvalue()).decode("ascii")
+
+            out_path = manga_pipeline.save_page_mask_data_url(
+                work_dir / "manga_masks" / "038_mask.png", data_url, expected_size=(64, 64)
+            )
+            with PILImage.open(out_path) as saved:
+                self.assertEqual(saved.mode, "L")
+                self.assertEqual(saved.getpixel((0, 0)), 0)      # background MUST stay black (0)
+                self.assertEqual(saved.getpixel((15, 15)), 255)  # painted stroke MUST stay white (255)
+                self.assertEqual(saved.getpixel((60, 60)), 0)    # unmasked corner MUST stay black (0)
+
+            # Also verify transparent RGBA canvas with white stroke
+            im_tr = PILImage.new("RGBA", (64, 64), (0, 0, 0, 0))
+            for x in range(25, 35):
+                for y in range(25, 35):
+                    im_tr.putpixel((x, y), (255, 255, 255, 255))
+            buf2 = _io.BytesIO()
+            im_tr.save(buf2, format="PNG")
+            data_url2 = "data:image/png;base64," + base64.b64encode(buf2.getvalue()).decode("ascii")
+            out_path2 = manga_pipeline.save_page_mask_data_url(
+                work_dir / "manga_masks" / "039_mask.png", data_url2, expected_size=(64, 64)
+            )
+            with PILImage.open(out_path2) as saved2:
+                self.assertEqual(saved2.getpixel((0, 0)), 0)
+                self.assertEqual(saved2.getpixel((30, 30)), 255)
+
     def test_quick_translate_page_respects_lock_and_targets_bubble(self):
         with tempfile.TemporaryDirectory() as tmp:
             work_dir = Path(tmp)
@@ -542,6 +581,30 @@ class MangaGuiIntegrationTests(unittest.TestCase):
                 self.assertEqual(listed["total_bubbles"], 1)
                 self.assertEqual(listed["translated_bubbles"], 1)
                 self.assertTrue(listed["pages"][0]["mask_path"].endswith("001_mask.png"))
+
+                # Verify auto-import from gt_output fills empty unlocked bubble without overwriting locked one
+                gt_out = root / "translation" / "output"
+                gt_out.mkdir(parents=True, exist_ok=True)
+                gui_app.update_manga_page_data({
+                    "work_dir": str(work_dir),
+                    "page": "001.png",
+                    "bubbles": [
+                        {"id": 1, "box": [5, 5, 50, 50], "text": "あ", "translated_text": "锁定保留", "locked": True},
+                        {"id": 2, "box": [10, 55, 50, 90], "text": "い", "translated_text": "", "locked": False},
+                    ],
+                })
+                (gt_out / "manga_001.json").write_text(
+                    json.dumps([
+                        {"message": "不应覆盖", "manga_meta": {"page": "001.png", "bubble_id": 1}},
+                        {"message": "自动导入译文", "manga_meta": {"page": "001.png", "bubble_id": 2}},
+                    ], ensure_ascii=False),
+                    encoding="utf-8",
+                )
+                listed2 = gui_app.list_manga_workbench_pages(str(img_dir), str(work_dir), str(gt_out))
+                self.assertEqual(listed2["auto_imported"], 1)
+                bs = listed2["pages"][0]["bubbles"]
+                self.assertEqual(bs[0]["translated_text"], "锁定保留")
+                self.assertEqual(bs[1]["translated_text"], "自动导入译文")
 
 
 if __name__ == "__main__":

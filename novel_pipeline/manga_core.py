@@ -600,6 +600,11 @@ def get_ctd_session(
         if cached is not None:
             return cached
 
+        if not force_cpu and hasattr(ort, "preload_dlls"):
+            try:
+                ort.preload_dlls()
+            except Exception:
+                pass
         available = ort.get_available_providers()
         if force_cpu:
             providers = ["CPUExecutionProvider"]
@@ -731,6 +736,11 @@ def get_ysg_session(model_path: str = "", force_cpu: bool = False) -> tuple[Any,
         cached = _YSG_SESSION_CACHE.get(cache_key)
         if cached is not None:
             return cached, resolved
+        if not force_cpu and hasattr(ort, "preload_dlls"):
+            try:
+                ort.preload_dlls()
+            except Exception:
+                pass
         available = ort.get_available_providers()
         providers = (
             ["CPUExecutionProvider"]

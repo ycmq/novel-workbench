@@ -2008,13 +2008,79 @@ def _file_mtime_ms(p: Path) -> int:
         return 0
 
 
-def list_manga_workbench_pages(images_dir_raw: str, work_dir_raw: str) -> dict:
-    """List source manga pages merged with manga_pages.json annotations and rendered layer paths."""
+def _derive_default_gt_output_dir(work_dir: Path) -> Path | None:
+    """Derive matching translation/output directory from a project work_dir (e.g. work_test -> translation_test/output)."""
+    name = work_dir.name
+    parent = work_dir.parent
+    if name == "work":
+        cand_gt = parent / "translation"
+    elif name.startswith("work_"):
+        cand_gt = parent / ("translation_" + name[5:])
+    elif re.match(r"^work\d+$", name):
+        cand_gt = parent / ("translation" + name[4:])
+    else:
+        cand_gt = work_dir / "translation"
+    if cand_gt.is_dir():
+        _, out_sub = resolve_translation_io_dirs(cand_gt)
+        if out_sub.is_dir():
+            return out_sub
+    return None
+
+
+def list_manga_workbench_pages(
+    images_dir_raw: str,
+    work_dir_raw: str,
+    gt_output_dir_raw: str = "",
+) -> dict:
+    """List source manga pages merged with manga_pages.json annotations and rendered layer paths.
+
+    Automatically imports completed translations from gt_output_dir/manga_*.json when newer than
+    manga_pages.json (or filling empty unlocked bubbles) so translations show up immediately.
+    """
     img_dir = resolve_safe_path(images_dir_raw or "../output")
     work_dir = resolve_safe_path(work_dir_raw or "work")
     cp_path = manga_pipeline.checkpoint_path_for(work_dir)
     store = manga_pipeline.load_manga_checkpoint(cp_path)
     stored_pages = store.get("pages", {}) if isinstance(store, dict) else {}
+
+    auto_imported = 0
+    gt_out_dir: Path | None = None
+    if str(gt_output_dir_raw or "").strip():
+        try:
+            cand = resolve_safe_path(str(gt_output_dir_raw).strip())
+            if cand.is_dir():
+                gt_out_dir = cand
+        except Exception:
+            gt_out_dir = None
+    if gt_out_dir is None:
+        gt_out_dir = _derive_default_gt_output_dir(work_dir)
+
+    if gt_out_dir is not None and stored_pages:
+        try:
+            manga_jsons = [
+                p for p in gt_out_dir.iterdir()
+                if p.is_file() and p.suffix.lower() == ".json"
+            ]
+            if manga_jsons:
+                cp_mtime = cp_path.stat().st_mtime if cp_path.is_file() else 0.0
+                newest_out = max((p.stat().st_mtime for p in manga_jsons), default=0.0)
+                has_empty_unlocked = any(
+                    isinstance(b, dict) and not b.get("locked") and not str(b.get("translated_text") or "").strip()
+                    for pg in stored_pages.values()
+                    if isinstance(pg, dict)
+                    for b in (pg.get("bubbles") or [])
+                )
+                if newest_out > cp_mtime + 0.01 or has_empty_unlocked:
+                    imp = manga_pipeline.import_translations_from_galtransl(
+                        store,
+                        gt_out_dir,
+                        only_fill_empty=not (newest_out > cp_mtime + 0.01),
+                    )
+                    if imp.get("updated_bubbles", 0) > 0:
+                        manga_pipeline.save_manga_checkpoint(cp_path, store)
+                        auto_imported = int(imp["updated_bubbles"])
+        except Exception:
+            pass
 
     src_images = manga_pipeline.list_source_manga_images(img_dir) if img_dir.is_dir() else []
     page_names = [p.name for p in src_images]
@@ -2075,6 +2141,7 @@ def list_manga_workbench_pages(images_dir_raw: str, work_dir_raw: str) -> dict:
         "total_pages": len(pages_out),
         "total_bubbles": total_bubbles,
         "translated_bubbles": translated_bubbles,
+        "auto_imported": auto_imported,
         "pages": pages_out,
         "fonts": manga_core.discover_cjk_fonts(),
     }
@@ -6442,6 +6509,7 @@ const I18N = {
     mbRenderedOk: (cnt) => `嵌字渲染完成 (${cnt} 个气泡)`,
     mbOcrDone: (cnt) => `OCR 完成 (更新 ${cnt} 个气泡)`,
     mbTransDone: (cnt) => `快译完成 (更新 ${cnt} 个气泡)`,
+    mbAutoImported: (cnt) => `已自动从译文目录同步 ${cnt} 条气泡译文`,
     mbMaskCleared: "已清空本页手绘掩码。",
     optMangaFontAuto: "自动选用系统 CJK 字体",
     mangaOcrHintFmt: (prov, model) => `当前 VLM OCR：${prov} · ${model}`,
@@ -7074,6 +7142,7 @@ const I18N = {
     mbRenderedOk: (cnt) => `Typeset rendered (${cnt} bubbles)`,
     mbOcrDone: (cnt) => `OCR finished (${cnt} bubble(s) updated)`,
     mbTransDone: (cnt) => `Quick translate finished (${cnt} bubble(s) updated)`,
+    mbAutoImported: (cnt) => `Auto-imported ${cnt} translated bubble(s) from translation output`,
     mbMaskCleared: "Cleared manual brush mask.",
     optMangaFontAuto: "Auto-select system CJK font",
     mangaOcrHintFmt: (prov, model) => `Active VLM OCR: ${prov} · ${model}`,
@@ -11448,11 +11517,15 @@ async function refreshMangaStudio() {
   wireMbCanvasEvents();
   const imgDir = (document.getElementById("wb_images_dir")?.value || document.getElementById("manga_input_dir")?.value || "../output").trim();
   const workDir = (document.getElementById("wb_work_dir")?.value || document.getElementById("manga_work_dir")?.value || "work").trim();
+  const gtOutDir = (document.getElementById("manga_gt_out")?.value || document.getElementById("batch_gt_out")?.value || "").trim();
   const prevPageName = _mbCurrentPage()?.page || "";
   try {
     const data = await apiGet(
-      `/api/manga/pages?images_dir=${encodeURIComponent(imgDir)}&work_dir=${encodeURIComponent(workDir)}`
+      `/api/manga/pages?images_dir=${encodeURIComponent(imgDir)}&work_dir=${encodeURIComponent(workDir)}&gt_output_dir=${encodeURIComponent(gtOutDir)}`
     );
+    if (data.auto_imported > 0) {
+      showToast(t("mbAutoImported", data.auto_imported), "ok");
+    }
     mbPages = Array.isArray(data.pages) ? data.pages : [];
     if (Array.isArray(data.fonts) && data.fonts.length) populateMangaFontSelect(data.fonts);
     const statsEl = document.getElementById("mbPagesStats");
@@ -12414,6 +12487,7 @@ class PipelineRequestHandler(BaseHTTPRequestHandler):
                 data = list_manga_workbench_pages(
                     qs.get("images_dir", ["../output"])[0],
                     qs.get("work_dir", ["work"])[0],
+                    qs.get("gt_output_dir", [""])[0],
                 )
                 self._send_json(data)
             except Exception as exc:

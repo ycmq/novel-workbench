@@ -772,6 +772,7 @@ def export_bubbles_to_galtransl(
 def import_translations_from_galtransl(
     checkpoint: dict[str, Any],
     gt_output_dir: Path,
+    only_fill_empty: bool = False,
 ) -> dict[str, Any]:
     """Merge translated bubbles from gt_output/manga_*.json back into checkpoint (respecting locked bubbles)."""
     if not gt_output_dir.is_dir():
@@ -824,6 +825,8 @@ def import_translations_from_galtransl(
             if target.get("locked"):
                 skipped_locked += 1
                 continue
+            if only_fill_empty and str(target.get("translated_text") or "").strip():
+                continue
             if trans:
                 target["translated_text"] = trans
                 updated_bubbles += 1
@@ -861,11 +864,15 @@ def save_page_mask_data_url(mask_path: Path, mask_data_url: str, expected_size: 
 
     with Image.open(io.BytesIO(raw_bytes)) as im:
         if im.mode in ("RGBA", "LA"):
-            # Painted strokes on a transparent canvas carry opacity in alpha channel
             alpha = im.getchannel("A")
             gray = im.convert("L")
-            # Treat any bright or opaque pixel as mask=255
-            mask_l = ImageChops.lighter(alpha, gray)
+            a_min, _ = alpha.getextrema()
+            if a_min < 255:
+                # Transparent canvas export: mask pixels must be opaque (and visible)
+                mask_l = ImageChops.multiply(gray, alpha)
+            else:
+                # Opaque black-background white-foreground canvas export: luminance is the mask
+                mask_l = gray
         else:
             mask_l = im.convert("L")
         if expected_size is not None and mask_l.size != expected_size:
