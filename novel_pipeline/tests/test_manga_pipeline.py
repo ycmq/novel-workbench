@@ -115,6 +115,14 @@ class MangaCoreTests(unittest.TestCase):
         ]
         mask = manga_core.generate_box_mask_pil(im.size[0], im.size[1], [b["box"] for b in bubbles], dilate=4)
         self.assertEqual(mask.size, (400, 600))
+        # Verify clip_mask_to_boxes_pil strips all mask pixels outside detected bboxes
+        full_white = PILImage.new("L", (400, 600), 255)
+        clipped = manga_core.clip_mask_to_boxes_pil(full_white, [b["box"] for b in bubbles])
+        self.assertEqual(clipped.getpixel((10, 10)), 0)     # outside bbox -> strictly 0
+        self.assertEqual(clipped.getpixel((390, 590)), 0)   # outside bbox -> strictly 0
+        self.assertEqual(clipped.getpixel((140, 150)), 255) # inside bbox -> preserved
+        empty_clipped = manga_core.clip_mask_to_boxes_pil(full_white, [])
+        self.assertIsNone(empty_clipped.getbbox())          # 0 bboxes -> all-black mask
         cleaned, used = manga_core.inpaint_image(im, mask, bubbles, backend="bubble_fill")
         self.assertEqual(used, "bubble_fill")
         self.assertEqual(cleaned.size, (400, 600))

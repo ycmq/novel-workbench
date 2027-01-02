@@ -1005,6 +1005,34 @@ def sample_bubble_text_color(pil_img: Any, box: list[int]) -> str | None:
 
 # ==================== MASKING & INPAINTING ====================
 
+def clip_mask_to_boxes_pil(
+    mask_img: Any,
+    boxes: list[list[int]],
+    pad: int = 0,
+) -> Any:
+    """Strictly restrict a grayscale 'L' mask so every pixel outside `boxes` is 0."""
+    from PIL import Image, ImageChops, ImageDraw
+
+    mask_l = mask_img.convert("L")
+    w, h = mask_l.size
+    if not boxes:
+        return Image.new("L", (w, h), 0)
+
+    gate = Image.new("L", (w, h), 0)
+    draw = ImageDraw.Draw(gate)
+    p = max(0, int(pad))
+    for box in boxes:
+        if not isinstance(box, (list, tuple)) or len(box) < 4:
+            continue
+        x1 = max(0, min(w, int(box[0]) - p))
+        y1 = max(0, min(h, int(box[1]) - p))
+        x2 = max(0, min(w, int(box[2]) + p))
+        y2 = max(0, min(h, int(box[3]) + p))
+        if x2 > x1 and y2 > y1:
+            draw.rectangle([x1, y1, x2, y2], fill=255)
+    return ImageChops.darker(mask_l, gate)
+
+
 def generate_box_mask_pil(
     width: int,
     height: int,

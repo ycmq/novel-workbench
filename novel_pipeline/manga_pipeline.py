@@ -585,7 +585,8 @@ def detect_page(
             conf_thresh=conf_thresh,
             mask_dilate=mask_dilate,
         )
-        return dets, ctd_mask, "hybrid"
+        clipped_mask = manga_core.clip_mask_to_boxes_pil(ctd_mask, [d["box"] for d in dets])
+        return dets, clipped_mask, "hybrid"
 
     if req == "rtdetr":
         dets = detect_page_rtdetr(
@@ -606,7 +607,8 @@ def detect_page(
             mask_dilate=mask_dilate,
             box_padding=min(box_padding, 6),
         )
-        return dets, mask, "ctd"
+        clipped_mask = manga_core.clip_mask_to_boxes_pil(mask, [d["box"] for d in dets])
+        return dets, clipped_mask, "ctd"
 
     if req == "ysgyolo":
         dets = detect_page_ysgyolo(
