@@ -204,9 +204,105 @@ class TestImageWorkbench(unittest.TestCase):
         with self.assertRaises(ValueError):
             gui_app.edit_txt_illustrations("work/book.txt", action="remove", line_no=non_tag_line)
 
+    def test_list_workbench_images_includes_mtime_and_manifest_bbox(self):
+        data = gui_app.list_workbench_images("images", "work", "work/book.txt")
+        self.assertGreater(data["screenshots"][0]["mtime_ms"], 0)
+        self.assertEqual(data["screenshots"][2]["bbox"], [194, 37, 490, 912])
+        self.assertGreater(data["cropped"][0]["mtime_ms"], 0)
+        self.assertGreater(data["txt_placements"][0]["resolved_mtime_ms"], 0)
+
+    def test_render_image_thumbnail_fallback_without_pillow(self):
+        img_path = self.images_dir / "001.png"
+        with mock.patch.object(gui_app, "HAS_PIL", False):
+            raw, mime = gui_app.render_image_thumbnail(img_path, max_width=240)
+        self.assertEqual(raw, PNG_HEADER + b"001")
+        self.assertEqual(mime, "image/png")
+
+    def test_crop_and_save_pillow_rotation_and_validation(self):
+        rotated_calls: list[tuple[int, bool]] = []
+
+        class _FakeCropped:
+            mode = "RGB"
+
+            def save(self, dest, format="PNG"):
+                Path(dest).write_bytes(PNG_HEADER + b"PIL_ROT")
+
+        class _FakeRotated:
+            size = (1500, 1000)
+
+            def crop(self, box):
+                self.box = box
+                return _FakeCropped()
+
+        class _FakeImage:
+            size = (1000, 1500)
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def rotate(self, angle, expand=False):
+                rotated_calls.append((angle, expand))
+                return _FakeRotated()
+
+        fake_pil = mock.MagicMock()
+        fake_pil.open.return_value = _FakeImage()
+
+        with mock.patch.object(gui_app, "HAS_PIL", True), mock.patch.object(
+            gui_app, "PILImage", fake_pil
+        ):
+            res = gui_app.crop_and_save_illustration(
+                source_path_raw="images/002.png",
+                illustrations_dir_raw="work/illustrations",
+                output_name="002_rot.png",
+                bbox=[100, 200, 500, 800],
+                rotate=90,
+            )
+            self.assertEqual(rotated_calls, [(-90, True)])
+            self.assertEqual(res["rotate"], 90)
+            self.assertEqual(res["width"], 600)
+            self.assertEqual(res["height"], 600)
+
+            with self.assertRaises(ValueError):
+                gui_app.crop_and_save_illustration(
+                    source_path_raw="images/002.png",
+                    illustrations_dir_raw="work/illustrations",
+                    output_name="002_badrot.png",
+                    bbox=[0, 0, 1000, 1000],
+                    rotate=45,
+                )
+
+    def test_search_txt_lines_and_move_placement(self):
+        found = gui_app.search_txt_lines("work/book.txt", "正文")
+        self.assertTrue(found["ok"])
+        self.assertEqual(found["total_matches"], 2)
+        self.assertEqual([m["line_no"] for m in found["matches"]], [3, 7])
+
+        with self.assertRaises(ValueError):
+            gui_app.search_txt_lines("work/book.txt", "   ")
+
+        # Move tag from line 1 down to the end of the file (after line 7)
+        moved = gui_app.edit_txt_illustrations(
+            "work/book.txt", action="move", line_no=1, new_line_no=7
+        )
+        self.assertTrue(moved["ok"])
+        self.assertEqual(moved["action"], "move")
+        lines = self.txt_path.read_text(encoding="utf-8").splitlines()
+        self.assertEqual(lines[0], "第一段正文。")
+        self.assertEqual(lines[-1], "【插画：001.png】")
+
     def test_html_contains_image_workbench_and_cropper(self):
         self.assertIn('data-tab="tab-images"', gui_app.HTML_PAGE)
         self.assertIn('id="wbCropCanvas"', gui_app.HTML_PAGE)
+        self.assertIn('id="wbPreviewCanvas"', gui_app.HTML_PAGE)
+        self.assertIn('id="wbLightboxDialog"', gui_app.HTML_PAGE)
+        self.assertIn('id="wbFilterManifest"', gui_app.HTML_PAGE)
+        self.assertIn('id="themeToggleBtn"', gui_app.HTML_PAGE)
+        self.assertIn('id="consoleCard"', gui_app.HTML_PAGE)
+        self.assertIn("/api/image/thumb", gui_app.HTML_PAGE)
+        self.assertIn("/api/images/txt_search", gui_app.HTML_PAGE)
         self.assertIn("/api/images/crop", gui_app.HTML_PAGE)
         self.assertIn("/api/images/txt_action", gui_app.HTML_PAGE)
 

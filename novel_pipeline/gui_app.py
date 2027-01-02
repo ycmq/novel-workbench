@@ -15,7 +15,9 @@ from __future__ import annotations
 
 import argparse
 import base64
+from collections import OrderedDict
 import html
+import io
 import json
 import mimetypes
 import os
@@ -81,6 +83,9 @@ DEFAULT_BROWSER_PROFILE_DIR = PIPELINE_DIR / ".browser_profile"
 MAX_LOG_LINES = 5000
 _PROJECTS_LOCK = threading.Lock()
 _SETTINGS_LOCK = threading.Lock()
+_THUMB_CACHE_LOCK = threading.Lock()
+_THUMB_CACHE: OrderedDict[tuple[str, int, int, int], tuple[bytes, str]] = OrderedDict()
+_THUMB_CACHE_MAX = 256
 
 ALLOWED_SETTING_KEYS = {
     "cap_cdp_url",
@@ -1202,6 +1207,48 @@ def _snippet_around(lines: list[str], start_idx: int, step: int, max_len: int = 
     return ""
 
 
+def render_image_thumbnail(image_path: Path, max_width: int = 320) -> tuple[bytes, str]:
+    """Generate a cached JPEG thumbnail via Pillow, falling back to raw file bytes."""
+    w_clamped = max(64, min(1200, int(max_width or 320)))
+    st = image_path.stat()
+    cache_key = (str(image_path.resolve()), st.st_mtime_ns, st.st_size, w_clamped)
+    with _THUMB_CACHE_LOCK:
+        cached = _THUMB_CACHE.get(cache_key)
+        if cached is not None:
+            _THUMB_CACHE.move_to_end(cache_key)
+            return cached
+
+    if HAS_PIL and PILImage is not None:
+        try:
+            with PILImage.open(image_path) as raw_img:
+                img = raw_img.copy()
+                max_h = int(w_clamped * 1.8)
+                if img.width > w_clamped or img.height > max_h:
+                    resampling = getattr(PILImage, "Resampling", PILImage).LANCZOS
+                    img.thumbnail((w_clamped, max_h), resampling)
+                if img.mode in ("RGBA", "LA") or (img.mode == "P" and "transparency" in img.info):
+                    bg = PILImage.new("RGB", img.size, (15, 23, 42))
+                    rgba = img.convert("RGBA")
+                    bg.paste(rgba, mask=rgba.split()[-1])
+                    img = bg
+                elif img.mode != "RGB":
+                    img = img.convert("RGB")
+                buf = io.BytesIO()
+                img.save(buf, format="JPEG", quality=82, optimize=True)
+                result = (buf.getvalue(), "image/jpeg")
+                with _THUMB_CACHE_LOCK:
+                    _THUMB_CACHE[cache_key] = result
+                    _THUMB_CACHE.move_to_end(cache_key)
+                    while len(_THUMB_CACHE) > _THUMB_CACHE_MAX:
+                        _THUMB_CACHE.popitem(last=False)
+                return result
+        except Exception:
+            pass
+
+    mime, _ = mimetypes.guess_type(str(image_path))
+    return image_path.read_bytes(), (mime or "image/png")
+
+
 def list_workbench_images(images_dir_raw: str, work_dir_raw: str, txt_path_raw: str = "") -> dict:
     """List screenshots, cropped illustrations, manifest metadata, and TXT 【插画：...】 placements."""
     work_dir = resolve_safe_path(work_dir_raw or "work")
@@ -1221,20 +1268,24 @@ def list_workbench_images(images_dir_raw: str, work_dir_raw: str, txt_path_raw: 
 
     cropped_by_source: dict[str, list[str]] = {}
     crop_meta_by_name: dict[str, dict] = {}
+    source_bbox_by_name: dict[str, list] = {}
     manifest_sources: set[str] = set()
     for ill in manifest_illustrations:
         if not isinstance(ill, dict):
             continue
         pg = str(ill.get("page") or "").strip()
         src_pg = str(ill.get("source_page") or pg).strip()
+        bbox_val = ill.get("bbox")
         if src_pg:
             manifest_sources.add(src_pg)
+            if isinstance(bbox_val, list) and len(bbox_val) == 4 and src_pg not in source_bbox_by_name:
+                source_bbox_by_name[src_pg] = bbox_val
         if pg and src_pg and pg != src_pg:
             cropped_by_source.setdefault(src_pg, []).append(pg)
         if pg:
             crop_meta_by_name[pg] = {
                 "source_page": src_pg,
-                "bbox": ill.get("bbox"),
+                "bbox": bbox_val,
                 "after_para_index": ill.get("after_para_index"),
             }
 
@@ -1251,10 +1302,17 @@ def list_workbench_images(images_dir_raw: str, work_dir_raw: str, txt_path_raw: 
             page = m.group(1).strip()
             txt_referenced_pages.add(page)
             resolved = txt_to_epub.resolve_illustration_path(page, illustrations_dir, images_dir)
+            resolved_mtime = 0
+            if resolved is not None:
+                try:
+                    resolved_mtime = resolved.stat().st_mtime_ns // 1_000_000
+                except OSError:
+                    resolved_mtime = 0
             txt_placements.append({
                 "line_no": idx + 1,
                 "page": page,
                 "resolved_path": to_pipeline_rel(resolved) if resolved is not None else "",
+                "resolved_mtime_ms": resolved_mtime,
                 "is_cropped": bool(resolved is not None and resolved.parent == illustrations_dir),
                 "prev_snippet": _snippet_around(lines, idx - 1, -1),
                 "next_snippet": _snippet_around(lines, idx + 1, 1),
@@ -1267,12 +1325,15 @@ def list_workbench_images(images_dir_raw: str, work_dir_raw: str, txt_path_raw: 
             key=lambda p: natural_key(p.name),
         )
         for p in img_paths:
+            st = p.stat()
             linked_crops = list(cropped_by_source.get(p.name, []))
             screenshots.append({
                 "name": p.name,
                 "path": to_pipeline_rel(p),
-                "size": p.stat().st_size,
+                "size": st.st_size,
+                "mtime_ms": st.st_mtime_ns // 1_000_000,
                 "in_manifest": p.name in manifest_sources,
+                "bbox": source_bbox_by_name.get(p.name),
                 "in_txt": p.name in txt_referenced_pages or any(c in txt_referenced_pages for c in linked_crops),
                 "cropped_files": linked_crops,
             })
@@ -1284,11 +1345,13 @@ def list_workbench_images(images_dir_raw: str, work_dir_raw: str, txt_path_raw: 
             key=lambda p: natural_key(p.name),
         )
         for p in crop_paths:
+            st = p.stat()
             meta = crop_meta_by_name.get(p.name) or {}
             cropped.append({
                 "name": p.name,
                 "path": to_pipeline_rel(p),
-                "size": p.stat().st_size,
+                "size": st.st_size,
+                "mtime_ms": st.st_mtime_ns // 1_000_000,
                 "source_page": meta.get("source_page") or "",
                 "bbox": meta.get("bbox"),
                 "in_txt": p.name in txt_referenced_pages,
@@ -1314,11 +1377,16 @@ def crop_and_save_illustration(
     output_name: str,
     bbox: list | None = None,
     cropped_data_url: str = "",
+    rotate: int = 0,
 ) -> dict:
     """Crop an image via Pillow (preferred) or browser-canvas PNG data URL and save atomically."""
     source_path = resolve_safe_path(source_path_raw)
     if not source_path.is_file() or source_path.suffix.lower() not in IMAGE_EXTS:
         raise ValueError(f"Source image not found or unsupported: {source_path_raw}")
+
+    rot = int(rotate or 0) % 360
+    if rot not in (0, 90, 180, 270):
+        raise ValueError(f"Unsupported rotation angle (must be 0/90/180/270): {rotate}")
 
     illust_dir = resolve_safe_path(illustrations_dir_raw)
     safe_name = _validate_safe_image_filename(output_name)
@@ -1335,14 +1403,17 @@ def crop_and_save_illustration(
         if x2 <= x1 or y2 <= y1:
             raise ValueError("Invalid crop box coordinates")
         with PILImage.open(source_path) as img:
-            w, h = img.size
+            work_img = img
+            if rot != 0:
+                work_img = img.rotate(-rot, expand=True)
+            w, h = work_img.size
             px1 = max(0, min(w, int(round(w * (x1 / 1000.0)))))
             py1 = max(0, min(h, int(round(h * (y1 / 1000.0)))))
             px2 = max(0, min(w, int(round(w * (x2 / 1000.0)))))
             py2 = max(0, min(h, int(round(h * (y2 / 1000.0)))))
             if (px2 - px1) < 8 or (py2 - py1) < 8:
                 raise ValueError("Crop region too small (must be at least 8x8 pixels)")
-            cropped = img.crop((px1, py1, px2, py2))
+            cropped = work_img.crop((px1, py1, px2, py2))
             fmt = "JPEG" if out_path.suffix.lower() in (".jpg", ".jpeg") else "PNG"
             if fmt == "JPEG" and cropped.mode not in ("RGB", "L"):
                 cropped = cropped.convert("RGB")
@@ -1355,6 +1426,7 @@ def crop_and_save_illustration(
             "method": "pillow",
             "width": px2 - px1,
             "height": py2 - py1,
+            "rotate": rot,
             "size": out_path.stat().st_size,
         }
 
@@ -1382,10 +1454,47 @@ def crop_and_save_illustration(
             "name": safe_name,
             "path": to_pipeline_rel(out_path),
             "method": "canvas",
+            "rotate": rot,
             "size": len(raw_bytes),
         }
 
     raise ValueError("Cannot crop image: Pillow unavailable and no valid cropped_data_url provided")
+
+
+def search_txt_lines(txt_path_raw: str, query: str, max_results: int = 25) -> dict:
+    """Search non-tag lines in a translated TXT file for interactive illustration placement."""
+    txt_path = resolve_safe_path(txt_path_raw)
+    if not txt_path.is_file() or txt_path.suffix.lower() != ".txt":
+        raise ValueError(f"TXT file not found: {txt_path_raw}")
+    q = str(query or "").strip()
+    if not q:
+        raise ValueError("Search query cannot be empty")
+    q_lower = q.lower()
+    limit = max(1, min(100, int(max_results or 25)))
+    lines = txt_path.read_text(encoding="utf-8", errors="replace").splitlines()
+    matches: list[dict] = []
+    total_matches = 0
+    for idx, raw_ln in enumerate(lines):
+        s = raw_ln.strip()
+        if not s or txt_to_epub.ILLUST_TAG_RE.match(s):
+            continue
+        if q_lower in s.lower():
+            total_matches += 1
+            if len(matches) < limit:
+                matches.append({
+                    "line_no": idx + 1,
+                    "text": s[:140] + ("…" if len(s) > 140 else ""),
+                    "prev_snippet": _snippet_around(lines, idx - 1, -1, max_len=48),
+                    "next_snippet": _snippet_around(lines, idx + 1, 1, max_len=48),
+                })
+    return {
+        "ok": True,
+        "txt_path": to_pipeline_rel(txt_path),
+        "query": q,
+        "total_matches": total_matches,
+        "total_lines": len(lines),
+        "matches": matches,
+    }
 
 
 def delete_cropped_illustration(illustrations_dir_raw: str, filename: str) -> dict:
@@ -1406,8 +1515,9 @@ def edit_txt_illustrations(
     line_no: int = 0,
     query: str = "",
     position: str = "top",
+    new_line_no: int = 0,
 ) -> dict:
-    """Insert, replace, or remove 【插画：<filename>】 lines inside a translated TXT file."""
+    """Insert, replace, move, or remove 【插画：<filename>】 lines inside a translated TXT file."""
     txt_path = resolve_safe_path(txt_path_raw)
     if not txt_path.is_file() or txt_path.suffix.lower() != ".txt":
         raise ValueError(f"TXT file not found: {txt_path_raw}")
@@ -1468,6 +1578,38 @@ def edit_txt_illustrations(
             raise ValueError(f"Line {line_no} is not an illustration tag")
         lines[idx] = f"【插画：{safe_page}】"
         target_line_no = idx + 1
+
+    elif action == "move":
+        idx = int(line_no or 0) - 1
+        if idx < 0 or idx >= len(lines):
+            raise ValueError(f"Line number out of range: {line_no}")
+        m = txt_to_epub.ILLUST_TAG_RE.match(lines[idx].strip())
+        if not m:
+            raise ValueError(f"Line {line_no} is not an illustration tag")
+        tag = lines[idx].strip()
+        removed_count = 1
+        lines.pop(idx)
+        if 0 < idx < len(lines) and not lines[idx - 1].strip() and not lines[idx].strip():
+            lines.pop(idx)
+            removed_count += 1
+        elif idx == 0 and lines and not lines[0].strip():
+            lines.pop(0)
+            removed_count += 1
+        raw_dest = int(new_line_no or 0)
+        if raw_dest > idx + 1:
+            raw_dest = max(0, raw_dest - removed_count)
+        insert_at = max(0, min(len(lines), raw_dest))
+        need_before_blank = insert_at > 0 and bool(lines[insert_at - 1].strip())
+        need_after_blank = insert_at < len(lines) and bool(lines[insert_at].strip())
+        block = []
+        if need_before_blank:
+            block.append("")
+        tag_offset = len(block)
+        block.append(tag)
+        if need_after_blank:
+            block.append("")
+        lines[insert_at:insert_at] = block
+        target_line_no = insert_at + tag_offset + 1
 
     else:
         raise ValueError(f"Unsupported TXT illustration action: {action}")
@@ -1913,45 +2055,165 @@ HTML_PAGE = r"""<!DOCTYPE html>
 <link rel="icon" type="image/svg+xml" href="/favicon.svg"/>
 <link rel="alternate icon" href="/favicon.ico"/>
 <style>
-  :root {
-    --bg: #0f172a;
-    --panel: #1e293b;
-    --panel-2: #162032;
-    --border: #334155;
+  :root,
+  [data-theme="dark"] {
+    color-scheme: dark;
+    --bg: #0b1120;
+    --bg-grad: radial-gradient(1200px 420px at 15% -10%, rgba(56, 189, 248, 0.11), transparent 60%),
+               radial-gradient(900px 360px at 90% -15%, rgba(99, 102, 241, 0.09), transparent 55%);
+    --panel: #131d31;
+    --card: #131d31;
+    --panel-2: #192640;
+    --header-bg: rgba(15, 23, 42, 0.86);
+    --border: #25344f;
+    --border-hover: #3b5278;
     --text: #e2e8f0;
-    --muted: #94a3b8;
+    --text-strong: #f8fafc;
+    --muted: #8fa3be;
     --accent: #38bdf8;
     --accent-2: #0ea5e9;
+    --accent-hover: #0284c7;
+    --accent-soft: rgba(56, 189, 248, 0.16);
+    --accent-surface: rgba(14, 165, 233, 0.14);
+    --accent-text: #e0f2fe;
     --ok: #22c55e;
+    --ok-bg: rgba(34, 197, 94, 0.14);
+    --ok-border: rgba(34, 197, 94, 0.42);
+    --ok-text: #86efac;
     --warn: #f59e0b;
-    --err: #ef4444;
-    --chip: #273549;
-    --input-bg: #0b1220;
+    --warn-bg: rgba(245, 158, 11, 0.14);
+    --warn-border: rgba(245, 158, 11, 0.45);
+    --warn-text: #fde68a;
+    --err: #f43f5e;
+    --err-bg: rgba(244, 63, 94, 0.14);
+    --err-border: rgba(244, 63, 94, 0.45);
+    --err-text: #fecdd3;
+    --chip: #1e2d47;
+    --chip-hover: #293c5c;
+    --input-bg: #080e1a;
+    --stage-bg: #070b14;
+    --console-bg: #060a13;
+    --console-text: #cbd5e1;
+    --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.28);
+    --shadow-md: 0 8px 24px rgba(2, 6, 23, 0.36);
+    --shadow-lg: 0 16px 40px rgba(2, 6, 23, 0.55);
+    --radius-sm: 6px;
+    --radius-md: 10px;
+    --radius-lg: 14px;
+  }
+  [data-theme="light"] {
+    color-scheme: light;
+    --bg: #f1f5f9;
+    --bg-grad: radial-gradient(1200px 420px at 15% -10%, rgba(14, 165, 233, 0.08), transparent 60%),
+               radial-gradient(900px 360px at 90% -15%, rgba(99, 102, 241, 0.06), transparent 55%);
+    --panel: #ffffff;
+    --card: #ffffff;
+    --panel-2: #f8fafc;
+    --header-bg: rgba(255, 255, 255, 0.88);
+    --border: #d8e1ee;
+    --border-hover: #94a3b8;
+    --text: #1e293b;
+    --text-strong: #0f172a;
+    --muted: #52627a;
+    --accent: #0284c7;
+    --accent-2: #0284c7;
+    --accent-hover: #0369a1;
+    --accent-soft: rgba(2, 132, 199, 0.14);
+    --accent-surface: rgba(2, 132, 199, 0.10);
+    --accent-text: #0369a1;
+    --ok: #16a34a;
+    --ok-bg: rgba(22, 163, 74, 0.10);
+    --ok-border: rgba(22, 163, 74, 0.38);
+    --ok-text: #15803d;
+    --warn: #d97706;
+    --warn-bg: rgba(217, 119, 6, 0.10);
+    --warn-border: rgba(217, 119, 6, 0.40);
+    --warn-text: #92400e;
+    --err: #e11d48;
+    --err-bg: rgba(225, 29, 72, 0.10);
+    --err-border: rgba(225, 29, 72, 0.38);
+    --err-text: #be123c;
+    --chip: #eef2f7;
+    --chip-hover: #e2e8f0;
+    --input-bg: #f8fafc;
+    --stage-bg: #e8eef6;
+    --console-bg: #0f172a;
+    --console-text: #e2e8f0;
+    --shadow-sm: 0 1px 3px rgba(15, 23, 42, 0.06);
+    --shadow-md: 0 6px 20px rgba(15, 23, 42, 0.08);
+    --shadow-lg: 0 16px 40px rgba(15, 23, 42, 0.18);
   }
   * { box-sizing: border-box; }
+  html { scroll-behavior: smooth; }
   body {
     margin: 0;
-    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
-    background: var(--bg);
+    font-family: -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+    background-color: var(--bg);
+    background-image: var(--bg-grad);
+    background-attachment: fixed;
     color: var(--text);
     line-height: 1.5;
+    -webkit-font-smoothing: antialiased;
+    min-height: 100vh;
   }
+  /* Subtle custom scrollbars */
+  * {
+    scrollbar-width: thin;
+    scrollbar-color: var(--border-hover) transparent;
+  }
+  *::-webkit-scrollbar { width: 8px; height: 8px; }
+  *::-webkit-scrollbar-track { background: transparent; }
+  *::-webkit-scrollbar-thumb {
+    background: var(--border);
+    border-radius: 999px;
+    border: 2px solid transparent;
+    background-clip: padding-box;
+  }
+  *::-webkit-scrollbar-thumb:hover { background: var(--border-hover); background-clip: padding-box; }
+
   header {
     display: flex;
     align-items: center;
     justify-content: space-between;
     gap: 12px;
-    padding: 14px 22px;
-    background: var(--panel);
+    flex-wrap: wrap;
+    padding: 10px 22px;
+    background: var(--header-bg);
+    backdrop-filter: blur(12px);
+    -webkit-backdrop-filter: blur(12px);
     border-bottom: 1px solid var(--border);
     position: sticky;
     top: 0;
-    z-index: 20;
+    z-index: 30;
+    box-shadow: var(--shadow-sm);
   }
-  .brand { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
-  .brand h1 { margin: 0; font-size: 18px; font-weight: 700; color: #f8fafc; }
-  .brand .sub { font-size: 12px; color: var(--muted); }
-  .top-actions { display: flex; align-items: center; gap: 10px; }
+  .brand { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; min-width: 0; }
+  .brand-logo {
+    width: 30px;
+    height: 30px;
+    border-radius: 8px;
+    flex-shrink: 0;
+    box-shadow: 0 2px 8px rgba(14, 165, 233, 0.25);
+  }
+  .brand-text { display: flex; flex-direction: column; gap: 1px; min-width: 0; }
+  .brand h1 {
+    margin: 0;
+    font-size: 16px;
+    font-weight: 700;
+    letter-spacing: -0.01em;
+    color: var(--text-strong);
+    line-height: 1.25;
+  }
+  .brand .sub {
+    font-size: 11.5px;
+    color: var(--muted);
+    font-variant-numeric: tabular-nums;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    max-width: 520px;
+  }
+  .top-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
   .badge {
     display: inline-flex;
     align-items: center;
@@ -1962,42 +2224,80 @@ HTML_PAGE = r"""<!DOCTYPE html>
     font-weight: 600;
     background: var(--chip);
     border: 1px solid var(--border);
+    color: var(--text);
+    cursor: pointer;
+    transition: border-color 0.15s ease, background 0.15s ease;
+    font-variant-numeric: tabular-nums;
   }
-  .badge.running { border-color: var(--accent); color: var(--accent); }
-  .badge.done { border-color: var(--ok); color: var(--ok); }
-  .badge.error { border-color: var(--err); color: var(--err); }
-  .badge.stopped { border-color: var(--warn); color: var(--warn); }
+  .badge:hover { border-color: var(--border-hover); }
+  .badge::before {
+    content: "";
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    background: var(--muted);
+    flex-shrink: 0;
+  }
+  .badge.running { border-color: var(--accent); color: var(--accent); background: var(--accent-soft); }
+  .badge.running::before { background: var(--accent); animation: pulseDot 1.3s ease-in-out infinite; }
+  .badge.done { border-color: var(--ok-border); color: var(--ok-text); background: var(--ok-bg); }
+  .badge.done::before { background: var(--ok); }
+  .badge.error { border-color: var(--err-border); color: var(--err-text); background: var(--err-bg); }
+  .badge.error::before { background: var(--err); }
+  .badge.stopped { border-color: var(--warn-border); color: var(--warn-text); background: var(--warn-bg); }
+  .badge.stopped::before { background: var(--warn); }
+  @keyframes pulseDot {
+    0%, 100% { opacity: 1; transform: scale(1); }
+    50% { opacity: 0.4; transform: scale(1.35); }
+  }
 
-  .container { max-width: 1360px; margin: 0 auto; padding: 18px 20px 30px; }
+  .container { max-width: 1460px; margin: 0 auto; padding: 16px 20px 32px; }
 
   .tabs {
     display: flex;
-    gap: 8px;
+    gap: 6px;
     flex-wrap: wrap;
     margin-bottom: 16px;
+    padding: 6px;
+    background: var(--panel);
+    border: 1px solid var(--border);
+    border-radius: var(--radius-lg);
+    box-shadow: var(--shadow-sm);
   }
   .tab-btn {
-    background: var(--panel);
+    background: transparent;
     color: var(--muted);
-    border: 1px solid var(--border);
-    padding: 9px 14px;
-    border-radius: 8px;
+    border: 1px solid transparent;
+    padding: 8px 13px;
+    border-radius: 9px;
     cursor: pointer;
     font-size: 13px;
     font-weight: 600;
-    transition: all 0.15s ease;
+    transition: color 0.15s ease, background 0.15s ease, border-color 0.15s ease, box-shadow 0.15s ease;
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
   }
-  .tab-btn:hover { color: var(--text); border-color: #475569; }
+  .tab-btn:hover { color: var(--text-strong); background: var(--chip); }
   .tab-btn.active {
-    background: #0c4a6e;
-    color: #e0f2fe;
+    background: var(--accent-surface);
+    color: var(--accent-text);
     border-color: var(--accent);
+    box-shadow: 0 2px 8px var(--accent-soft);
+  }
+  .tab-btn:focus-visible,
+  button:focus-visible,
+  input:focus-visible,
+  select:focus-visible,
+  textarea:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 1px;
   }
   .mode-switch {
     display: inline-flex;
-    background: var(--bg);
+    background: var(--input-bg);
     border: 1px solid var(--border);
-    border-radius: 8px;
+    border-radius: 9px;
     padding: 2px;
     gap: 2px;
   }
@@ -2006,16 +2306,17 @@ HTML_PAGE = r"""<!DOCTYPE html>
     color: var(--muted);
     border: none;
     padding: 5px 11px;
-    border-radius: 6px;
+    border-radius: 7px;
     cursor: pointer;
     font-size: 12px;
     font-weight: 600;
     transition: all 0.15s ease;
   }
-  .mode-btn:hover { color: var(--text); }
+  .mode-btn:hover { color: var(--text-strong); }
   .mode-btn.active {
-    background: #0c4a6e;
-    color: #e0f2fe;
+    background: var(--accent-2);
+    color: #ffffff;
+    box-shadow: 0 1px 4px rgba(14, 165, 233, 0.35);
   }
   .engine-banner {
     display: flex;
@@ -2023,18 +2324,18 @@ HTML_PAGE = r"""<!DOCTYPE html>
     justify-content: space-between;
     gap: 10px;
     flex-wrap: wrap;
-    background: var(--bg);
+    background: var(--input-bg);
     border: 1px solid var(--border);
-    border-radius: 8px;
+    border-radius: var(--radius-md);
     padding: 8px 12px;
     margin-bottom: 12px;
     font-size: 12px;
     color: var(--muted);
   }
   .token-opt-box {
-    background: rgba(14, 165, 233, 0.06);
-    border: 1px solid rgba(56, 189, 248, 0.25);
-    border-radius: 8px;
+    background: var(--accent-soft);
+    border: 1px solid rgba(56, 189, 248, 0.28);
+    border-radius: var(--radius-md);
     padding: 10px 12px;
     margin-top: 10px;
   }
@@ -2046,33 +2347,42 @@ HTML_PAGE = r"""<!DOCTYPE html>
   }
 
   .tab-panel { display: none; }
-  .tab-panel.active { display: block; }
+  .tab-panel.active { display: block; animation: panelFadeIn 0.16s ease-out; }
+  @keyframes panelFadeIn {
+    from { opacity: 0; transform: translateY(4px); }
+    to { opacity: 1; transform: translateY(0); }
+  }
 
   .grid-2 {
     display: grid;
     grid-template-columns: repeat(2, minmax(0, 1fr));
     gap: 16px;
   }
-  @media (max-width: 960px) {
+  @media (max-width: 980px) {
     .grid-2 { grid-template-columns: 1fr; }
   }
 
   .card {
     background: var(--panel);
     border: 1px solid var(--border);
-    border-radius: 10px;
-    padding: 16px;
+    border-radius: var(--radius-lg);
+    padding: 16px 18px;
     margin-bottom: 16px;
+    box-shadow: var(--shadow-sm);
+    transition: border-color 0.18s ease;
   }
   .card h2 {
     margin: 0 0 6px;
     font-size: 15px;
-    color: #f1f5f9;
+    font-weight: 700;
+    letter-spacing: -0.01em;
+    color: var(--text-strong);
   }
   .card p.desc {
     margin: 0 0 14px;
     font-size: 12.5px;
     color: var(--muted);
+    line-height: 1.55;
   }
 
   .form-grid {
@@ -2080,32 +2390,43 @@ HTML_PAGE = r"""<!DOCTYPE html>
     grid-template-columns: repeat(2, minmax(0, 1fr));
     gap: 12px;
   }
-  @media (max-width: 700px) {
+  @media (max-width: 720px) {
     .form-grid { grid-template-columns: 1fr; }
   }
-  .field { display: flex; flex-direction: column; gap: 5px; }
+  .field { display: flex; flex-direction: column; gap: 5px; min-width: 0; }
   .field.full { grid-column: 1 / -1; }
-  .field label { font-size: 12px; font-weight: 600; color: #cbd5e1; }
+  .field label { font-size: 12px; font-weight: 600; color: var(--text); opacity: 0.9; }
   .field .hint { font-size: 11px; color: var(--muted); }
-  input[type="text"], input[type="number"], select, textarea {
+  input[type="text"], input[type="number"], input[type="password"], input[type="search"], select, textarea {
     width: 100%;
     background: var(--input-bg);
-    color: var(--text);
+    color: var(--text-strong);
     border: 1px solid var(--border);
-    border-radius: 6px;
+    border-radius: 7px;
     padding: 8px 10px;
     font-size: 13px;
     font-family: inherit;
+    transition: border-color 0.15s ease, box-shadow 0.15s ease, background 0.15s ease;
+  }
+  input[type="number"] { font-variant-numeric: tabular-nums; }
+  input::placeholder, textarea::placeholder { color: var(--muted); opacity: 0.72; }
+  input:hover:not(:disabled), select:hover:not(:disabled), textarea:hover:not(:disabled) {
+    border-color: var(--border-hover);
+  }
+  input:disabled, select:disabled, textarea:disabled {
+    opacity: 0.52;
+    cursor: not-allowed;
   }
   textarea {
-    font-family: "JetBrains Mono", "Fira Code", Consolas, monospace;
+    font-family: "JetBrains Mono", "Fira Code", ui-monospace, SFMono-Regular, Consolas, monospace;
     font-size: 12.5px;
-    line-height: 1.55;
+    line-height: 1.58;
     resize: vertical;
   }
   input:focus, select:focus, textarea:focus {
     outline: none;
     border-color: var(--accent);
+    box-shadow: 0 0 0 3px var(--accent-soft);
   }
   select optgroup {
     background: var(--panel);
@@ -2115,21 +2436,28 @@ HTML_PAGE = r"""<!DOCTYPE html>
   }
   select option {
     background: var(--input-bg);
-    color: var(--text);
+    color: var(--text-strong);
     font-weight: 400;
   }
   .checks {
     display: flex;
     flex-wrap: wrap;
-    gap: 14px;
+    gap: 12px 16px;
     margin: 12px 0;
   }
   .check-item {
     display: inline-flex;
     align-items: center;
-    gap: 6px;
+    gap: 7px;
     font-size: 12.5px;
-    color: #cbd5e1;
+    color: var(--text);
+    cursor: pointer;
+    user-select: none;
+  }
+  .check-item input[type="checkbox"] {
+    accent-color: var(--accent);
+    width: 15px;
+    height: 15px;
     cursor: pointer;
   }
 
@@ -2143,58 +2471,69 @@ HTML_PAGE = r"""<!DOCTYPE html>
   button.btn {
     border: 1px solid var(--border);
     background: var(--chip);
-    color: var(--text);
+    color: var(--text-strong);
     padding: 8px 14px;
-    border-radius: 7px;
+    border-radius: 8px;
     font-size: 13px;
     font-weight: 600;
     cursor: pointer;
-    transition: background 0.15s ease, border-color 0.15s ease;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 5px;
+    transition: background 0.14s ease, border-color 0.14s ease, transform 0.08s ease, box-shadow 0.14s ease;
   }
-  button.btn:hover { background: #334155; }
+  button.btn:hover:not(:disabled) { background: var(--chip-hover); border-color: var(--border-hover); }
+  button.btn:active:not(:disabled) { transform: translateY(1px); }
+  button.btn:disabled { opacity: 0.48; cursor: not-allowed; }
   button.btn.primary {
     background: var(--accent-2);
     border-color: var(--accent);
     color: #ffffff;
+    box-shadow: 0 2px 8px var(--accent-soft);
   }
-  button.btn.primary:hover { background: #0284c7; }
+  button.btn.primary:hover:not(:disabled) { background: var(--accent-hover); border-color: var(--accent); }
   button.btn.danger {
-    background: #7f1d1d;
-    border-color: var(--err);
-    color: #fecaca;
+    background: var(--err-bg);
+    border-color: var(--err-border);
+    color: var(--err-text);
   }
+  button.btn.danger:hover:not(:disabled) { background: rgba(244, 63, 94, 0.24); border-color: var(--err); }
   button.btn.ok {
-    background: #14532d;
-    border-color: var(--ok);
-    color: #dcfce7;
+    background: var(--ok-bg);
+    border-color: var(--ok-border);
+    color: var(--ok-text);
   }
-  button.btn.sm { padding: 5px 10px; font-size: 12px; }
+  button.btn.ok:hover:not(:disabled) { background: rgba(34, 197, 94, 0.24); border-color: var(--ok); }
+  button.btn.sm { padding: 5px 10px; font-size: 12px; border-radius: 7px; }
+  button.btn.xs { padding: 3px 8px; font-size: 11px; border-radius: 6px; }
 
   .chips { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
   .chip-btn {
-    background: #3b2814;
-    border: 1px solid #b45309;
-    color: #fde68a;
+    background: var(--warn-bg);
+    border: 1px solid var(--warn-border);
+    color: var(--warn-text);
     border-radius: 999px;
     padding: 3px 10px;
     font-size: 12px;
     cursor: pointer;
+    transition: background 0.14s ease;
   }
-  .chip-btn:hover { background: #78350f; }
+  .chip-btn:hover { background: rgba(245, 158, 11, 0.26); }
 
   .table-wrap {
     max-height: 290px;
     overflow: auto;
     border: 1px solid var(--border);
-    border-radius: 7px;
+    border-radius: 8px;
     background: var(--input-bg);
     margin-top: 10px;
   }
-  table { width: 100%; border-collapse: collapse; font-size: 12.5px; }
+  table { width: 100%; border-collapse: collapse; font-size: 12.5px; font-variant-numeric: tabular-nums; }
   th, td {
     text-align: left;
     padding: 7px 10px;
-    border-bottom: 1px solid #1e293b;
+    border-bottom: 1px solid var(--border);
   }
   th {
     position: sticky;
@@ -2202,22 +2541,39 @@ HTML_PAGE = r"""<!DOCTYPE html>
     background: var(--panel-2);
     color: var(--muted);
     font-weight: 600;
+    z-index: 2;
   }
-  tr.clickable:hover { background: #1e293b; cursor: pointer; }
+  tr.clickable:hover { background: var(--accent-soft); cursor: pointer; }
 
+  .console-card.collapsed .console-box { display: none; }
   .console-box {
-    background: #060a13;
+    background: var(--console-bg);
     border: 1px solid var(--border);
-    border-radius: 8px;
+    border-radius: 9px;
     padding: 10px 12px;
     height: 240px;
     overflow: auto;
-    font-family: "JetBrains Mono", "Fira Code", Consolas, monospace;
+    font-family: "JetBrains Mono", "Fira Code", ui-monospace, SFMono-Regular, Consolas, monospace;
     font-size: 12px;
+    line-height: 1.55;
     white-space: pre-wrap;
     word-break: break-word;
-    color: #cbd5e1;
+    color: var(--console-text);
+    transition: height 0.18s ease;
   }
+  .console-box.tall { height: 460px; }
+  .console-preview {
+    font-family: "JetBrains Mono", ui-monospace, Consolas, monospace;
+    font-size: 11.5px;
+    color: var(--muted);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    max-width: 520px;
+    display: none;
+  }
+  .console-card.collapsed .console-preview { display: inline-block; }
+
   .file-list {
     display: flex;
     flex-direction: column;
@@ -2228,54 +2584,87 @@ HTML_PAGE = r"""<!DOCTYPE html>
     align-items: center;
     justify-content: space-between;
     gap: 10px;
-    padding: 8px 10px;
+    padding: 9px 12px;
     background: var(--input-bg);
     border: 1px solid var(--border);
-    border-radius: 7px;
+    border-radius: 8px;
     font-size: 12.5px;
+    transition: border-color 0.14s ease;
   }
-  .file-meta { color: var(--muted); font-size: 11.5px; }
+  .file-row:hover { border-color: var(--border-hover); }
+  .file-meta { color: var(--muted); font-size: 11.5px; font-variant-numeric: tabular-nums; }
   .toast {
     position: fixed;
     right: 20px;
     bottom: 20px;
-    background: #0f172a;
+    background: var(--panel);
     border: 1px solid var(--accent);
-    color: #f8fafc;
-    padding: 10px 14px;
-    border-radius: 8px;
+    border-left: 4px solid var(--accent);
+    color: var(--text-strong);
+    padding: 11px 16px;
+    border-radius: 10px;
     font-size: 13px;
-    z-index: 99;
-    box-shadow: 0 10px 25px rgba(0, 0, 0, 0.45);
-    display: none;
+    font-weight: 500;
+    z-index: 120;
+    box-shadow: var(--shadow-lg);
+    max-width: min(440px, calc(100vw - 32px));
+    opacity: 0;
+    transform: translateY(10px);
+    pointer-events: none;
+    transition: opacity 0.18s ease, transform 0.18s ease;
   }
-  .inline-row { display: flex; gap: 8px; align-items: center; }
-  .inline-row > *:first-child { flex: 1; }
+  .toast.show {
+    opacity: 1;
+    transform: translateY(0);
+    pointer-events: auto;
+  }
+  .toast.ok { border-color: var(--ok-border); border-left-color: var(--ok); }
+  .toast.error { border-color: var(--err-border); border-left-color: var(--err); }
+  .inline-row { display: flex; gap: 8px; align-items: center; min-width: 0; }
+  .inline-row > *:first-child { flex: 1; min-width: 0; }
   .muted { color: var(--muted); font-size: 12px; }
   .project-card {
-    padding: 11px 12px;
+    padding: 12px 14px;
     background: var(--input-bg);
     border: 1px solid var(--border);
-    border-radius: 8px;
+    border-radius: 10px;
     display: flex;
     flex-direction: column;
-    gap: 6px;
+    gap: 7px;
+    transition: border-color 0.15s ease, box-shadow 0.15s ease;
   }
+  .project-card:hover { border-color: var(--border-hover); }
   .project-card.active {
     border-color: var(--accent);
-    background: #0d1d33;
+    background: var(--accent-soft);
+    box-shadow: 0 0 0 1px var(--accent-soft);
   }
+  .proj-progress {
+    display: flex;
+    gap: 4px;
+    height: 4px;
+    border-radius: 999px;
+    overflow: hidden;
+    background: var(--border);
+  }
+  .proj-progress-seg {
+    flex: 1;
+    background: transparent;
+    transition: background 0.2s ease;
+  }
+  .proj-progress-seg.done { background: var(--ok); }
+  .proj-progress-seg.partial { background: var(--accent); }
   .series-group-head {
     display: flex;
     justify-content: space-between;
     align-items: center;
     gap: 8px;
     flex-wrap: wrap;
-    padding: 6px 10px;
+    padding: 7px 11px;
     margin-top: 6px;
     border-left: 3px solid var(--accent);
-    background: rgba(56, 189, 248, 0.07);
-    border-radius: 4px;
+    background: var(--accent-soft);
+    border-radius: 6px;
     font-size: 13px;
   }
   .series-group-head:first-child { margin-top: 0; }
@@ -2289,17 +2678,18 @@ HTML_PAGE = r"""<!DOCTYPE html>
   .proj-chips { display: flex; flex-wrap: wrap; gap: 5px; }
   .proj-chip {
     font-size: 11px;
-    padding: 2px 7px;
+    padding: 2px 8px;
     border-radius: 999px;
     background: var(--chip);
     border: 1px solid var(--border);
     color: var(--muted);
+    font-variant-numeric: tabular-nums;
   }
-  .proj-chip.ok { border-color: #166534; color: #86efac; background: #052e16; }
+  .proj-chip.ok { border-color: var(--ok-border); color: var(--ok-text); background: var(--ok-bg); }
   .browser-box {
     background: var(--input-bg);
     border: 1px solid var(--border);
-    border-radius: 7px;
+    border-radius: 8px;
     padding: 8px 10px;
   }
   .browser-toolbar {
@@ -2324,29 +2714,32 @@ HTML_PAGE = r"""<!DOCTYPE html>
     justify-content: space-between;
     align-items: center;
     gap: 8px;
-    padding: 4px 7px;
-    border-radius: 5px;
+    padding: 5px 8px;
+    border-radius: 6px;
     font-size: 12px;
     cursor: pointer;
     color: var(--text);
   }
-  .browser-item:hover { background: #1e293b; }
+  .browser-item:hover { background: var(--chip); }
   .browser-item.disabled { color: var(--muted); opacity: 0.7; }
   .src-tag {
-    display: inline-block;
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
     font-size: 11px;
-    padding: 1px 6px;
+    font-weight: 600;
+    padding: 2px 8px;
     border-radius: 999px;
     background: var(--chip);
     border: 1px solid var(--border);
-    color: #cbd5e1;
+    color: var(--text);
   }
   .cdp-status-box {
     margin-top: 12px;
     padding: 10px 12px;
     background: var(--input-bg);
     border: 1px solid var(--border);
-    border-radius: 8px;
+    border-radius: 9px;
     font-size: 12.5px;
   }
   .cdp-status-head {
@@ -2370,8 +2763,8 @@ HTML_PAGE = r"""<!DOCTYPE html>
     display: inline-block;
     flex-shrink: 0;
   }
-  .cdp-dot.ok { background: #22c55e; box-shadow: 0 0 8px rgba(34, 197, 94, 0.55); }
-  .cdp-dot.warn { background: #f59e0b; }
+  .cdp-dot.ok { background: var(--ok); box-shadow: 0 0 8px rgba(34, 197, 94, 0.55); }
+  .cdp-dot.warn { background: var(--warn); }
   .cdp-tabs-list {
     margin-top: 8px;
     display: flex;
@@ -2385,17 +2778,18 @@ HTML_PAGE = r"""<!DOCTYPE html>
     align-items: center;
     justify-content: space-between;
     gap: 8px;
-    padding: 5px 8px;
-    border-radius: 6px;
-    background: #0f172a;
+    padding: 6px 9px;
+    border-radius: 7px;
+    background: var(--panel);
     border: 1px solid var(--border);
     font-size: 12px;
     cursor: pointer;
     user-select: none;
+    transition: border-color 0.14s ease;
   }
-  .cdp-tab-item:hover { border-color: #38bdf8; }
-  .cdp-tab-item.reader { border-color: #166534; background: #052e16; }
-  .cdp-tab-item.selected { border-color: #0ea5e9; box-shadow: 0 0 6px rgba(14, 165, 233, 0.45); }
+  .cdp-tab-item:hover { border-color: var(--accent); }
+  .cdp-tab-item.reader { border-color: var(--ok-border); background: var(--ok-bg); }
+  .cdp-tab-item.selected { border-color: var(--accent); box-shadow: 0 0 0 2px var(--accent-soft); }
   .cdp-tab-title {
     overflow: hidden;
     text-overflow: ellipsis;
@@ -2410,41 +2804,152 @@ HTML_PAGE = r"""<!DOCTYPE html>
     white-space: nowrap;
     max-width: 45%;
   }
-  .img-grid {
+
+  /* ==================== IMAGE WORKBENCH STUDIO STYLES ==================== */
+  .wb-layout {
     display: grid;
-    grid-template-columns: repeat(auto-fill, minmax(122px, 1fr));
+    grid-template-columns: minmax(340px, 42%) minmax(0, 58%);
+    gap: 16px;
+    align-items: start;
+  }
+  @media (max-width: 1080px) {
+    .wb-layout { grid-template-columns: 1fr; }
+  }
+  .wb-config-bar {
+    padding: 12px 16px;
+  }
+  .wb-config-details > summary {
+    cursor: pointer;
+    list-style: none;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
     gap: 10px;
-    max-height: 430px;
-    overflow: auto;
-    padding: 4px;
+    flex-wrap: wrap;
+    user-select: none;
+  }
+  .wb-config-details > summary::-webkit-details-marker { display: none; }
+  .wb-filter-bar {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    align-items: center;
+    justify-content: space-between;
+    margin-bottom: 8px;
+  }
+  .wb-filter-pills {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 5px;
+    align-items: center;
+  }
+  .wb-pill-cnt {
+    font-size: 10.5px;
+    opacity: 0.85;
+    padding: 0 5px;
+    border-radius: 999px;
+    background: rgba(148, 163, 184, 0.18);
+    font-variant-numeric: tabular-nums;
+  }
+  .wb-gallery-controls {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    flex-wrap: wrap;
+    margin-bottom: 8px;
+  }
+  .wb-density-group {
+    display: inline-flex;
     background: var(--input-bg);
     border: 1px solid var(--border);
-    border-radius: 8px;
+    border-radius: 7px;
+    padding: 2px;
+    gap: 2px;
   }
+  .wb-density-btn {
+    border: none;
+    background: transparent;
+    color: var(--muted);
+    font-size: 11px;
+    font-weight: 600;
+    padding: 3px 7px;
+    border-radius: 5px;
+    cursor: pointer;
+  }
+  .wb-density-btn.active { background: var(--accent-2); color: #fff; }
+  .img-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(var(--wb-thumb-min, 120px), 1fr));
+    gap: 9px;
+    max-height: 500px;
+    overflow: auto;
+    padding: 8px;
+    background: var(--input-bg);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+  }
+  .img-grid.size-sm { --wb-thumb-min: 92px; --wb-thumb-h: 88px; }
+  .img-grid.size-md { --wb-thumb-min: 120px; --wb-thumb-h: 118px; }
+  .img-grid.size-lg { --wb-thumb-min: 162px; --wb-thumb-h: 162px; }
   .img-card {
     position: relative;
     display: flex;
     flex-direction: column;
     gap: 5px;
     padding: 6px;
-    border-radius: 8px;
-    background: var(--card);
+    border-radius: 9px;
+    background: var(--panel);
     border: 1px solid var(--border);
     cursor: pointer;
-    transition: border-color .15s ease, transform .1s ease;
+    content-visibility: auto;
+    contain-intrinsic-size: 120px 152px;
+    transition: border-color 0.14s ease, transform 0.1s ease, box-shadow 0.14s ease;
   }
-  .img-card:hover { border-color: #60a5fa; }
+  .img-card:hover { border-color: var(--accent); transform: translateY(-1px); }
   .img-card.active {
     border-color: var(--accent);
-    box-shadow: 0 0 0 2px rgba(59, 130, 246, 0.3);
+    box-shadow: 0 0 0 2px var(--accent-soft), var(--shadow-sm);
+    background: var(--panel-2);
+  }
+  .img-thumb-wrap {
+    position: relative;
+    width: 100%;
+    height: var(--wb-thumb-h, 118px);
+    background: var(--stage-bg);
+    border-radius: 6px;
+    overflow: hidden;
+    display: flex;
+    align-items: center;
+    justify-content: center;
   }
   .img-thumb {
     width: 100%;
-    height: 116px;
+    height: 100%;
     object-fit: contain;
-    background: #0b1120;
-    border-radius: 5px;
+    display: block;
   }
+  .img-card-del {
+    position: absolute;
+    top: 4px;
+    right: 4px;
+    width: 20px;
+    height: 20px;
+    border-radius: 999px;
+    border: 1px solid var(--err-border);
+    background: rgba(15, 23, 42, 0.82);
+    color: #fecdd3;
+    font-size: 12px;
+    line-height: 1;
+    cursor: pointer;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    opacity: 0.78;
+    transition: opacity 0.14s ease, background 0.14s ease;
+  }
+  .img-card:hover .img-card-del { opacity: 1; }
+  .img-card-del:hover { background: var(--err); color: #fff; }
   .img-card-foot {
     display: flex;
     align-items: center;
@@ -2456,68 +2961,188 @@ HTML_PAGE = r"""<!DOCTYPE html>
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
-    color: var(--text);
+    color: var(--text-strong);
+    font-weight: 500;
+    font-variant-numeric: tabular-nums;
   }
   .img-badge {
     display: inline-block;
     font-size: 10px;
+    font-weight: 600;
     padding: 1px 5px;
     border-radius: 999px;
-    background: rgba(59, 130, 246, 0.18);
-    border: 1px solid rgba(59, 130, 246, 0.45);
-    color: #93c5fd;
+    background: var(--accent-soft);
+    border: 1px solid rgba(56, 189, 248, 0.45);
+    color: var(--accent);
     flex-shrink: 0;
   }
   .img-badge.ok {
-    background: rgba(34, 197, 94, 0.18);
-    border-color: rgba(34, 197, 94, 0.45);
-    color: #86efac;
+    background: var(--ok-bg);
+    border-color: var(--ok-border);
+    color: var(--ok-text);
+  }
+  .img-badge.warn {
+    background: var(--warn-bg);
+    border-color: var(--warn-border);
+    color: var(--warn-text);
+  }
+  .img-badge.err {
+    background: var(--err-bg);
+    border-color: var(--err-border);
+    color: var(--err-text);
+  }
+  .wb-stage-toolbar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    flex-wrap: wrap;
+    padding: 7px 10px;
+    background: var(--input-bg);
+    border: 1px solid var(--border);
+    border-radius: 9px 9px 0 0;
+    border-bottom: none;
+  }
+  .wb-tool-group {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    flex-wrap: wrap;
   }
   .crop-stage {
     position: relative;
     display: flex;
     align-items: center;
     justify-content: center;
-    min-height: 300px;
-    max-height: 540px;
+    min-height: 340px;
+    max-height: 600px;
     overflow: auto;
-    background: #090e1a;
+    background-color: var(--stage-bg);
+    background-image:
+      linear-gradient(45deg, rgba(148, 163, 184, 0.06) 25%, transparent 25%),
+      linear-gradient(-45deg, rgba(148, 163, 184, 0.06) 25%, transparent 25%),
+      linear-gradient(45deg, transparent 75%, rgba(148, 163, 184, 0.06) 75%),
+      linear-gradient(-45deg, transparent 75%, rgba(148, 163, 184, 0.06) 75%);
+    background-size: 18px 18px;
+    background-position: 0 0, 0 9px, 9px -9px, -9px 0;
     border: 1px solid var(--border);
-    border-radius: 8px;
-    padding: 8px;
+    border-radius: 0 0 9px 9px;
+    padding: 12px;
   }
   .crop-canvas {
-    max-width: 100%;
-    max-height: 520px;
     cursor: crosshair;
     user-select: none;
     touch-action: none;
     display: block;
+    box-shadow: 0 4px 20px rgba(0, 0, 0, 0.4);
+    border-radius: 3px;
+  }
+  .wb-coords-bar {
+    display: grid;
+    grid-template-columns: repeat(4, minmax(0, 1fr)) auto;
+    gap: 8px;
+    align-items: end;
+    margin-top: 10px;
+    padding: 9px 10px;
+    background: var(--input-bg);
+    border: 1px solid var(--border);
+    border-radius: 9px;
+  }
+  @media (max-width: 640px) {
+    .wb-coords-bar { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  }
+  .wb-coord-field { display: flex; flex-direction: column; gap: 3px; }
+  .wb-coord-field label { font-size: 10.5px; color: var(--muted); font-weight: 600; }
+  .wb-coord-field input { padding: 5px 7px; font-size: 12px; }
+  .wb-save-grid {
+    display: grid;
+    grid-template-columns: 112px minmax(0, 1fr);
+    gap: 12px;
+    align-items: center;
+    margin-top: 10px;
+    padding: 10px;
+    background: var(--input-bg);
+    border: 1px solid var(--border);
+    border-radius: 9px;
+  }
+  @media (max-width: 640px) {
+    .wb-save-grid { grid-template-columns: 1fr; }
+  }
+  .wb-preview-box {
+    width: 112px;
+    height: 112px;
+    border-radius: 7px;
+    border: 1px solid var(--border);
+    background: var(--stage-bg);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    overflow: hidden;
+    position: relative;
+  }
+  .wb-preview-box canvas {
+    max-width: 100%;
+    max-height: 100%;
+    display: block;
+  }
+  .wb-preview-label {
+    position: absolute;
+    bottom: 3px;
+    right: 4px;
+    font-size: 9.5px;
+    padding: 1px 5px;
+    border-radius: 4px;
+    background: rgba(15, 23, 42, 0.8);
+    color: #e2e8f0;
+    font-variant-numeric: tabular-nums;
+  }
+  .wb-shortcuts-hint {
+    margin-top: 8px;
+    font-size: 11px;
+    color: var(--muted);
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    align-items: center;
+  }
+  .kbd {
+    display: inline-block;
+    padding: 1px 5px;
+    font-size: 10.5px;
+    font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+    background: var(--chip);
+    border: 1px solid var(--border);
+    border-radius: 4px;
+    color: var(--text);
   }
   .placement-list {
     display: flex;
     flex-direction: column;
     gap: 8px;
-    max-height: 340px;
+    max-height: 360px;
     overflow: auto;
   }
   .placement-item {
     display: flex;
     align-items: flex-start;
     gap: 10px;
-    padding: 8px;
+    padding: 9px;
     background: var(--input-bg);
     border: 1px solid var(--border);
-    border-radius: 8px;
+    border-radius: 9px;
+    transition: border-color 0.14s ease;
   }
+  .placement-item:hover { border-color: var(--border-hover); }
+  .placement-item.missing { border-color: var(--err-border); background: var(--err-bg); }
   .placement-thumb {
     width: 56px;
-    height: 76px;
+    height: 78px;
     object-fit: contain;
-    background: #0b1120;
+    background: var(--stage-bg);
     border: 1px solid var(--border);
-    border-radius: 5px;
+    border-radius: 6px;
     flex-shrink: 0;
+    cursor: pointer;
   }
   .placement-body { flex: 1; min-width: 0; font-size: 12px; }
   .placement-snippet {
@@ -2528,13 +3153,101 @@ HTML_PAGE = r"""<!DOCTYPE html>
     text-overflow: ellipsis;
     white-space: nowrap;
   }
+  .wb-search-results {
+    margin-top: 8px;
+    max-height: 190px;
+    overflow: auto;
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 6px;
+    background: var(--input-bg);
+  }
+  .wb-search-hit {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 6px 8px;
+    border-radius: 6px;
+    background: var(--panel);
+    border: 1px solid var(--border);
+    font-size: 12px;
+    cursor: pointer;
+    transition: border-color 0.14s ease;
+  }
+  .wb-search-hit:hover { border-color: var(--accent); }
+  .wb-search-hit-text {
+    flex: 1;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  /* Fullscreen Lightbox Dialog */
+  dialog.wb-lightbox {
+    padding: 0;
+    border: 1px solid var(--border);
+    border-radius: 14px;
+    background: var(--panel);
+    color: var(--text);
+    max-width: 94vw;
+    max-height: 92vh;
+    width: auto;
+    box-shadow: var(--shadow-lg);
+    overflow: hidden;
+  }
+  dialog.wb-lightbox::backdrop {
+    background: rgba(2, 6, 23, 0.78);
+    backdrop-filter: blur(4px);
+  }
+  .wb-lightbox-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    padding: 10px 14px;
+    border-bottom: 1px solid var(--border);
+    background: var(--panel-2);
+  }
+  .wb-lightbox-body {
+    padding: 12px;
+    background: var(--stage-bg);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    max-height: calc(92vh - 58px);
+    overflow: auto;
+  }
+  .wb-lightbox-body img {
+    max-width: 88vw;
+    max-height: calc(90vh - 82px);
+    object-fit: contain;
+    display: block;
+    border-radius: 4px;
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    *, *::before, *::after {
+      animation-duration: 0.01ms !important;
+      animation-iteration-count: 1 !important;
+      transition-duration: 0.01ms !important;
+      scroll-behavior: auto !important;
+    }
+  }
 </style>
 </head>
 <body>
 <header>
   <div class="brand">
-    <h1 data-i18n="appTitle">BookWalker 轻小说自动化汉化工作台</h1>
-    <span class="sub" id="wsSubtitle"></span>
+    <img class="brand-logo" src="/favicon.svg" alt="" width="30" height="30"/>
+    <div class="brand-text">
+      <h1 data-i18n="appTitle">BookWalker 轻小说自动化汉化工作台</h1>
+      <span class="sub" id="wsSubtitle"></span>
+    </div>
   </div>
   <div class="top-actions">
     <input type="hidden" id="workflow_mode" value="novel"/>
@@ -2542,9 +3255,10 @@ HTML_PAGE = r"""<!DOCTYPE html>
       <button type="button" class="mode-btn active" id="btnModeNovel" onclick="switchWorkflowMode('novel')" data-i18n="modeNovel">轻小说 / 文档</button>
       <button type="button" class="mode-btn" id="btnModeGalgame" onclick="switchWorkflowMode('galgame')" data-i18n="modeGalgame">Galgame / JSON</button>
     </div>
-    <select id="activeProjectSelect" onchange="selectProject(this.value)" style="width:auto; min-width:170px; padding:4px 8px; font-size:12px;"></select>
-    <span id="jobBadge" class="badge" data-i18n="status_idle">空闲</span>
+    <select id="activeProjectSelect" onchange="selectProject(this.value)" style="width:auto; min-width:170px; max-width:260px; padding:5px 9px; font-size:12px;"></select>
+    <span id="jobBadge" class="badge" onclick="focusConsolePanel()" data-i18n="status_idle">空闲</span>
     <button class="btn sm" onclick="refreshState()" data-i18n="btnRefresh">刷新资产</button>
+    <button class="btn sm" id="themeToggleBtn" type="button" onclick="toggleTheme()" title="Switch Dark / Light Theme">☀️</button>
     <button class="btn sm primary" id="langToggleBtn" onclick="toggleLang()">English</button>
   </div>
 </header>
@@ -3515,58 +4229,73 @@ HTML_PAGE = r"""<!DOCTYPE html>
 
   <!-- TAB 6: IMAGE WORKBENCH & CROPPER -->
   <section id="tab-images" class="tab-panel">
-    <div class="card">
-      <div style="display:flex; justify-content:space-between; align-items:center; gap:10px; flex-wrap:wrap;">
-        <div>
-          <h2 style="margin-bottom:4px;" data-i18n="wbTitle">图像工作台 &amp; 交互式剪裁</h2>
-          <p class="desc" style="margin-bottom:0;" data-i18n="wbDesc">集中查看原截图与已裁剪插画，支持在画布上框选重裁并保存到 work/illustrations/，同时管理译文 TXT 中的【插画：...】位置。</p>
-        </div>
-        <div class="btn-row" style="margin-top:0;">
-          <span class="src-tag" id="wbBackendModeBadge">Canvas</span>
-          <button class="btn primary sm" onclick="refreshImageWorkbench()" data-i18n="btnWbRefresh">刷新图像工作台</button>
-        </div>
-      </div>
-      <div class="form-grid" style="margin-top:10px;">
-        <div class="field">
-          <label data-i18n="lblWbImagesDir">原截图目录 (images_dir)</label>
-          <div class="inline-row">
-            <select id="wb_img_pick" onchange="syncPick('wb_img_pick','wb_images_dir'); refreshImageWorkbench()"></select>
-            <input type="text" id="wb_images_dir" value="../output"/>
+    <div class="card wb-config-bar">
+      <details class="wb-config-details" open>
+        <summary>
+          <div>
+            <h2 style="margin-bottom:2px;" data-i18n="wbTitle">图像工作台 &amp; 交互式剪裁</h2>
+            <p class="desc" style="margin-bottom:0;" data-i18n="wbDesc">集中查看原截图与已裁剪插画，支持在画布上框选重裁、旋转、智能去白边并保存到 work/illustrations/，同时管理译文 TXT 中的【插画：...】位置。</p>
+          </div>
+          <div class="btn-row" style="margin-top:0;" onclick="event.stopPropagation();">
+            <span class="src-tag" id="wbBackendModeBadge">Canvas</span>
+            <button class="btn primary sm" type="button" onclick="refreshImageWorkbench()" data-i18n="btnWbRefresh">刷新图像工作台</button>
+          </div>
+        </summary>
+        <div class="form-grid" style="margin-top:12px;">
+          <div class="field">
+            <label data-i18n="lblWbImagesDir">原截图目录 (images_dir)</label>
+            <div class="inline-row">
+              <select id="wb_img_pick" onchange="syncPick('wb_img_pick','wb_images_dir'); refreshImageWorkbench()"></select>
+              <input type="text" id="wb_images_dir" value="../output" onkeydown="if(event.key==='Enter'){event.preventDefault();refreshImageWorkbench();}"/>
+            </div>
+          </div>
+          <div class="field">
+            <label data-i18n="lblWbWorkDir">工作目录 (work_dir)</label>
+            <input type="text" id="wb_work_dir" value="work" onkeydown="if(event.key==='Enter'){event.preventDefault();refreshImageWorkbench();}"/>
+          </div>
+          <div class="field full">
+            <label data-i18n="lblWbTxtPath">目标译文 TXT (管理【插画：...】标记)</label>
+            <div class="inline-row">
+              <select id="wb_txt_pick" onchange="syncWbTxtPick()"></select>
+              <input type="text" id="wb_txt_path" data-i18n-ph="phWbTxtPath" placeholder="work/book_zh.txt" onkeydown="if(event.key==='Enter'){event.preventDefault();refreshImageWorkbench();}"/>
+            </div>
           </div>
         </div>
-        <div class="field">
-          <label data-i18n="lblWbWorkDir">工作目录 (work_dir)</label>
-          <input type="text" id="wb_work_dir" value="work"/>
-        </div>
-        <div class="field full">
-          <label data-i18n="lblWbTxtPath">目标译文 TXT (管理【插画：...】标记)</label>
-          <div class="inline-row">
-            <select id="wb_txt_pick" onchange="syncWbTxtPick()"></select>
-            <input type="text" id="wb_txt_path" data-i18n-ph="phWbTxtPath" placeholder="work/book_zh.txt"/>
-          </div>
-        </div>
-      </div>
+      </details>
     </div>
 
-    <div class="grid-2">
+    <div class="wb-layout">
       <div>
         <div class="card">
-          <div style="display:flex; justify-content:space-between; align-items:center; gap:8px; flex-wrap:wrap; margin-bottom:8px;">
-            <div class="btn-row" style="margin-top:0;">
-              <button class="btn sm primary" id="wbFilterAll" onclick="setWbFilter('all')" data-i18n="btnWbFilterAll">全部截图</button>
-              <button class="btn sm" id="wbFilterCrop" onclick="setWbFilter('cropped')" data-i18n="btnWbFilterCropped">裁剪结果</button>
-              <button class="btn sm" id="wbFilterUsed" onclick="setWbFilter('used')" data-i18n="btnWbFilterUsed">TXT 已引用</button>
+          <div class="wb-filter-bar">
+            <div class="wb-filter-pills">
+              <button class="btn sm primary" type="button" id="wbFilterAll" onclick="setWbFilter('all')"><span data-i18n="btnWbFilterAll">全部截图</span> <span class="wb-pill-cnt" id="wbCntAll">0</span></button>
+              <button class="btn sm" type="button" id="wbFilterManifest" onclick="setWbFilter('manifest')"><span data-i18n="btnWbFilterManifest">插画页</span> <span class="wb-pill-cnt" id="wbCntManifest">0</span></button>
+              <button class="btn sm" type="button" id="wbFilterCrop" onclick="setWbFilter('cropped')"><span data-i18n="btnWbFilterCropped">裁剪结果</span> <span class="wb-pill-cnt" id="wbCntCrop">0</span></button>
+              <button class="btn sm" type="button" id="wbFilterUsed" onclick="setWbFilter('used')"><span data-i18n="btnWbFilterUsed">TXT 已引用</span> <span class="wb-pill-cnt" id="wbCntUsed">0</span></button>
             </div>
-            <input type="text" id="wb_search" data-i18n-ph="phWbSearch" placeholder="按文件名筛选..." oninput="renderWbGallery()" style="width:170px;"/>
           </div>
-          <div class="muted" id="wbGalleryStats" style="margin-bottom:6px;">--</div>
-          <div id="wbThumbGrid" class="img-grid"></div>
+          <div class="wb-gallery-controls">
+            <input type="search" id="wb_search" data-i18n-ph="phWbSearch" placeholder="按文件名筛选..." oninput="renderWbGallery()" style="flex:1; min-width:130px;"/>
+            <div class="wb-density-group" role="group" aria-label="Thumbnail Size">
+              <button type="button" class="wb-density-btn" id="wbDensSm" onclick="setWbDensity('sm')">S</button>
+              <button type="button" class="wb-density-btn active" id="wbDensMd" onclick="setWbDensity('md')">M</button>
+              <button type="button" class="wb-density-btn" id="wbDensLg" onclick="setWbDensity('lg')">L</button>
+            </div>
+            <div class="wb-tool-group">
+              <button class="btn xs" type="button" onclick="stepWbGallery(-1)" title="Previous (Left Arrow)">◀</button>
+              <span class="muted" id="wbNavIndex" style="font-variant-numeric:tabular-nums;">0 / 0</span>
+              <button class="btn xs" type="button" onclick="stepWbGallery(1)" title="Next (Right Arrow)">▶</button>
+            </div>
+          </div>
+          <div class="muted" id="wbGalleryStats" style="margin-bottom:6px; font-variant-numeric:tabular-nums;">--</div>
+          <div id="wbThumbGrid" class="img-grid size-md"></div>
         </div>
 
         <div class="card">
           <div style="display:flex; justify-content:space-between; align-items:center; gap:8px; flex-wrap:wrap; margin-bottom:8px;">
             <h2 style="margin:0;" data-i18n="wbPlacementsTitle">TXT 中的插画标记 (【插画：...】)</h2>
-            <span class="muted" id="wbPlacementsCount">0</span>
+            <span class="src-tag" id="wbPlacementsCount">0</span>
           </div>
           <div id="wbPlacementsList" class="placement-list"></div>
         </div>
@@ -3576,26 +4305,98 @@ HTML_PAGE = r"""<!DOCTYPE html>
         <div class="card">
           <div style="display:flex; justify-content:space-between; align-items:center; gap:8px; flex-wrap:wrap; margin-bottom:8px;">
             <h2 style="margin:0;" data-i18n="wbCropTitle">交互式图像剪裁 (Canvas Cropper)</h2>
-            <span class="muted" id="wbCropMeta">--</span>
+            <span class="muted" id="wbCropMeta" style="font-variant-numeric:tabular-nums;">--</span>
           </div>
-          <div class="crop-stage">
+
+          <div class="wb-stage-toolbar">
+            <div class="wb-tool-group">
+              <button class="btn xs" type="button" onclick="adjustWbZoom(-1)" title="Zoom Out">−</button>
+              <span class="src-tag" id="wbZoomLabel" style="min-width:46px; justify-content:center;">Fit</span>
+              <button class="btn xs" type="button" onclick="adjustWbZoom(1)" title="Zoom In">+</button>
+              <button class="btn xs" type="button" onclick="setWbZoom('fit')" data-i18n="btnWbZoomFit">适应</button>
+            </div>
+            <div class="wb-tool-group">
+              <button class="btn xs" type="button" onclick="rotateWbImage(-90)" title="Rotate -90°">↶ 90°</button>
+              <button class="btn xs" type="button" onclick="rotateWbImage(90)" title="Rotate +90° (R)">↷ 90°</button>
+              <span class="src-tag" id="wbRotBadge">0°</span>
+            </div>
+            <div class="wb-tool-group">
+              <button class="btn xs" type="button" id="btnWbUndo" onclick="undoWbCrop()" disabled data-i18n="btnWbUndo">撤销</button>
+              <button class="btn xs" type="button" id="btnWbRedo" onclick="redoWbCrop()" disabled data-i18n="btnWbRedo">重做</button>
+              <button class="btn xs" type="button" id="btnWbOpenSource" style="display:none;" onclick="openWbSourcePage()" data-i18n="btnWbOpenSource">回原图重裁</button>
+              <button class="btn xs" type="button" onclick="openWbLightbox()" data-i18n="btnWbLightbox">大图查看</button>
+            </div>
+          </div>
+
+          <div class="crop-stage" id="wbCropStage">
             <canvas id="wbCropCanvas" class="crop-canvas"></canvas>
           </div>
-          <div class="btn-row" style="margin-top:8px;">
-            <button class="btn sm" onclick="applyCropPreset('full')" data-i18n="btnPresetFull">全图</button>
-            <button class="btn sm" onclick="applyCropPreset('left')" data-i18n="btnPresetLeft">左半页</button>
-            <button class="btn sm" onclick="applyCropPreset('right')" data-i18n="btnPresetRight">右半页</button>
-            <button class="btn sm" onclick="applyCropPreset('trim')" data-i18n="btnPresetTrim">居中去白边</button>
-            <button class="btn sm" onclick="applyCropPreset('reset')" data-i18n="btnPresetReset">重置选区</button>
+
+          <div class="btn-row" style="margin-top:8px; justify-content:space-between;">
+            <div class="wb-tool-group">
+              <button class="btn sm" type="button" onclick="applyCropPreset('full')" data-i18n="btnPresetFull">全图</button>
+              <button class="btn sm" type="button" onclick="applyCropPreset('left')" data-i18n="btnPresetLeft">左半页</button>
+              <button class="btn sm" type="button" onclick="applyCropPreset('right')" data-i18n="btnPresetRight">右半页</button>
+              <button class="btn sm" type="button" onclick="applyCropPreset('trim')" data-i18n="btnPresetTrim">居中去白边</button>
+              <button class="btn sm primary" type="button" id="btnPresetAutoTrim" onclick="autoTrimCropBox()" data-i18n="btnPresetAutoTrim">智能去白/黑边</button>
+              <button class="btn sm" type="button" id="btnPresetManifestBbox" style="display:none;" onclick="applyManifestBbox()" data-i18n="btnPresetManifestBbox">载入清单选区</button>
+              <button class="btn sm" type="button" onclick="applyCropPreset('reset')" data-i18n="btnPresetReset">重置选区</button>
+            </div>
+            <div class="wb-tool-group">
+              <label for="wb_aspect_ratio" class="muted" data-i18n="lblWbAspect">比例</label>
+              <select id="wb_aspect_ratio" onchange="onWbAspectChange()" style="width:auto; padding:4px 8px; font-size:12px;">
+                <option value="free" data-i18n="optAspectFree">自由</option>
+                <option value="2:3">2:3</option>
+                <option value="3:4">3:4</option>
+                <option value="1:1">1:1</option>
+                <option value="16:9">16:9</option>
+              </select>
+            </div>
           </div>
-          <div class="form-grid" style="margin-top:10px;">
-            <div class="field full">
-              <label data-i18n="lblWbCropOutName">保存裁剪文件名 (存入 work/illustrations/)</label>
-              <div class="inline-row">
-                <input type="text" id="wb_crop_out_name" placeholder="002_illust1.png"/>
-                <button class="btn ok" onclick="saveCroppedImage()" data-i18n="btnSaveCrop">保存裁剪图</button>
+
+          <div class="wb-coords-bar">
+            <div class="wb-coord-field">
+              <label for="wb_coord_x1">X1 (‰)</label>
+              <input type="number" id="wb_coord_x1" min="0" max="990" value="0" onchange="onWbCoordInput()"/>
+            </div>
+            <div class="wb-coord-field">
+              <label for="wb_coord_y1">Y1 (‰)</label>
+              <input type="number" id="wb_coord_y1" min="0" max="990" value="0" onchange="onWbCoordInput()"/>
+            </div>
+            <div class="wb-coord-field">
+              <label for="wb_coord_x2">X2 (‰)</label>
+              <input type="number" id="wb_coord_x2" min="10" max="1000" value="1000" onchange="onWbCoordInput()"/>
+            </div>
+            <div class="wb-coord-field">
+              <label for="wb_coord_y2">Y2 (‰)</label>
+              <input type="number" id="wb_coord_y2" min="10" max="1000" value="1000" onchange="onWbCoordInput()"/>
+            </div>
+            <button class="btn sm" type="button" onclick="setWbAsCover()" data-i18n="btnWbSetCover">设为书籍封面</button>
+          </div>
+
+          <div class="wb-save-grid">
+            <div class="wb-preview-box">
+              <canvas id="wbPreviewCanvas" width="112" height="112"></canvas>
+              <span class="wb-preview-label" id="wbPreviewDims">--</span>
+            </div>
+            <div class="field" style="gap:8px;">
+              <label for="wb_crop_out_name" data-i18n="lblWbCropOutName">保存裁剪文件名 (存入 work/illustrations/)</label>
+              <input type="text" id="wb_crop_out_name" placeholder="002_illust1.png"/>
+              <div class="btn-row" style="margin-top:0;">
+                <button class="btn ok" type="button" onclick="saveCroppedImage()" data-i18n="btnSaveCrop">保存裁剪图</button>
+                <button class="btn primary" type="button" onclick="saveAndInsertCroppedImage()" data-i18n="btnSaveAndInsertCrop">保存并插入 TXT</button>
               </div>
             </div>
+          </div>
+
+          <div class="wb-shortcuts-hint">
+            <span data-i18n="wbShortcutsLabel">快捷键：</span>
+            <span><span class="kbd">←</span>/<span class="kbd">→</span> <span data-i18n="wbKeyNav">切图</span></span>
+            <span><span class="kbd">A</span> <span data-i18n="wbKeyTrim">自动去边</span></span>
+            <span><span class="kbd">R</span> <span data-i18n="wbKeyRot">旋转</span></span>
+            <span><span class="kbd">Ctrl+S</span> <span data-i18n="wbKeySave">保存</span></span>
+            <span><span class="kbd">Ctrl+Z</span> <span data-i18n="wbKeyUndo">撤销</span></span>
+            <span><span class="kbd">Esc</span> <span data-i18n="wbKeyReset">重置</span></span>
           </div>
         </div>
 
@@ -3619,12 +4420,16 @@ HTML_PAGE = r"""<!DOCTYPE html>
               <input type="number" id="wb_insert_line" value="1" min="0"/>
             </div>
             <div class="field full" id="wbInsertQueryRow" style="display:none;">
-              <label data-i18n="lblWbInsertQuery">搜索正文关键词（插入到首次匹配行之后）</label>
-              <input type="text" id="wb_insert_query" data-i18n-ph="phWbInsertQuery" placeholder="输入一段正文关键词..."/>
+              <label data-i18n="lblWbInsertQuery">搜索正文关键词（可预览匹配行并点击定位插入）</label>
+              <div class="inline-row">
+                <input type="text" id="wb_insert_query" data-i18n-ph="phWbInsertQuery" placeholder="输入一段正文关键词..." onkeydown="if(event.key==='Enter'){event.preventDefault();searchWbTxtMatches();}"/>
+                <button class="btn sm" type="button" onclick="searchWbTxtMatches()" data-i18n="btnWbSearchTxt">预览匹配行</button>
+              </div>
+              <div id="wbTxtSearchResults" class="wb-search-results" style="display:none;"></div>
             </div>
           </div>
           <div class="btn-row">
-            <button class="btn primary" onclick="insertIllustrationIntoTxt()" data-i18n="btnInsertIllustTxt">插入【插画：...】到 TXT</button>
+            <button class="btn primary" type="button" onclick="insertIllustrationIntoTxt()" data-i18n="btnInsertIllustTxt">插入【插画：...】到 TXT</button>
           </div>
         </div>
       </div>
@@ -3632,22 +4437,39 @@ HTML_PAGE = r"""<!DOCTYPE html>
   </section>
 
   <!-- PERSISTENT CONSOLE -->
-  <div class="card">
+  <div class="card console-card" id="consoleCard">
     <div style="display:flex; justify-content:space-between; align-items:center; gap:10px; margin-bottom:8px; flex-wrap:wrap;">
-      <div>
+      <div style="display:flex; align-items:center; gap:10px; flex-wrap:wrap; min-width:0;">
         <strong data-i18n="consoleTitle">实时运行日志</strong>
-        <span class="muted" id="consoleCmd" style="margin-left:10px;"></span>
+        <span class="muted" id="consoleCmd" style="font-family:monospace; font-size:11.5px;"></span>
+        <span class="console-preview" id="consolePreview"></span>
       </div>
       <div class="btn-row" style="margin-top:0;">
-        <button class="btn sm danger" onclick="stopJob()" data-i18n="btnStopShort">停止任务</button>
-        <button class="btn sm" onclick="clearConsole()" data-i18n="btnClearLog">清空视图</button>
+        <button class="btn sm" type="button" onclick="copyConsoleLogs()" data-i18n="btnCopyLog">复制日志</button>
+        <button class="btn sm" type="button" id="btnConsoleTall" onclick="toggleConsoleTall()" data-i18n="btnConsoleExpand">放大高度</button>
+        <button class="btn sm" type="button" id="btnConsoleToggle" onclick="toggleConsoleCollapse()" data-i18n="btnConsoleCollapse">折叠</button>
+        <button class="btn sm danger" type="button" onclick="stopJob()" data-i18n="btnStopShort">停止任务</button>
+        <button class="btn sm" type="button" onclick="clearConsole()" data-i18n="btnClearLog">清空视图</button>
       </div>
     </div>
     <div id="consoleBox" class="console-box"></div>
   </div>
 </div>
 
-<div id="toast" class="toast"></div>
+<dialog id="wbLightboxDialog" class="wb-lightbox" onclick="if(event.target===this)this.close()">
+  <div class="wb-lightbox-head">
+    <strong id="wbLightboxTitle">--</strong>
+    <div class="btn-row" style="margin-top:0;">
+      <span class="muted" id="wbLightboxMeta"></span>
+      <button class="btn sm" type="button" onclick="document.getElementById('wbLightboxDialog').close()" data-i18n="btnClose">关闭</button>
+    </div>
+  </div>
+  <div class="wb-lightbox-body">
+    <img id="wbLightboxImg" src="" alt=""/>
+  </div>
+</dialog>
+
+<div id="toast" class="toast" role="status" aria-live="polite"></div>
 
 <script>
 const I18N = {
@@ -4071,6 +4893,43 @@ const I18N = {
     wbCropSourceBtn: "剪裁",
     wbReplaceBtn: "替换为选中图",
     wbDeleteBtn: "删除",
+    wbJumpEditorBtn: "跳到编辑器",
+    wbMissingFileBadge: "缺失",
+    btnWbFilterManifest: "插画页",
+    btnWbZoomFit: "适应",
+    btnWbUndo: "撤销",
+    btnWbRedo: "重做",
+    btnWbOpenSource: "回原图重裁",
+    btnWbLightbox: "大图查看",
+    btnPresetAutoTrim: "智能去白/黑边",
+    btnPresetManifestBbox: "载入清单选区",
+    lblWbAspect: "比例",
+    optAspectFree: "自由",
+    btnWbSetCover: "设为书籍封面",
+    btnSaveAndInsertCrop: "保存并插入 TXT",
+    wbShortcutsLabel: "快捷键：",
+    wbKeyNav: "切图",
+    wbKeyTrim: "自动去边",
+    wbKeyRot: "旋转",
+    wbKeySave: "保存",
+    wbKeyUndo: "撤销",
+    wbKeyReset: "重置",
+    btnWbSearchTxt: "预览匹配行",
+    wbInsertHereBtn: "在此后插入",
+    wbUseLineBtn: "填入行号",
+    msgWbAutoTrimDone: "已自动裁切白/黑边。",
+    msgWbAutoTrimNoop: "未检测到可裁切的均匀边距。",
+    msgWbCoverSet: (name) => `已将「${name}」设为当前项目封面（第 4/5 步已同步）。`,
+    msgWbSearchNone: "TXT 中未找到匹配段落。",
+    msgWbSearchCount: (shown, total) => `找到 ${total} 处匹配（显示前 ${shown} 条），点击可直接插入或定位：`,
+    btnCopyLog: "复制日志",
+    btnConsoleExpand: "放大高度",
+    btnConsoleShrink: "恢复高度",
+    btnConsoleCollapse: "折叠",
+    btnConsoleShow: "展开",
+    msgLogCopied: "运行日志已复制到剪贴板。",
+    msgThemeDark: "已切换至深色主题",
+    msgThemeLight: "已切换至浅色主题",
   },
   en: {
     appTitle: "Multilingual Book & Document Localization Studio",
@@ -4492,10 +5351,116 @@ const I18N = {
     wbCropSourceBtn: "Crop",
     wbReplaceBtn: "Replace w/ Selected",
     wbDeleteBtn: "Delete",
+    wbJumpEditorBtn: "Open in Editor",
+    wbMissingFileBadge: "Missing",
+    btnWbFilterManifest: "Illustrations",
+    btnWbZoomFit: "Fit",
+    btnWbUndo: "Undo",
+    btnWbRedo: "Redo",
+    btnWbOpenSource: "Re-crop Source",
+    btnWbLightbox: "Lightbox",
+    btnPresetAutoTrim: "Auto-Trim Borders",
+    btnPresetManifestBbox: "Manifest BBox",
+    lblWbAspect: "Aspect",
+    optAspectFree: "Free",
+    btnWbSetCover: "Set as Cover",
+    btnSaveAndInsertCrop: "Save & Insert TXT",
+    wbShortcutsLabel: "Shortcuts:",
+    wbKeyNav: "Nav",
+    wbKeyTrim: "Auto-Trim",
+    wbKeyRot: "Rotate",
+    wbKeySave: "Save",
+    wbKeyUndo: "Undo",
+    wbKeyReset: "Reset",
+    btnWbSearchTxt: "Preview Matches",
+    wbInsertHereBtn: "Insert Here",
+    wbUseLineBtn: "Use Line",
+    msgWbAutoTrimDone: "Auto-trimmed uniform margins.",
+    msgWbAutoTrimNoop: "No uniform outer borders detected to trim.",
+    msgWbCoverSet: (name) => `Set "${name}" as book cover (synced to Stages 4 & 5).`,
+    msgWbSearchNone: "No matching paragraphs found in TXT.",
+    msgWbSearchCount: (shown, total) => `Found ${total} match(es) (showing ${shown}). Click to insert or select line:`,
+    btnCopyLog: "Copy Logs",
+    btnConsoleExpand: "Tall View",
+    btnConsoleShrink: "Normal Height",
+    btnConsoleCollapse: "Collapse",
+    btnConsoleShow: "Expand",
+    msgLogCopied: "Console logs copied to clipboard.",
+    msgThemeDark: "Switched to Dark Theme",
+    msgThemeLight: "Switched to Light Theme",
   }
 };
 
 let currentLang = localStorage.getItem("bw_gui_lang") || "zh";
+let currentTheme = localStorage.getItem("bw_gui_theme") || "dark";
+let consoleCollapsed = localStorage.getItem("bw_gui_console_collapsed") === "1";
+let consoleTall = localStorage.getItem("bw_gui_console_tall") === "1";
+
+function applyTheme(theme, opts = {}) {
+  currentTheme = theme === "light" ? "light" : "dark";
+  document.documentElement.dataset.theme = currentTheme;
+  const btn = document.getElementById("themeToggleBtn");
+  if (btn) {
+    btn.textContent = currentTheme === "dark" ? "☀️" : "🌙";
+    btn.title = currentTheme === "dark" ? "Switch to Light Theme" : "Switch to Dark Theme";
+  }
+  if (typeof wbCropImg !== "undefined" && !wbCropImg && typeof drawWbCropCanvas === "function") {
+    drawWbCropCanvas();
+  }
+  if (!opts.silent) {
+    try { localStorage.setItem("bw_gui_theme", currentTheme); } catch {}
+    showToast(t(currentTheme === "dark" ? "msgThemeDark" : "msgThemeLight"));
+  }
+}
+
+function toggleTheme() {
+  applyTheme(currentTheme === "dark" ? "light" : "dark");
+}
+
+function applyConsoleState() {
+  const card = document.getElementById("consoleCard");
+  const box = document.getElementById("consoleBox");
+  const toggleBtn = document.getElementById("btnConsoleToggle");
+  const tallBtn = document.getElementById("btnConsoleTall");
+  if (card) card.classList.toggle("collapsed", consoleCollapsed);
+  if (box) box.classList.toggle("tall", consoleTall);
+  if (toggleBtn) toggleBtn.textContent = t(consoleCollapsed ? "btnConsoleShow" : "btnConsoleCollapse");
+  if (tallBtn) tallBtn.textContent = t(consoleTall ? "btnConsoleShrink" : "btnConsoleExpand");
+}
+
+function toggleConsoleCollapse(forceExpand = false) {
+  consoleCollapsed = forceExpand ? false : !consoleCollapsed;
+  try { localStorage.setItem("bw_gui_console_collapsed", consoleCollapsed ? "1" : "0"); } catch {}
+  applyConsoleState();
+}
+
+function toggleConsoleTall() {
+  consoleTall = !consoleTall;
+  if (consoleTall && consoleCollapsed) consoleCollapsed = false;
+  try {
+    localStorage.setItem("bw_gui_console_tall", consoleTall ? "1" : "0");
+    localStorage.setItem("bw_gui_console_collapsed", consoleCollapsed ? "1" : "0");
+  } catch {}
+  applyConsoleState();
+}
+
+function focusConsolePanel() {
+  toggleConsoleCollapse(true);
+  const card = document.getElementById("consoleCard");
+  if (card) card.scrollIntoView({ behavior: "smooth", block: "nearest" });
+}
+
+async function copyConsoleLogs() {
+  const box = document.getElementById("consoleBox");
+  const text = box ? box.textContent : "";
+  if (!text) return;
+  try {
+    await navigator.clipboard.writeText(text);
+    showToast(t("msgLogCopied"), "ok");
+  } catch {
+    showToast(t("msgLogCopied"));
+  }
+}
 let logCursor = 0;
 let consoleClearedOffset = 0;
 let lastSearchPos = 0;
@@ -4537,7 +5502,14 @@ function applyI18n() {
   renderBrowserSelect();
   if (latestCdpStatus) renderCdpStatus(latestCdpStatus);
   if (latestAssets) renderAssets(latestAssets);
-  if (wbData) renderWbGallery();
+  if (wbData) {
+    renderWbGallery(true);
+    renderWbPlacements();
+  }
+  if (typeof wbZoom !== "undefined" && wbZoom === "fit" && typeof setWbZoom === "function") {
+    setWbZoom("fit");
+  }
+  applyConsoleState();
 }
 
 function toggleLang() {
@@ -4622,12 +5594,13 @@ function switchTab(tabId) {
   }
 }
 
-function showToast(msg) {
+function showToast(msg, kind = "info") {
   const el = document.getElementById("toast");
+  if (!el) return;
   el.textContent = msg;
-  el.style.display = "block";
+  el.className = "toast show" + (kind === "ok" ? " ok" : kind === "error" ? " error" : "");
   clearTimeout(window._toastTimer);
-  window._toastTimer = setTimeout(() => { el.style.display = "none"; }, 2800);
+  window._toastTimer = setTimeout(() => { el.classList.remove("show"); }, 3000);
 }
 
 async function apiGet(url) {
@@ -5089,6 +6062,12 @@ function renderProjects(projects, activeId) {
             <button class="btn sm danger" onclick="deleteProjectRecord(${pidArg})">${escHtml(t("btnRemoveProj"))}</button>
           </div>
         </div>
+        <div class="proj-progress" title="IMG -> OCR -> Translate -> EPUB">
+          <div class="proj-progress-seg ${s.images_count > 0 ? "done" : ""}"></div>
+          <div class="proj-progress-seg ${s.ocr_exists ? "done" : ""}"></div>
+          <div class="proj-progress-seg ${s.gt_input_count > 0 && s.gt_output_count >= s.gt_input_count ? "done" : (s.gt_output_count > 0 || s.gt_input_count > 0 ? "partial" : "")}"></div>
+          <div class="proj-progress-seg ${s.epub_count > 0 ? "done" : (s.txt_count > 0 ? "partial" : "")}"></div>
+        </div>
         <div class="file-meta">img: ${escHtml(p.images_dir)} · work: ${escHtml(p.work_dir)} · gt: ${escHtml(p.galtransl_dir)}${dictMeta}</div>
         <div class="proj-chips">
           <span class="proj-chip ${s.images_count > 0 ? "ok" : ""}">IMG: ${s.images_count || 0}</span>
@@ -5418,11 +6397,16 @@ async function refreshState(pollOnly = false) {
       const atBottom = box.scrollHeight - box.scrollTop - box.clientHeight < 45;
       box.textContent += (box.textContent ? "\n" : "") + job.lines.join("\n");
       if (atBottom) box.scrollTop = box.scrollHeight;
+      const lastLine = job.lines[job.lines.length - 1] || "";
+      const prevEl = document.getElementById("consolePreview");
+      if (prevEl) prevEl.textContent = lastLine;
       logCursor = job.from_line + job.lines.length;
     } else if (job.total_lines < logCursor) {
       // New task reset log lines
       logCursor = 0;
       document.getElementById("consoleBox").textContent = "";
+      const prevEl = document.getElementById("consolePreview");
+      if (prevEl) prevEl.textContent = "";
     }
 
     if (data.assets) {
@@ -5437,17 +6421,20 @@ async function refreshState(pollOnly = false) {
 
 function clearConsole() {
   document.getElementById("consoleBox").textContent = "";
+  const prevEl = document.getElementById("consolePreview");
+  if (prevEl) prevEl.textContent = "";
 }
 
 async function startTask(action, params) {
   try {
     document.getElementById("consoleBox").textContent = "";
     logCursor = 0;
+    toggleConsoleCollapse(true);
     await apiPost("/api/run", { action, params });
-    showToast(t("msgTaskStarted"));
+    showToast(t("msgTaskStarted"), "ok");
     await refreshState(false);
   } catch (err) {
-    alert(err.message);
+    showToast(err.message, "error");
   }
 }
 
@@ -6620,11 +7607,77 @@ document.getElementById("ocr_input_dir").addEventListener("change", e => syncIma
 
 document.getElementById("ep_editor").addEventListener("input", () => { editorDirty = true; });
 document.addEventListener("keydown", e => {
+  const tag = (e.target && e.target.tagName || "").toUpperCase();
+  const isTyping = tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || (e.target && e.target.isContentEditable);
+
   if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "s") {
-    const epTab = document.getElementById("tab-epub").classList.contains("active");
-    if (epTab) {
+    if (document.getElementById("tab-epub")?.classList.contains("active")) {
       e.preventDefault();
       saveEpubTxt();
+      return;
+    }
+    if (document.getElementById("tab-galtransl")?.classList.contains("active")) {
+      e.preventDefault();
+      saveAuxFile();
+      return;
+    }
+    if (document.getElementById("tab-galgame")?.classList.contains("active")) {
+      e.preventDefault();
+      saveGalAuxFile();
+      return;
+    }
+    if (document.getElementById("tab-images")?.classList.contains("active")) {
+      e.preventDefault();
+      saveCroppedImage();
+      return;
+    }
+  }
+
+  // Alt+1..8 quick tab switch across visible tabs
+  if (e.altKey && !e.ctrlKey && !e.metaKey && /^[1-8]$/.test(e.key)) {
+    const visibleTabs = Array.from(document.querySelectorAll(".tab-btn")).filter(b => b.style.display !== "none");
+    const idx = parseInt(e.key, 10) - 1;
+    if (visibleTabs[idx]) {
+      e.preventDefault();
+      switchTab(visibleTabs[idx].dataset.tab);
+      return;
+    }
+  }
+
+  // Image Workbench keyboard shortcuts
+  if (document.getElementById("tab-images")?.classList.contains("active")) {
+    const dlg = document.getElementById("wbLightboxDialog");
+    if (dlg && dlg.open) return;
+    if ((e.ctrlKey || e.metaKey) && !isTyping) {
+      const k = e.key.toLowerCase();
+      if (k === "z" && !e.shiftKey) {
+        e.preventDefault();
+        undoWbCrop();
+        return;
+      }
+      if (k === "y" || (k === "z" && e.shiftKey)) {
+        e.preventDefault();
+        redoWbCrop();
+        return;
+      }
+    }
+    if (!isTyping && !e.ctrlKey && !e.metaKey && !e.altKey) {
+      if (e.key === "ArrowLeft") {
+        e.preventDefault();
+        stepWbGallery(-1);
+      } else if (e.key === "ArrowRight") {
+        e.preventDefault();
+        stepWbGallery(1);
+      } else if (e.key === "Escape") {
+        e.preventDefault();
+        applyCropPreset("reset");
+      } else if (e.key.toLowerCase() === "r") {
+        e.preventDefault();
+        rotateWbImage(90);
+      } else if (e.key.toLowerCase() === "a") {
+        e.preventDefault();
+        autoTrimCropBox();
+      }
     }
   }
 });
@@ -6791,27 +7844,228 @@ async function initGuiSettings() {
 
 // ==================== IMAGE WORKBENCH & CANVAS CROPPER ====================
 let wbData = null;
-let wbFilter = "all";
+let wbFilter = "all"; // all | manifest | cropped | used
+let wbDensity = localStorage.getItem("bw_gui_wb_density") || "md"; // sm | md | lg
 let wbDisplayedGallery = [];
-let wbSelectedItem = null; // { kind: "screenshot"|"cropped", name, path, bbox? }
+let wbSelectedItem = null; // { kind: "screenshot"|"cropped", name, path, bbox?, source_page?, mtime_ms? }
 let wbCropImg = null;
+let wbRotatedCanvas = null;
+let wbRotateDeg = 0; // 0 | 90 | 180 | 270
+let wbZoom = "fit"; // "fit" | 0.5 | 0.75 | 1 | 1.5 | 2
+const WB_ZOOM_STEPS = ["fit", 0.5, 0.75, 1, 1.5, 2];
+let wbAspectRatio = "free";
 let wbCropBox = [0, 0, 1000, 1000]; // normalized 0..1000 [x1, y1, x2, y2]
+let wbCropHistory = [[0, 0, 1000, 1000]];
+let wbCropHistoryIdx = 0;
 let wbDragState = null;
+
+function getWbThumbUrl(path, mtimeMs = 0, w = 320) {
+  const qs = new URLSearchParams({ path: String(path || ""), w: String(w) });
+  if (mtimeMs) qs.set("v", String(mtimeMs));
+  return `/api/image/thumb?${qs.toString()}`;
+}
+
+function getWbFullUrl(path, mtimeMs = 0) {
+  const qs = new URLSearchParams({ path: String(path || "") });
+  if (mtimeMs) qs.set("v", String(mtimeMs));
+  return `/api/image?${qs.toString()}`;
+}
+
+function getWbActiveSourceCanvas() {
+  if (!wbCropImg) return null;
+  if (wbRotateDeg === 0) return wbCropImg;
+  return wbRotatedCanvas || wbCropImg;
+}
+
+function getWbSourceDims() {
+  if (!wbCropImg) return { w: 0, h: 0 };
+  if (wbRotateDeg === 90 || wbRotateDeg === 270) {
+    return { w: wbCropImg.naturalHeight, h: wbCropImg.naturalWidth };
+  }
+  return { w: wbCropImg.naturalWidth, h: wbCropImg.naturalHeight };
+}
+
+function rebuildWbRotatedCanvas() {
+  if (!wbCropImg || wbRotateDeg === 0) {
+    wbRotatedCanvas = null;
+    return;
+  }
+  const rad = (wbRotateDeg * Math.PI) / 180;
+  const swap = wbRotateDeg === 90 || wbRotateDeg === 270;
+  const cw = swap ? wbCropImg.naturalHeight : wbCropImg.naturalWidth;
+  const ch = swap ? wbCropImg.naturalWidth : wbCropImg.naturalHeight;
+  const off = document.createElement("canvas");
+  off.width = cw;
+  off.height = ch;
+  const octx = off.getContext("2d");
+  octx.translate(cw / 2, ch / 2);
+  octx.rotate(rad);
+  octx.drawImage(wbCropImg, -wbCropImg.naturalWidth / 2, -wbCropImg.naturalHeight / 2);
+  wbRotatedCanvas = off;
+}
+
+function resetWbCropHistory(box) {
+  wbCropHistory = [[...box]];
+  wbCropHistoryIdx = 0;
+  updateWbUndoRedoButtons();
+}
+
+function pushWbCropHistory(box) {
+  const rounded = box.map(v => Math.round(v));
+  const cur = wbCropHistory[wbCropHistoryIdx];
+  if (cur && cur.every((v, i) => Math.abs(v - rounded[i]) < 1)) return;
+  wbCropHistory = wbCropHistory.slice(0, wbCropHistoryIdx + 1);
+  wbCropHistory.push([...rounded]);
+  if (wbCropHistory.length > 40) wbCropHistory.shift();
+  wbCropHistoryIdx = wbCropHistory.length - 1;
+  updateWbUndoRedoButtons();
+}
+
+function updateWbUndoRedoButtons() {
+  const uBtn = document.getElementById("btnWbUndo");
+  const rBtn = document.getElementById("btnWbRedo");
+  if (uBtn) uBtn.disabled = wbCropHistoryIdx <= 0;
+  if (rBtn) rBtn.disabled = wbCropHistoryIdx >= wbCropHistory.length - 1;
+}
+
+function undoWbCrop() {
+  if (wbCropHistoryIdx <= 0) return;
+  wbCropHistoryIdx -= 1;
+  wbCropBox = [...wbCropHistory[wbCropHistoryIdx]];
+  updateWbUndoRedoButtons();
+  drawWbCropCanvas();
+  updateWbCropMeta();
+}
+
+function redoWbCrop() {
+  if (wbCropHistoryIdx >= wbCropHistory.length - 1) return;
+  wbCropHistoryIdx += 1;
+  wbCropBox = [...wbCropHistory[wbCropHistoryIdx]];
+  updateWbUndoRedoButtons();
+  drawWbCropCanvas();
+  updateWbCropMeta();
+}
 
 function syncWbTxtPick() {
   const sel = document.getElementById("wb_txt_pick");
   if (sel && sel.value) {
     document.getElementById("wb_txt_path").value = sel.value;
+    const resBox = document.getElementById("wbTxtSearchResults");
+    if (resBox) resBox.style.display = "none";
     refreshImageWorkbench();
   }
 }
 
 function setWbFilter(mode) {
   wbFilter = mode;
-  document.getElementById("wbFilterAll").classList.toggle("primary", mode === "all");
-  document.getElementById("wbFilterCrop").classList.toggle("primary", mode === "cropped");
-  document.getElementById("wbFilterUsed").classList.toggle("primary", mode === "used");
-  renderWbGallery();
+  ["wbFilterAll", "wbFilterManifest", "wbFilterCrop", "wbFilterUsed"].forEach(id => {
+    const el = document.getElementById(id);
+    if (!el) return;
+    const active =
+      (id === "wbFilterAll" && mode === "all") ||
+      (id === "wbFilterManifest" && mode === "manifest") ||
+      (id === "wbFilterCrop" && mode === "cropped") ||
+      (id === "wbFilterUsed" && mode === "used");
+    el.classList.toggle("primary", active);
+  });
+  renderWbGallery(true);
+}
+
+function setWbDensity(size, opts = {}) {
+  wbDensity = ["sm", "md", "lg"].includes(size) ? size : "md";
+  const grid = document.getElementById("wbThumbGrid");
+  if (grid) {
+    grid.classList.remove("size-sm", "size-md", "size-lg");
+    grid.classList.add(`size-${wbDensity}`);
+  }
+  ["sm", "md", "lg"].forEach(s => {
+    const btn = document.getElementById(`wbDens${s[0].toUpperCase()}${s.slice(1)}`);
+    if (btn) btn.classList.toggle("active", s === wbDensity);
+  });
+  if (!opts.silent) {
+    try { localStorage.setItem("bw_gui_wb_density", wbDensity); } catch {}
+  }
+}
+
+function setWbZoom(z) {
+  wbZoom = z;
+  const lbl = document.getElementById("wbZoomLabel");
+  if (lbl) lbl.textContent = z === "fit" ? t("btnWbZoomFit") : `${Math.round(Number(z) * 100)}%`;
+  drawWbCropCanvas();
+}
+
+function adjustWbZoom(delta) {
+  let idx = WB_ZOOM_STEPS.indexOf(wbZoom);
+  if (idx < 0) idx = 0;
+  const next = Math.max(0, Math.min(WB_ZOOM_STEPS.length - 1, idx + delta));
+  setWbZoom(WB_ZOOM_STEPS[next]);
+}
+
+function rotateWbImage(deltaDeg) {
+  if (!wbCropImg) return;
+  wbRotateDeg = (wbRotateDeg + deltaDeg + 360) % 360;
+  const badge = document.getElementById("wbRotBadge");
+  if (badge) badge.textContent = `${wbRotateDeg}°`;
+  rebuildWbRotatedCanvas();
+  wbCropBox = [0, 0, 1000, 1000];
+  resetWbCropHistory(wbCropBox);
+  drawWbCropCanvas();
+  updateWbCropMeta();
+}
+
+function onWbAspectChange() {
+  const sel = document.getElementById("wb_aspect_ratio");
+  wbAspectRatio = sel ? sel.value : "free";
+  if (wbAspectRatio !== "free" && wbCropImg) {
+    wbCropBox = fitBoxToAspect(wbCropBox, wbAspectRatio, "center");
+    pushWbCropHistory(wbCropBox);
+    drawWbCropCanvas();
+    updateWbCropMeta();
+  }
+}
+
+function parseAspectRatioValue(val) {
+  if (!val || val === "free") return 0;
+  const parts = String(val).split(":").map(Number);
+  if (parts.length === 2 && parts[0] > 0 && parts[1] > 0) return parts[0] / parts[1];
+  return 0;
+}
+
+function fitBoxToAspect(box, ratioStr, anchor = "center") {
+  const targetRatio = parseAspectRatioValue(ratioStr);
+  const { w, h } = getWbSourceDims();
+  if (!targetRatio || !w || !h) return box;
+  let [x1, y1, x2, y2] = box;
+  const bwPx = Math.max(8, ((x2 - x1) / 1000) * w);
+  const bhPx = Math.max(8, ((y2 - y1) / 1000) * h);
+  let newWPx = bwPx;
+  let newHPx = bwPx / targetRatio;
+  if (newHPx > bhPx) {
+    newHPx = bhPx;
+    newWPx = bhPx * targetRatio;
+  }
+  const nw = Math.min(1000, (newWPx / w) * 1000);
+  const nh = Math.min(1000, (newHPx / h) * 1000);
+  if (anchor === "center") {
+    const cx = (x1 + x2) / 2;
+    const cy = (y1 + y2) / 2;
+    x1 = Math.max(0, Math.min(1000 - nw, cx - nw / 2));
+    y1 = Math.max(0, Math.min(1000 - nh, cy - nh / 2));
+    return [x1, y1, x1 + nw, y1 + nh];
+  }
+  return [x1, y1, Math.min(1000, x1 + nw), Math.min(1000, y1 + nh)];
+}
+
+function onWbCoordInput() {
+  if (!wbCropImg) return;
+  let x1 = Math.max(0, Math.min(980, Number(document.getElementById("wb_coord_x1")?.value || 0)));
+  let y1 = Math.max(0, Math.min(980, Number(document.getElementById("wb_coord_y1")?.value || 0)));
+  let x2 = Math.max(x1 + 20, Math.min(1000, Number(document.getElementById("wb_coord_x2")?.value || 1000)));
+  let y2 = Math.max(y1 + 20, Math.min(1000, Number(document.getElementById("wb_coord_y2")?.value || 1000)));
+  wbCropBox = [x1, y1, x2, y2];
+  pushWbCropHistory(wbCropBox);
+  drawWbCropCanvas();
+  updateWbCropMeta();
 }
 
 function onWbInsertPosChange() {
@@ -6833,32 +8087,92 @@ async function refreshImageWorkbench() {
     wbData = await apiGet(`/api/images/list?${qs.toString()}`);
     const badge = document.getElementById("wbBackendModeBadge");
     if (badge) badge.textContent = wbData.has_pil ? "Pillow + Canvas" : "Canvas PNG";
-    renderWbGallery();
+    renderWbGallery(true);
     renderWbPlacements();
+    if (wbSelectedItem) {
+      // Refresh selected item metadata (mtime_ms/bbox/source_page) if it still exists
+      const pool = wbSelectedItem.kind === "cropped" ? (wbData.cropped || []) : (wbData.screenshots || []);
+      const refreshed = pool.find(x => x.path === wbSelectedItem.path);
+      if (refreshed) {
+        wbSelectedItem = { ...refreshed, kind: wbSelectedItem.kind };
+        updateWbContextButtons();
+      }
+    }
     if (!wbSelectedItem) {
       const first = (wbData.cropped && wbData.cropped[0]) || (wbData.screenshots && wbData.screenshots[0]);
       if (first) {
         const kind = (wbData.cropped && wbData.cropped[0]) ? "cropped" : "screenshot";
-        selectWbImage(kind, first.name, first.path, first.bbox || null);
+        selectWbImage(kind, first.name, first.path, first.bbox || null, first);
       } else {
         wbCropImg = null;
+        wbRotatedCanvas = null;
         drawWbCropCanvas();
+        drawWbPreviewCanvas();
+        updateWbCropMeta();
       }
     }
   } catch (err) {
-    showToast(err.message);
+    showToast(err.message, "error");
   }
 }
 
-function renderWbGallery() {
+function updateWbFilterCounts() {
+  if (!wbData) return;
+  const shots = wbData.screenshots || [];
+  const crops = wbData.cropped || [];
+  const manifestShots = shots.filter(x => x.in_manifest);
+  const usedCount = crops.filter(x => x.in_txt).length + shots.filter(x => x.in_txt).length;
+  const setTxt = (id, val) => { const el = document.getElementById(id); if (el) el.textContent = String(val); };
+  setTxt("wbCntAll", shots.length);
+  setTxt("wbCntManifest", manifestShots.length);
+  setTxt("wbCntCrop", crops.length);
+  setTxt("wbCntUsed", usedCount);
+}
+
+function updateWbGallerySelectionDom() {
+  const grid = document.getElementById("wbThumbGrid");
+  const navEl = document.getElementById("wbNavIndex");
+  if (!grid) return;
+  let activeIdx = -1;
+  const cards = grid.querySelectorAll(".img-card[data-idx]");
+  cards.forEach(card => {
+    const idx = parseInt(card.dataset.idx, 10);
+    const item = wbDisplayedGallery[idx];
+    const isAct = Boolean(wbSelectedItem && item && item.path === wbSelectedItem.path);
+    card.classList.toggle("active", isAct);
+    if (isAct) activeIdx = idx;
+  });
+  if (navEl) {
+    navEl.textContent = wbDisplayedGallery.length
+      ? `${activeIdx >= 0 ? activeIdx + 1 : 0} / ${wbDisplayedGallery.length}`
+      : "0 / 0";
+  }
+  if (activeIdx >= 0) {
+    const activeCard = grid.querySelector(`.img-card[data-idx="${activeIdx}"]`);
+    if (activeCard && typeof activeCard.scrollIntoView === "function") {
+      activeCard.scrollIntoView({ block: "nearest", inline: "nearest" });
+    }
+  }
+}
+
+function renderWbGallery(rebuildDom = true) {
   const grid = document.getElementById("wbThumbGrid");
   const stats = document.getElementById("wbGalleryStats");
   if (!grid || !wbData) return;
+  updateWbFilterCounts();
+
+  if (!rebuildDom) {
+    updateWbGallerySelectionDom();
+    return;
+  }
+
   const q = (document.getElementById("wb_search").value || "").trim().toLowerCase();
 
   let items = [];
   if (wbFilter === "cropped") {
     items = (wbData.cropped || []).map(x => ({ ...x, kind: "cropped" }));
+  } else if (wbFilter === "manifest") {
+    items = (wbData.screenshots || []).filter(x => x.in_manifest).map(x => ({ ...x, kind: "screenshot" }));
   } else if (wbFilter === "used") {
     const usedShots = (wbData.screenshots || []).filter(x => x.in_txt).map(x => ({ ...x, kind: "screenshot" }));
     const usedCrops = (wbData.cropped || []).filter(x => x.in_txt).map(x => ({ ...x, kind: "cropped" }));
@@ -6878,11 +8192,14 @@ function renderWbGallery() {
 
   if (!items.length) {
     wbDisplayedGallery = [];
-    grid.innerHTML = `<div class="muted" style="grid-column:1/-1; padding:16px; text-align:center;">--</div>`;
+    grid.innerHTML = `<div class="muted" style="grid-column:1/-1; padding:22px; text-align:center;">--</div>`;
+    const navEl = document.getElementById("wbNavIndex");
+    if (navEl) navEl.textContent = "0 / 0";
     return;
   }
 
   wbDisplayedGallery = items;
+  const thumbW = wbDensity === "lg" ? 420 : (wbDensity === "sm" ? 220 : 320);
   grid.innerHTML = items.map((item, idx) => {
     const active = wbSelectedItem && wbSelectedItem.path === item.path ? "active" : "";
     let badge = "";
@@ -6892,26 +8209,45 @@ function renderWbGallery() {
       badge = `<span class="img-badge ok">${escHtml(t("wbBadgeCropped"))}</span>`;
     } else if (item.in_txt) {
       badge = `<span class="img-badge">TXT</span>`;
+    } else if (item.in_manifest) {
+      badge = `<span class="img-badge warn">ILL</span>`;
     }
     const delBtn = item.kind === "cropped"
-      ? `<button class="btn sm danger" style="padding:2px 6px; font-size:10px;" onclick="event.stopPropagation(); deleteWbCroppedByIdx(${idx})">×</button>`
+      ? `<button class="img-card-del" type="button" title="${escHtml(t("wbDeleteBtn"))}" onclick="event.stopPropagation(); deleteWbCroppedByIdx(${idx})">×</button>`
       : "";
     return `
-      <div class="img-card ${active}" onclick="selectWbGalleryIdx(${idx})">
-        <img class="img-thumb" loading="lazy" src="/api/image?path=${encodeURIComponent(item.path)}&t=${Date.now()}" alt="${escHtml(item.name)}"/>
+      <div class="img-card ${active}" data-idx="${idx}" onclick="selectWbGalleryIdx(${idx})" ondblclick="selectWbGalleryIdx(${idx}); openWbLightbox();">
+        <div class="img-thumb-wrap">
+          <img class="img-thumb" loading="lazy" decoding="async" src="${getWbThumbUrl(item.path, item.mtime_ms || 0, thumbW)}" alt="${escHtml(item.name)}"/>
+          ${delBtn}
+        </div>
         <div class="img-card-foot">
-          <span class="img-card-name" title="${escHtml(item.name)}">${escHtml(item.name)}</span>
-          <span style="display:flex; align-items:center; gap:3px;">${badge}${delBtn}</span>
+          <span class="img-card-name" title="${escHtml(item.name)} (${formatBytes(item.size || 0)})">${escHtml(item.name)}</span>
+          <span>${badge}</span>
         </div>
       </div>
     `;
   }).join("");
+  updateWbGallerySelectionDom();
+}
+
+function stepWbGallery(delta) {
+  if (!wbDisplayedGallery.length) return;
+  let cur = wbSelectedItem
+    ? wbDisplayedGallery.findIndex(x => x.path === wbSelectedItem.path)
+    : -1;
+  if (cur < 0) {
+    cur = delta > 0 ? 0 : wbDisplayedGallery.length - 1;
+  } else {
+    cur = (cur + delta + wbDisplayedGallery.length) % wbDisplayedGallery.length;
+  }
+  selectWbGalleryIdx(cur);
 }
 
 function selectWbGalleryIdx(idx) {
   const item = wbDisplayedGallery[idx];
   if (!item) return;
-  selectWbImage(item.kind, item.name, item.path, item.bbox || null);
+  selectWbImage(item.kind, item.name, item.path, item.bbox || null, item);
 }
 
 function deleteWbCroppedByIdx(idx) {
@@ -6922,7 +8258,23 @@ function deleteWbCroppedByIdx(idx) {
 function selectWbPlacementSource(idx) {
   const pl = (wbData && wbData.txt_placements || [])[idx];
   if (!pl || !pl.resolved_path) return;
-  selectWbImage(pl.is_cropped ? "cropped" : "screenshot", pl.page, pl.resolved_path, null);
+  selectWbImage(pl.is_cropped ? "cropped" : "screenshot", pl.page, pl.resolved_path, null, {
+    mtime_ms: pl.resolved_mtime_ms || 0,
+  });
+}
+
+async function jumpWbPlacementToEditor(lineNo) {
+  const wbTxt = (document.getElementById("wb_txt_path")?.value || "").trim();
+  const epInput = document.getElementById("ep_input_txt");
+  switchTab("tab-epub");
+  if (wbTxt && epInput && epInput.value.trim() !== wbTxt) {
+    epInput.value = wbTxt;
+    await loadEpubTxt();
+  } else if (!epFullLines.length && wbTxt) {
+    if (epInput) epInput.value = wbTxt;
+    await loadEpubTxt();
+  }
+  jumpToLine(lineNo);
 }
 
 function renderWbPlacements() {
@@ -6936,23 +8288,26 @@ function renderWbPlacements() {
     return;
   }
   listEl.innerHTML = placements.map((pl, idx) => {
-    const thumb = pl.resolved_path
-      ? `<img class="placement-thumb" loading="lazy" src="/api/image?path=${encodeURIComponent(pl.resolved_path)}&t=${Date.now()}" alt="${escHtml(pl.page)}"/>`
-      : `<div class="placement-thumb" style="display:flex;align-items:center;justify-content:center;font-size:10px;color:var(--muted);">?</div>`;
+    const missing = !pl.resolved_path;
+    const thumb = !missing
+      ? `<img class="placement-thumb" loading="lazy" decoding="async" onclick="selectWbPlacementSource(${idx})" src="${getWbThumbUrl(pl.resolved_path, pl.resolved_mtime_ms || 0, 160)}" alt="${escHtml(pl.page)}"/>`
+      : `<div class="placement-thumb" style="display:flex;align-items:center;justify-content:center;font-size:11px;color:var(--err-text);">!</div>`;
     const snippet = [pl.prev_snippet, pl.next_snippet].filter(Boolean).join(" / ");
     return `
-      <div class="placement-item">
+      <div class="placement-item ${missing ? "missing" : ""}">
         ${thumb}
         <div class="placement-body">
           <div>
             <strong>L${pl.line_no}: ${escHtml(pl.page)}</strong>
             ${pl.is_cropped ? '<span class="img-badge ok" style="margin-left:4px;">crop</span>' : ''}
+            ${missing ? `<span class="img-badge err" style="margin-left:4px;">${escHtml(t("wbMissingFileBadge"))}</span>` : ''}
           </div>
           <div class="placement-snippet" title="${escHtml(snippet)}">${escHtml(snippet || "--")}</div>
           <div class="btn-row" style="margin-top:6px;">
-            ${pl.resolved_path ? `<button class="btn sm" onclick="selectWbPlacementSource(${idx})">${escHtml(t("wbCropSourceBtn"))}</button>` : ""}
-            <button class="btn sm" onclick="replaceTxtPlacement(${pl.line_no})">${escHtml(t("wbReplaceBtn"))}</button>
-            <button class="btn sm danger" onclick="removeTxtPlacement(${pl.line_no})">${escHtml(t("wbDeleteBtn"))}</button>
+            ${!missing ? `<button class="btn xs" type="button" onclick="selectWbPlacementSource(${idx})">${escHtml(t("wbCropSourceBtn"))}</button>` : ""}
+            <button class="btn xs" type="button" onclick="jumpWbPlacementToEditor(${pl.line_no})">${escHtml(t("wbJumpEditorBtn"))}</button>
+            <button class="btn xs" type="button" onclick="replaceTxtPlacement(${pl.line_no})">${escHtml(t("wbReplaceBtn"))}</button>
+            <button class="btn xs danger" type="button" onclick="removeTxtPlacement(${pl.line_no})">${escHtml(t("wbDeleteBtn"))}</button>
           </div>
         </div>
       </div>
@@ -6967,12 +8322,64 @@ function suggestCropFilename(name, kind) {
   return `${stem}_illust1.png`;
 }
 
-function selectWbImage(kind, name, path, bbox) {
-  wbSelectedItem = { kind, name, path, bbox: bbox || null };
+function updateWbContextButtons() {
+  const srcBtn = document.getElementById("btnWbOpenSource");
+  const bboxBtn = document.getElementById("btnPresetManifestBbox");
+  if (srcBtn) {
+    const hasSrc = Boolean(wbSelectedItem && wbSelectedItem.kind === "cropped" && wbSelectedItem.source_page);
+    srcBtn.style.display = hasSrc ? "" : "none";
+  }
+  if (bboxBtn) {
+    const hasBbox = Boolean(wbSelectedItem && Array.isArray(wbSelectedItem.bbox) && wbSelectedItem.bbox.length === 4);
+    bboxBtn.style.display = hasBbox ? "" : "none";
+  }
+}
+
+function openWbSourcePage() {
+  if (!wbSelectedItem || !wbSelectedItem.source_page || !wbData) return;
+  const srcShot = (wbData.screenshots || []).find(s => s.name === wbSelectedItem.source_page);
+  if (!srcShot) {
+    showToast(wbSelectedItem.source_page, "error");
+    return;
+  }
+  const savedBbox = wbSelectedItem.bbox || srcShot.bbox || null;
+  const targetOutName = wbSelectedItem.name;
+  selectWbImage("screenshot", srcShot.name, srcShot.path, savedBbox, srcShot);
+  document.getElementById("wb_crop_out_name").value = targetOutName;
+  if (Array.isArray(savedBbox) && savedBbox.length === 4) {
+    wbCropBox = savedBbox.map(v => Math.max(0, Math.min(1000, Number(v) || 0)));
+    resetWbCropHistory(wbCropBox);
+  }
+}
+
+function applyManifestBbox() {
+  if (!wbSelectedItem || !Array.isArray(wbSelectedItem.bbox) || wbSelectedItem.bbox.length !== 4) return;
+  wbCropBox = wbSelectedItem.bbox.map(v => Math.max(0, Math.min(1000, Number(v) || 0)));
+  pushWbCropHistory(wbCropBox);
+  drawWbCropCanvas();
+  updateWbCropMeta();
+}
+
+function selectWbImage(kind, name, path, bbox, itemMeta = null) {
+  wbSelectedItem = {
+    kind,
+    name,
+    path,
+    bbox: bbox || (itemMeta && itemMeta.bbox) || null,
+    source_page: (itemMeta && itemMeta.source_page) || "",
+    mtime_ms: (itemMeta && itemMeta.mtime_ms) || 0,
+    size: (itemMeta && itemMeta.size) || 0,
+  };
   document.getElementById("wb_insert_page").value = name;
   document.getElementById("wb_crop_out_name").value = suggestCropFilename(name, kind);
+  wbRotateDeg = 0;
+  wbRotatedCanvas = null;
+  const rotBadge = document.getElementById("wbRotBadge");
+  if (rotBadge) rotBadge.textContent = "0°";
   wbCropBox = [0, 0, 1000, 1000];
-  renderWbGallery();
+  resetWbCropHistory(wbCropBox);
+  updateWbContextButtons();
+  updateWbGallerySelectionDom();
 
   const img = new Image();
   img.onload = () => {
@@ -6982,22 +8389,92 @@ function selectWbImage(kind, name, path, bbox) {
   };
   img.onerror = () => {
     wbCropImg = null;
+    wbRotatedCanvas = null;
     drawWbCropCanvas();
+    drawWbPreviewCanvas();
   };
-  img.src = `/api/image?path=${encodeURIComponent(path)}&t=${Date.now()}`;
+  img.src = getWbFullUrl(path, wbSelectedItem.mtime_ms || Date.now());
+}
+
+function openWbLightbox() {
+  if (!wbSelectedItem) {
+    showToast(t("msgWbSelectFirst"));
+    return;
+  }
+  const dlg = document.getElementById("wbLightboxDialog");
+  const img = document.getElementById("wbLightboxImg");
+  const title = document.getElementById("wbLightboxTitle");
+  const meta = document.getElementById("wbLightboxMeta");
+  if (!dlg || !img) return;
+  if (title) title.textContent = wbSelectedItem.name;
+  const dims = getWbSourceDims();
+  if (meta) {
+    const parts = [];
+    if (dims.w && dims.h) parts.push(`${dims.w}×${dims.h}px`);
+    if (wbSelectedItem.size) parts.push(formatBytes(wbSelectedItem.size));
+    meta.textContent = parts.join(" · ");
+  }
+  img.src = getWbFullUrl(wbSelectedItem.path, wbSelectedItem.mtime_ms || Date.now());
+  if (typeof dlg.showModal === "function") {
+    if (!dlg.open) dlg.showModal();
+  } else {
+    dlg.setAttribute("open", "");
+  }
+}
+
+function syncWbCoordInputs() {
+  const [x1, y1, x2, y2] = wbCropBox.map(v => Math.round(v));
+  const setVal = (id, v) => {
+    const el = document.getElementById(id);
+    if (el && document.activeElement !== el) el.value = String(v);
+  };
+  setVal("wb_coord_x1", x1);
+  setVal("wb_coord_y1", y1);
+  setVal("wb_coord_x2", x2);
+  setVal("wb_coord_y2", y2);
+}
+
+function drawWbPreviewCanvas() {
+  const pCanvas = document.getElementById("wbPreviewCanvas");
+  const pDims = document.getElementById("wbPreviewDims");
+  if (!pCanvas) return;
+  const pctx = pCanvas.getContext("2d");
+  const src = getWbActiveSourceCanvas();
+  const { w, h } = getWbSourceDims();
+  pctx.clearRect(0, 0, pCanvas.width, pCanvas.height);
+  if (!src || !w || !h) {
+    if (pDims) pDims.textContent = "--";
+    return;
+  }
+  const [x1, y1, x2, y2] = wbCropBox;
+  const sx = Math.max(0, Math.round(w * (x1 / 1000)));
+  const sy = Math.max(0, Math.round(h * (y1 / 1000)));
+  const sw = Math.max(1, Math.min(w - sx, Math.round(w * ((x2 - x1) / 1000))));
+  const sh = Math.max(1, Math.min(h - sy, Math.round(h * ((y2 - y1) / 1000))));
+  const scale = Math.min(112 / sw, 112 / sh);
+  const dw = Math.max(1, Math.round(sw * scale));
+  const dh = Math.max(1, Math.round(sh * scale));
+  pCanvas.width = dw;
+  pCanvas.height = dh;
+  pctx.drawImage(src, sx, sy, sw, sh, 0, 0, dw, dh);
+  if (pDims) pDims.textContent = `${sw}×${sh}`;
 }
 
 function updateWbCropMeta() {
   const el = document.getElementById("wbCropMeta");
+  syncWbCoordInputs();
+  drawWbPreviewCanvas();
   if (!el) return;
   if (!wbCropImg || !wbSelectedItem) {
     el.textContent = "--";
     return;
   }
+  const { w, h } = getWbSourceDims();
   const [x1, y1, x2, y2] = wbCropBox.map(v => Math.round(v));
-  const pw = Math.max(1, Math.round(wbCropImg.naturalWidth * (x2 - x1) / 1000));
-  const ph = Math.max(1, Math.round(wbCropImg.naturalHeight * (y2 - y1) / 1000));
-  el.textContent = `${wbSelectedItem.name} (${wbCropImg.naturalWidth}×${wbCropImg.naturalHeight}) | [${x1}, ${y1}, ${x2}, ${y2}] -> ${pw}×${ph}px`;
+  const pw = Math.max(1, Math.round(w * (x2 - x1) / 1000));
+  const ph = Math.max(1, Math.round(h * (y2 - y1) / 1000));
+  const rotTxt = wbRotateDeg ? ` · ${wbRotateDeg}°` : "";
+  el.textContent = `${wbSelectedItem.name} (${w}×${h}${rotTxt}) | [${x1}, ${y1}, ${x2}, ${y2}] -> ${pw}×${ph}px`;
 }
 
 function applyCropPreset(preset) {
@@ -7005,38 +8482,153 @@ function applyCropPreset(preset) {
   else if (preset === "left") wbCropBox = [0, 0, 500, 1000];
   else if (preset === "right") wbCropBox = [500, 0, 1000, 1000];
   else if (preset === "trim") wbCropBox = [80, 60, 920, 940];
+  pushWbCropHistory(wbCropBox);
   drawWbCropCanvas();
   updateWbCropMeta();
+}
+
+function autoTrimCropBox() {
+  const src = getWbActiveSourceCanvas();
+  const { w, h } = getWbSourceDims();
+  if (!src || !w || !h) {
+    showToast(t("msgWbSelectFirst"));
+    return;
+  }
+  const maxSample = 640;
+  const scale = Math.min(maxSample / w, maxSample / h, 1);
+  const sw = Math.max(16, Math.round(w * scale));
+  const sh = Math.max(16, Math.round(h * scale));
+  const off = document.createElement("canvas");
+  off.width = sw;
+  off.height = sh;
+  const octx = off.getContext("2d", { willReadFrequently: true });
+  octx.drawImage(src, 0, 0, sw, sh);
+  let data;
+  try {
+    data = octx.getImageData(0, 0, sw, sh).data;
+  } catch {
+    showToast(t("msgWbAutoTrimNoop"));
+    return;
+  }
+
+  // Sample 4 corners to classify background as light or dark
+  const cornerPts = [[1, 1], [sw - 2, 1], [1, sh - 2], [sw - 2, sh - 2]];
+  let lumSum = 0;
+  cornerPts.forEach(([cx, cy]) => {
+    const o = (cy * sw + cx) * 4;
+    lumSum += 0.299 * data[o] + 0.587 * data[o + 1] + 0.114 * data[o + 2];
+  });
+  const avgCornerLum = lumSum / cornerPts.length;
+  const isLightBg = avgCornerLum >= 200;
+  const isDarkBg = avgCornerLum <= 45;
+
+  const isBgPixel = (x, y) => {
+    const o = (y * sw + x) * 4;
+    const r = data[o], g = data[o + 1], b = data[o + 2], a = data[o + 3];
+    if (a < 20) return true;
+    if (isLightBg) return r >= 238 && g >= 238 && b >= 238;
+    if (isDarkBg) return r <= 24 && g <= 24 && b <= 24;
+    return (r >= 244 && g >= 244 && b >= 244) || (r <= 14 && g <= 14 && b <= 14);
+  };
+
+  const rowHasContent = (y) => {
+    let nonBg = 0;
+    const thresh = Math.max(2, Math.floor(sw * 0.015));
+    for (let x = 0; x < sw; x++) {
+      if (!isBgPixel(x, y)) {
+        nonBg++;
+        if (nonBg >= thresh) return true;
+      }
+    }
+    return false;
+  };
+
+  const colHasContent = (x, yTop, yBot) => {
+    let nonBg = 0;
+    const span = Math.max(1, yBot - yTop + 1);
+    const thresh = Math.max(2, Math.floor(span * 0.015));
+    for (let y = yTop; y <= yBot; y++) {
+      if (!isBgPixel(x, y)) {
+        nonBg++;
+        if (nonBg >= thresh) return true;
+      }
+    }
+    return false;
+  };
+
+  let top = 0;
+  while (top < sh - 4 && !rowHasContent(top)) top++;
+  let bottom = sh - 1;
+  while (bottom > top + 4 && !rowHasContent(bottom)) bottom--;
+  let left = 0;
+  while (left < sw - 4 && !colHasContent(left, top, bottom)) left++;
+  let right = sw - 1;
+  while (right > left + 4 && !colHasContent(right, top, bottom)) right--;
+
+  if (right - left < 8 || bottom - top < 8) {
+    showToast(t("msgWbAutoTrimNoop"));
+    return;
+  }
+
+  const pad = 3; // 3 per-mille breathing pad
+  const x1 = Math.max(0, Math.round((left / sw) * 1000) - pad);
+  const y1 = Math.max(0, Math.round((top / sh) * 1000) - pad);
+  const x2 = Math.min(1000, Math.round(((right + 1) / sw) * 1000) + pad);
+  const y2 = Math.min(1000, Math.round(((bottom + 1) / sh) * 1000) + pad);
+
+  if (x1 <= 4 && y1 <= 4 && x2 >= 996 && y2 >= 996) {
+    showToast(t("msgWbAutoTrimNoop"));
+    return;
+  }
+
+  wbCropBox = [x1, y1, x2, y2];
+  pushWbCropHistory(wbCropBox);
+  drawWbCropCanvas();
+  updateWbCropMeta();
+  showToast(t("msgWbAutoTrimDone"), "ok");
 }
 
 function drawWbCropCanvas() {
   const canvas = document.getElementById("wbCropCanvas");
   if (!canvas) return;
   const ctx = canvas.getContext("2d");
-  if (!wbCropImg) {
-    canvas.width = 480;
-    canvas.height = 280;
-    ctx.fillStyle = "#0b1120";
+  const src = getWbActiveSourceCanvas();
+  const { w, h } = getWbSourceDims();
+
+  if (!src || !w || !h) {
+    canvas.width = 520;
+    canvas.height = 300;
+    canvas.style.width = "520px";
+    canvas.style.height = "300px";
+    ctx.fillStyle = currentTheme === "light" ? "#e2e8f0" : "#0b1120";
     ctx.fillRect(0, 0, canvas.width, canvas.height);
-    ctx.fillStyle = "#94a3b8";
+    ctx.fillStyle = currentTheme === "light" ? "#475569" : "#94a3b8";
     ctx.font = "13px sans-serif";
     ctx.textAlign = "center";
     ctx.fillText(t("msgWbSelectFirst"), canvas.width / 2, canvas.height / 2);
     return;
   }
 
-  const maxW = 720;
-  const maxH = 520;
-  const scale = Math.min(maxW / wbCropImg.naturalWidth, maxH / wbCropImg.naturalHeight, 1.0);
-  const cw = Math.max(1, Math.round(wbCropImg.naturalWidth * scale));
-  const ch = Math.max(1, Math.round(wbCropImg.naturalHeight * scale));
+  const stage = document.getElementById("wbCropStage");
+  const stageW = Math.max(420, (stage ? stage.clientWidth : 740) - 28);
+  const stageH = 540;
+  let scale;
+  if (wbZoom === "fit") {
+    scale = Math.min(stageW / w, stageH / h, 1.0);
+  } else {
+    scale = Math.max(0.2, Math.min(2.5, Number(wbZoom) || 1.0));
+  }
+  const cw = Math.max(1, Math.round(w * scale));
+  const ch = Math.max(1, Math.round(h * scale));
   if (canvas.width !== cw || canvas.height !== ch) {
     canvas.width = cw;
     canvas.height = ch;
   }
+  canvas.style.width = `${cw}px`;
+  canvas.style.height = `${ch}px`;
 
   ctx.clearRect(0, 0, cw, ch);
-  ctx.drawImage(wbCropImg, 0, 0, cw, ch);
+  ctx.drawImage(src, 0, 0, cw, ch);
 
   const sx1 = (wbCropBox[0] / 1000) * cw;
   const sy1 = (wbCropBox[1] / 1000) * ch;
@@ -7046,26 +8638,73 @@ function drawWbCropCanvas() {
   const sh = sy2 - sy1;
 
   // Dim outside region
-  ctx.fillStyle = "rgba(0, 0, 0, 0.52)";
+  ctx.fillStyle = "rgba(2, 6, 23, 0.54)";
   ctx.fillRect(0, 0, cw, sy1);
   ctx.fillRect(0, sy2, cw, ch - sy2);
   ctx.fillRect(0, sy1, sx1, sh);
   ctx.fillRect(sx2, sy1, cw - sx2, sh);
 
-  // Selection border
+  // Rule-of-thirds subtle guides inside selection
+  if (sw > 48 && sh > 48) {
+    ctx.save();
+    ctx.strokeStyle = "rgba(255, 255, 255, 0.28)";
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    ctx.moveTo(sx1 + sw / 3, sy1); ctx.lineTo(sx1 + sw / 3, sy2);
+    ctx.moveTo(sx1 + (2 * sw) / 3, sy1); ctx.lineTo(sx1 + (2 * sw) / 3, sy2);
+    ctx.moveTo(sx1, sy1 + sh / 3); ctx.lineTo(sx2, sy1 + sh / 3);
+    ctx.moveTo(sx1, sy1 + (2 * sh) / 3); ctx.lineTo(sx2, sy1 + (2 * sh) / 3);
+    ctx.stroke();
+    ctx.restore();
+  }
+
+  // Selection border (double-stroke for high contrast on both light & dark artwork)
   ctx.save();
+  ctx.strokeStyle = "rgba(15, 23, 42, 0.8)";
+  ctx.lineWidth = 3;
+  ctx.strokeRect(sx1, sy1, sw, sh);
   ctx.strokeStyle = "#38bdf8";
-  ctx.lineWidth = 2;
+  ctx.lineWidth = 1.8;
   ctx.setLineDash([6, 4]);
   ctx.strokeRect(sx1, sy1, sw, sh);
   ctx.restore();
 
-  // 4 corner handles
-  const hs = 8;
-  ctx.fillStyle = "#38bdf8";
-  [[sx1, sy1], [sx2, sy1], [sx1, sy2], [sx2, sy2]].forEach(([hx, hy]) => {
+  // 8 handles: 4 corners + 4 edge midpoints
+  const mx = (sx1 + sx2) / 2;
+  const my = (sy1 + sy2) / 2;
+  const handles = [
+    [sx1, sy1, 9], [sx2, sy1, 9], [sx1, sy2, 9], [sx2, sy2, 9],
+    [mx, sy1, 7], [mx, sy2, 7], [sx1, my, 7], [sx2, my, 7],
+  ];
+  ctx.save();
+  handles.forEach(([hx, hy, hs]) => {
+    ctx.fillStyle = "#38bdf8";
+    ctx.strokeStyle = "#ffffff";
+    ctx.lineWidth = 1.5;
     ctx.fillRect(hx - hs / 2, hy - hs / 2, hs, hs);
+    ctx.strokeRect(hx - hs / 2, hy - hs / 2, hs, hs);
   });
+  ctx.restore();
+
+  // Floating live pixel size pill on selection
+  const pw = Math.max(1, Math.round(w * ((wbCropBox[2] - wbCropBox[0]) / 1000)));
+  const ph = Math.max(1, Math.round(h * ((wbCropBox[3] - wbCropBox[1]) / 1000)));
+  const badgeText = `${pw} × ${ph} px`;
+  ctx.save();
+  ctx.font = "600 11px ui-monospace, SFMono-Regular, Consolas, monospace";
+  const tw = ctx.measureText(badgeText).width + 12;
+  const th = 20;
+  const bx = Math.max(4, Math.min(cw - tw - 4, sx1 + 6));
+  const by = sy1 > th + 6 ? sy1 - th - 4 : sy1 + 6;
+  ctx.fillStyle = "rgba(15, 23, 42, 0.84)";
+  ctx.fillRect(bx, by, tw, th);
+  ctx.strokeStyle = "rgba(56, 189, 248, 0.7)";
+  ctx.lineWidth = 1;
+  ctx.strokeRect(bx, by, tw, th);
+  ctx.fillStyle = "#f8fafc";
+  ctx.textBaseline = "middle";
+  ctx.fillText(badgeText, bx + 6, by + th / 2);
+  ctx.restore();
 }
 
 (function initWbCropCanvasEvents() {
@@ -7079,22 +8718,44 @@ function drawWbCropCanvas() {
     return [nx, ny];
   }
 
-  function hitCorner(nx, ny) {
-    const tol = 28;
+  function hitHandle(nx, ny) {
+    const rect = canvas.getBoundingClientRect();
+    const tolX = (14 / Math.max(1, rect.width)) * 1000;
+    const tolY = (14 / Math.max(1, rect.height)) * 1000;
     const [x1, y1, x2, y2] = wbCropBox;
-    if (Math.abs(nx - x1) < tol && Math.abs(ny - y1) < tol) return "nw";
-    if (Math.abs(nx - x2) < tol && Math.abs(ny - y1) < tol) return "ne";
-    if (Math.abs(nx - x1) < tol && Math.abs(ny - y2) < tol) return "sw";
-    if (Math.abs(nx - x2) < tol && Math.abs(ny - y2) < tol) return "se";
+    const mx = (x1 + x2) / 2;
+    const my = (y1 + y2) / 2;
+    // Corners first
+    if (Math.abs(nx - x1) < tolX && Math.abs(ny - y1) < tolY) return "nw";
+    if (Math.abs(nx - x2) < tolX && Math.abs(ny - y1) < tolY) return "ne";
+    if (Math.abs(nx - x1) < tolX && Math.abs(ny - y2) < tolY) return "sw";
+    if (Math.abs(nx - x2) < tolX && Math.abs(ny - y2) < tolY) return "se";
+    // Edge midpoints & borders
+    if (Math.abs(nx - mx) < tolX * 1.5 && Math.abs(ny - y1) < tolY) return "n";
+    if (Math.abs(nx - mx) < tolX * 1.5 && Math.abs(ny - y2) < tolY) return "s";
+    if (Math.abs(nx - x1) < tolX && Math.abs(ny - my) < tolY * 1.5) return "w";
+    if (Math.abs(nx - x2) < tolX && Math.abs(ny - my) < tolY * 1.5) return "e";
+    if (nx > x1 && nx < x2 && Math.abs(ny - y1) < tolY * 0.7) return "n";
+    if (nx > x1 && nx < x2 && Math.abs(ny - y2) < tolY * 0.7) return "s";
+    if (ny > y1 && ny < y2 && Math.abs(nx - x1) < tolX * 0.7) return "w";
+    if (ny > y1 && ny < y2 && Math.abs(nx - x2) < tolX * 0.7) return "e";
     if (nx > x1 && nx < x2 && ny > y1 && ny < y2) return "move";
     return "new";
   }
+
+  const CURSOR_MAP = {
+    nw: "nwse-resize", se: "nwse-resize",
+    ne: "nesw-resize", sw: "nesw-resize",
+    n: "ns-resize", s: "ns-resize",
+    e: "ew-resize", w: "ew-resize",
+    move: "move", new: "crosshair",
+  };
 
   canvas.addEventListener("pointerdown", evt => {
     if (!wbCropImg) return;
     canvas.setPointerCapture(evt.pointerId);
     const [nx, ny] = toNormCoords(evt);
-    const mode = hitCorner(nx, ny);
+    const mode = hitHandle(nx, ny);
     wbDragState = {
       mode,
       startX: nx,
@@ -7104,8 +8765,13 @@ function drawWbCropCanvas() {
   });
 
   canvas.addEventListener("pointermove", evt => {
-    if (!wbDragState || !wbCropImg) return;
+    if (!wbCropImg) return;
     const [nx, ny] = toNormCoords(evt);
+    if (!wbDragState) {
+      const hoverMode = hitHandle(nx, ny);
+      canvas.style.cursor = CURSOR_MAP[hoverMode] || "crosshair";
+      return;
+    }
     const { mode, startX, startY, origBox } = wbDragState;
     const minSpan = 20;
     let [x1, y1, x2, y2] = origBox;
@@ -7127,7 +8793,11 @@ function drawWbCropCanvas() {
     }
 
     if (x2 - x1 >= minSpan && y2 - y1 >= minSpan) {
-      wbCropBox = [x1, y1, x2, y2];
+      let nextBox = [x1, y1, x2, y2];
+      if (wbAspectRatio !== "free" && mode !== "move") {
+        nextBox = fitBoxToAspect(nextBox, wbAspectRatio, "topleft");
+      }
+      wbCropBox = nextBox;
       drawWbCropCanvas();
       updateWbCropMeta();
     }
@@ -7136,34 +8806,46 @@ function drawWbCropCanvas() {
   function endDrag() {
     if (wbDragState) {
       wbDragState = null;
+      pushWbCropHistory(wbCropBox);
       updateWbCropMeta();
     }
   }
   canvas.addEventListener("pointerup", endDrag);
   canvas.addEventListener("pointercancel", endDrag);
+
+  const stage = document.getElementById("wbCropStage");
+  if (stage) {
+    stage.addEventListener("wheel", evt => {
+      if (!evt.ctrlKey || !wbCropImg) return;
+      evt.preventDefault();
+      adjustWbZoom(evt.deltaY < 0 ? 1 : -1);
+    }, { passive: false });
+  }
 })();
 
 function renderCroppedDataUrl() {
-  if (!wbCropImg) return "";
+  const src = getWbActiveSourceCanvas();
+  const { w, h } = getWbSourceDims();
+  if (!src || !w || !h) return "";
   const [x1, y1, x2, y2] = wbCropBox;
-  const px1 = Math.max(0, Math.round(wbCropImg.naturalWidth * (x1 / 1000)));
-  const py1 = Math.max(0, Math.round(wbCropImg.naturalHeight * (y1 / 1000)));
-  const px2 = Math.min(wbCropImg.naturalWidth, Math.round(wbCropImg.naturalWidth * (x2 / 1000)));
-  const py2 = Math.min(wbCropImg.naturalHeight, Math.round(wbCropImg.naturalHeight * (y2 / 1000)));
-  const w = Math.max(1, px2 - px1);
-  const h = Math.max(1, py2 - py1);
+  const px1 = Math.max(0, Math.round(w * (x1 / 1000)));
+  const py1 = Math.max(0, Math.round(h * (y1 / 1000)));
+  const px2 = Math.min(w, Math.round(w * (x2 / 1000)));
+  const py2 = Math.min(h, Math.round(h * (y2 / 1000)));
+  const cw = Math.max(1, px2 - px1);
+  const ch = Math.max(1, py2 - py1);
   const off = document.createElement("canvas");
-  off.width = w;
-  off.height = h;
+  off.width = cw;
+  off.height = ch;
   const octx = off.getContext("2d");
-  octx.drawImage(wbCropImg, px1, py1, w, h, 0, 0, w, h);
+  octx.drawImage(src, px1, py1, cw, ch, 0, 0, cw, ch);
   return off.toDataURL("image/png");
 }
 
-async function saveCroppedImage() {
+async function saveCroppedImage(opts = {}) {
   if (!wbSelectedItem || !wbCropImg) {
     showToast(t("msgWbSelectFirst"));
-    return;
+    return null;
   }
   const workDir = (document.getElementById("wb_work_dir").value || "work").trim().replace(/[/\\]+$/, "");
   const outName = (document.getElementById("wb_crop_out_name").value || "").trim();
@@ -7175,15 +8857,100 @@ async function saveCroppedImage() {
       illustrations_dir: `${workDir}/illustrations`,
       output_name: outName,
       bbox,
+      rotate: wbRotateDeg,
       cropped_data_url: croppedDataUrl,
     });
     document.getElementById("wb_insert_page").value = res.name;
-    showToast(t("msgWbCropSaved", res.name, res.method));
-    wbSelectedItem = { kind: "cropped", name: res.name, path: res.path, bbox: null };
+    showToast(t("msgWbCropSaved", res.name, res.method), "ok");
+    wbSelectedItem = { kind: "cropped", name: res.name, path: res.path, bbox: null, mtime_ms: Date.now() };
     await refreshImageWorkbench();
-    selectWbImage("cropped", res.name, res.path, null);
+    const refreshed = (wbData && wbData.cropped || []).find(c => c.name === res.name);
+    selectWbImage("cropped", res.name, res.path, null, refreshed || { mtime_ms: Date.now() });
+    if (opts.andInsert) {
+      await insertIllustrationIntoTxt();
+    }
+    return res;
   } catch (err) {
-    showToast(err.message);
+    showToast(err.message, "error");
+    return null;
+  }
+}
+
+async function saveAndInsertCroppedImage() {
+  await saveCroppedImage({ andInsert: true });
+}
+
+function setWbAsCover() {
+  const page = (document.getElementById("wb_insert_page")?.value || (wbSelectedItem && wbSelectedItem.name) || "").trim();
+  if (!page) {
+    showToast(t("msgWbSelectFirst"));
+    return;
+  }
+  ["ep_cover", "rec_cover", "proj_cover"].forEach(id => {
+    const el = document.getElementById(id);
+    if (el) el.value = page;
+  });
+  showToast(t("msgWbCoverSet", page), "ok");
+}
+
+async function searchWbTxtMatches() {
+  const txtPath = (document.getElementById("wb_txt_path")?.value || "").trim();
+  const query = (document.getElementById("wb_insert_query")?.value || "").trim();
+  const resBox = document.getElementById("wbTxtSearchResults");
+  if (!resBox) return;
+  if (!query) {
+    resBox.style.display = "none";
+    return;
+  }
+  try {
+    const qs = new URLSearchParams({ txt_path: txtPath, q: query, limit: "25" });
+    const data = await apiGet(`/api/images/txt_search?${qs.toString()}`);
+    resBox.style.display = "flex";
+    const hits = data.matches || [];
+    if (!hits.length) {
+      resBox.innerHTML = `<div class="muted" style="padding:6px;">${escHtml(t("msgWbSearchNone"))}</div>`;
+      return;
+    }
+    const header = `<div class="muted" style="padding:2px 4px;">${escHtml(t("msgWbSearchCount", hits.length, data.total_matches || hits.length))}</div>`;
+    resBox.innerHTML = header + hits.map(h => `
+      <div class="wb-search-hit">
+        <span class="wb-search-hit-text" title="${escHtml(h.text)}"><strong>L${h.line_no}</strong>: ${escHtml(h.text)}</span>
+        <span class="wb-tool-group" style="flex-shrink:0;">
+          <button class="btn xs" type="button" onclick="useWbSearchHitLine(${h.line_no})">${escHtml(t("wbUseLineBtn"))}</button>
+          <button class="btn xs primary" type="button" onclick="insertWbAtExactLine(${h.line_no})">${escHtml(t("wbInsertHereBtn"))}</button>
+        </span>
+      </div>
+    `).join("");
+  } catch (err) {
+    showToast(err.message, "error");
+  }
+}
+
+function useWbSearchHitLine(lineNo) {
+  document.getElementById("wb_insert_pos").value = "after_line";
+  document.getElementById("wb_insert_line").value = String(lineNo);
+  onWbInsertPosChange();
+}
+
+async function insertWbAtExactLine(lineNo) {
+  const txtPath = (document.getElementById("wb_txt_path").value || "").trim();
+  const page = (document.getElementById("wb_insert_page").value || "").trim();
+  if (!page) {
+    showToast(t("msgWbSelectFirst"));
+    return;
+  }
+  try {
+    const res = await apiPost("/api/images/txt_action", {
+      txt_path: txtPath,
+      action: "insert",
+      page,
+      position: "after_line",
+      line_no: lineNo,
+    });
+    showToast(t("msgWbTxtUpdated", res.line_no), "ok");
+    await refreshImageWorkbench();
+  } catch (err) {
+    showToast(err.message, "error");
   }
 }
 
@@ -7194,13 +8961,13 @@ async function deleteWbCropped(filename) {
       illustrations_dir: `${workDir}/illustrations`,
       filename,
     });
-    showToast(t("msgWbCropDeleted", filename));
+    showToast(t("msgWbCropDeleted", filename), "ok");
     if (wbSelectedItem && wbSelectedItem.name === filename) {
       wbSelectedItem = null;
     }
     await refreshImageWorkbench();
   } catch (err) {
-    showToast(err.message);
+    showToast(err.message, "error");
   }
 }
 
@@ -7219,10 +8986,10 @@ async function insertIllustrationIntoTxt() {
       line_no: lineNo,
       query,
     });
-    showToast(t("msgWbTxtUpdated", res.line_no));
+    showToast(t("msgWbTxtUpdated", res.line_no), "ok");
     await refreshImageWorkbench();
   } catch (err) {
-    showToast(err.message);
+    showToast(err.message, "error");
   }
 }
 
@@ -7234,10 +9001,10 @@ async function removeTxtPlacement(lineNo) {
       action: "remove",
       line_no: lineNo,
     });
-    showToast(t("msgWbTxtUpdated", lineNo));
+    showToast(t("msgWbTxtUpdated", lineNo), "ok");
     await refreshImageWorkbench();
   } catch (err) {
-    showToast(err.message);
+    showToast(err.message, "error");
   }
 }
 
@@ -7255,15 +9022,18 @@ async function replaceTxtPlacement(lineNo) {
       page,
       line_no: lineNo,
     });
-    showToast(t("msgWbTxtUpdated", lineNo));
+    showToast(t("msgWbTxtUpdated", lineNo), "ok");
     await refreshImageWorkbench();
   } catch (err) {
-    showToast(err.message);
+    showToast(err.message, "error");
   }
 }
 
+applyTheme(currentTheme, { silent: true });
+setWbDensity(wbDensity, { silent: true });
 initGuiSettings();
 applyI18n();
+applyConsoleState();
 refreshState(false);
 setInterval(() => refreshState(true), 1200);
 </script>
@@ -7418,6 +9188,7 @@ class PipelineRequestHandler(BaseHTTPRequestHandler):
 
         if parsed.path == "/api/image":
             raw_path = qs.get("path", [""])[0]
+            ver = qs.get("v", [""])[0]
             try:
                 p = resolve_safe_path(raw_path)
                 if not p.is_file() or p.suffix.lower() not in IMAGE_EXTS:
@@ -7429,7 +9200,28 @@ class PipelineRequestHandler(BaseHTTPRequestHandler):
                 self.send_response(HTTPStatus.OK)
                 self.send_header("Content-Type", mime)
                 self.send_header("Content-Length", str(len(data)))
-                self.send_header("Cache-Control", "no-cache")
+                self.send_header("Cache-Control", "public, max-age=31536000, immutable" if ver else "no-cache")
+                self.end_headers()
+                self.wfile.write(data)
+            except Exception as exc:
+                self.send_error(HTTPStatus.BAD_REQUEST, html.escape(str(exc)))
+            return
+
+        if parsed.path == "/api/image/thumb":
+            raw_path = qs.get("path", [""])[0]
+            ver = qs.get("v", [""])[0]
+            raw_w = qs.get("w", ["320"])[0]
+            try:
+                p = resolve_safe_path(raw_path)
+                if not p.is_file() or p.suffix.lower() not in IMAGE_EXTS:
+                    self.send_error(HTTPStatus.NOT_FOUND, "Image not found")
+                    return
+                max_w = int(raw_w or 320)
+                data, mime = render_image_thumbnail(p, max_width=max_w)
+                self.send_response(HTTPStatus.OK)
+                self.send_header("Content-Type", mime)
+                self.send_header("Content-Length", str(len(data)))
+                self.send_header("Cache-Control", "public, max-age=31536000, immutable" if ver else "no-cache")
                 self.end_headers()
                 self.wfile.write(data)
             except Exception as exc:
@@ -7442,6 +9234,18 @@ class PipelineRequestHandler(BaseHTTPRequestHandler):
                     qs.get("images_dir", [""])[0],
                     qs.get("work_dir", ["work"])[0],
                     qs.get("txt_path", [""])[0],
+                )
+                self._send_json(data)
+            except Exception as exc:
+                self._send_json({"error": str(exc)}, HTTPStatus.BAD_REQUEST)
+            return
+
+        if parsed.path == "/api/images/txt_search":
+            try:
+                data = search_txt_lines(
+                    qs.get("txt_path", [""])[0],
+                    qs.get("q", [""])[0],
+                    max_results=int(qs.get("limit", ["25"])[0] or 25),
                 )
                 self._send_json(data)
             except Exception as exc:
@@ -7831,6 +9635,7 @@ class PipelineRequestHandler(BaseHTTPRequestHandler):
                     output_name=str(body.get("output_name") or ""),
                     bbox=body.get("bbox"),
                     cropped_data_url=str(body.get("cropped_data_url") or ""),
+                    rotate=int(body.get("rotate") or 0),
                 )
                 self._send_json(res)
             except Exception as exc:
@@ -7857,6 +9662,7 @@ class PipelineRequestHandler(BaseHTTPRequestHandler):
                     line_no=int(body.get("line_no") or 0),
                     query=str(body.get("query") or ""),
                     position=str(body.get("position") or "top"),
+                    new_line_no=int(body.get("new_line_no") or 0),
                 )
                 self._send_json(res)
             except Exception as exc:
