@@ -235,12 +235,9 @@ def detect_page_rtdetr(
 ) -> list[dict[str, Any]]:
     import torch
 
-    rt_mod = manga_core.load_comfy_manga_module("rtdetr_bubble_node")
-    if rt_mod is None:
-        raise RuntimeError("rtdetr_bubble_node is unavailable; ensure manga/ComfyUI-MangaOCR is present")
     page = pil_img.convert("RGB")
     orig_w, orig_h = page.size
-    processor, model, device = rt_mod.get_rtdetr_model(
+    processor, model, device = manga_core.get_rtdetr_model(
         model_name_or_path=model_name_or_path,
         force_cpu=force_cpu,
     )
@@ -255,7 +252,7 @@ def detect_page_rtdetr(
         threshold=float(conf_thresh),
     )
     id2label = getattr(model.config, "id2label", {}) or {}
-    allowed = rt_mod._parse_include_classes(include_classes)
+    allowed = manga_core.parse_include_classes(include_classes)
     pad = int(box_padding)
 
     kept: list[dict[str, Any]] = []
@@ -267,7 +264,7 @@ def detect_page_rtdetr(
             if allowed and (cname.lower() not in allowed and str(cid) not in allowed):
                 continue
             rx1, ry1, rx2, ry2 = box_t.tolist()
-            if filter_margin_text and rt_mod._is_thin_margin_text(rx1, ry1, rx2, ry2, orig_w, orig_h, cname):
+            if filter_margin_text and manga_core.is_thin_margin_text(rx1, ry1, rx2, ry2, orig_w, orig_h, cname):
                 continue
             bx1 = max(0, min(orig_w, int(round(rx1)) - pad))
             by1 = max(0, min(orig_h, int(round(ry1)) - pad))
@@ -280,7 +277,7 @@ def detect_page_rtdetr(
                 "class_name": cname,
                 "score": round(float(score_t.item()), 4),
             })
-    return rt_mod._deduplicate_detections(kept)
+    return manga_core.deduplicate_detections(kept)
 
 
 def detect_page_ctd(
@@ -297,20 +294,18 @@ def detect_page_ctd(
     import numpy as np
     from PIL import Image
 
-    ctd_mod = manga_core.load_comfy_manga_module("comic_text_detector_node")
-    if ctd_mod is None:
-        raise RuntimeError("comic_text_detector_node is unavailable")
     page = pil_img.convert("RGB")
     orig_w, orig_h = page.size
-    session = ctd_mod.get_ctd_session(
+    session = manga_core.get_ctd_session(
         model_path=model_path,
         force_cpu=force_cpu,
         auto_download=auto_download,
     )
     input_name = session.get_inputs()[0].name
-    chw, scale, new_w, new_h = ctd_mod._letterbox_rgb(page, input_size=1024)
-    outputs = session.run(None, {input_name: chw[None, ...]})
-    boxes, full_mask = ctd_mod._postprocess_ctd_outputs(
+    nchw, scale, new_w, new_h = manga_core.letterbox_rgb(page, input_size=1024)
+    inp = nchw if getattr(nchw, "ndim", 4) == 4 else nchw[None, ...]
+    outputs = session.run(None, {input_name: inp})
+    boxes, full_mask = manga_core.postprocess_ctd_outputs(
         outputs=outputs,
         orig_w=orig_w,
         orig_h=orig_h,
@@ -338,20 +333,17 @@ def detect_page_ysgyolo(
     include_classes: str = "bubble,text_free",
     box_padding: int = 6,
 ) -> list[dict[str, Any]]:
-    ctd_mod = manga_core.load_comfy_manga_module("comic_text_detector_node")
-    ysg_mod = manga_core.load_comfy_manga_module("ysg_yolo_node")
-    if ctd_mod is None or ysg_mod is None:
-        raise RuntimeError("ysg_yolo_node is unavailable")
     page = pil_img.convert("RGB")
     orig_w, orig_h = page.size
-    session, resolved = ysg_mod.get_ysg_session(model_path=model_path, force_cpu=force_cpu)
-    classes = ysg_mod.load_ysg_classes(resolved)
+    session, resolved = manga_core.get_ysg_session(model_path=model_path, force_cpu=force_cpu)
+    classes = manga_core.load_ysg_classes(resolved)
     in_meta = session.get_inputs()[0]
     in_shape = in_meta.shape
     input_size = int(in_shape[2]) if len(in_shape) >= 4 and isinstance(in_shape[2], int) else 1024
-    chw, scale, _, _ = ctd_mod._letterbox_rgb(page, input_size=input_size)
-    outputs = session.run(None, {in_meta.name: chw[None, ...]})
-    dets = ysg_mod._decode_yolo_onnx_outputs(
+    nchw, scale, _, _ = manga_core.letterbox_rgb(page, input_size=input_size)
+    inp = nchw if getattr(nchw, "ndim", 4) == 4 else nchw[None, ...]
+    outputs = session.run(None, {in_meta.name: inp})
+    dets = manga_core.decode_yolo_onnx_outputs(
         outputs=outputs,
         orig_w=orig_w,
         orig_h=orig_h,
@@ -359,7 +351,7 @@ def detect_page_ysgyolo(
         conf_thresh=float(conf_thresh),
         iou_thresh=float(iou_thresh),
         class_names=classes,
-        include_classes=ysg_mod._parse_include_classes(include_classes),
+        include_classes=manga_core.parse_include_classes(include_classes),
         box_padding=int(box_padding),
     )
     return dets
@@ -567,10 +559,7 @@ def ocr_bubbles_on_page(
 
     eng = (ocr_engine or "vlm_batch").strip().lower()
     if eng == "manga_ocr":
-        nodes_mod = manga_core.load_comfy_manga_module("nodes")
-        if nodes_mod is None:
-            raise RuntimeError("manga-ocr bridge unavailable")
-        mocr = nodes_mod.get_or_load_model(force_cpu=force_cpu)
+        mocr = manga_core.get_or_load_manga_ocr(force_cpu=force_cpu)
         return [str(mocr(c) or "").strip() for c in crops]
 
     # VLM batch OCR

@@ -1819,6 +1819,56 @@ def edit_txt_illustrations(
     }
 
 
+_MANGA_CAPS_CACHE_LOCK = threading.Lock()
+_MANGA_CAPS_CACHE: tuple[float, dict] | None = None
+
+
+def probe_manga_capabilities_for_runtime(force_refresh: bool = False) -> dict:
+    """Probe manga capabilities using the same Python interpreter (VENV_PYTHON) that runs manga_pipeline.py."""
+    global _MANGA_CAPS_CACHE
+    now = time.monotonic()
+    with _MANGA_CAPS_CACHE_LOCK:
+        if not force_refresh and _MANGA_CAPS_CACHE is not None and (now - _MANGA_CAPS_CACHE[0]) < 15.0:
+            return dict(_MANGA_CAPS_CACHE[1])
+
+    target_py = VENV_PYTHON if VENV_PYTHON.is_file() else Path(sys.executable)
+    caps: dict | None = None
+    try:
+        same_py = target_py.resolve() == Path(sys.executable).resolve()
+    except OSError:
+        same_py = str(target_py) == str(sys.executable)
+
+    if not same_py:
+        try:
+            proc = subprocess.run(
+                [
+                    str(target_py),
+                    "-c",
+                    "import json, sys; sys.path.insert(0, sys.argv[1]); import manga_core; print(json.dumps(manga_core.probe_manga_capabilities()))",
+                    str(PIPELINE_DIR),
+                ],
+                capture_output=True,
+                text=True,
+                timeout=12.0,
+                check=False,
+            )
+            if proc.returncode == 0 and proc.stdout.strip():
+                parsed = json.loads(proc.stdout.strip().splitlines()[-1])
+                if isinstance(parsed, dict):
+                    caps = parsed
+        except Exception:
+            caps = None
+
+    if caps is None:
+        caps = manga_core.probe_manga_capabilities()
+        target_py = Path(sys.executable)
+
+    caps["python_executable"] = str(target_py)
+    with _MANGA_CAPS_CACHE_LOCK:
+        _MANGA_CAPS_CACHE = (time.monotonic(), dict(caps))
+    return caps
+
+
 def _file_mtime_ms(p: Path) -> int:
     try:
         return int(p.stat().st_mtime * 1000)
@@ -2426,16 +2476,24 @@ def build_command_for_action(action: str, params: dict) -> tuple[list[str], Path
                 "--include-classes", str(params.get("include_classes") or "bubble,text_free").strip(),
                 "--conf-thresh", str(float(params.get("conf_thresh") if params.get("conf_thresh") not in (None, "") else 0.35)),
                 "--mask-dilate", str(int(params.get("mask_dilate") if params.get("mask_dilate") not in (None, "") else 12)),
-                "--ocr-provider", provider,
-                "--ocr-api-base", str(params.get("api_base") or "http://127.0.0.1:8080/v1").strip(),
-                "--ocr-model", str(params.get("model") or "qwen3.8-27b").strip(),
-                "--ocr-api-key", str(params.get("api_key") or "sk-local").strip(),
-                "--ocr-gemini-model", str(params.get("gemini_model") or "gemini-3.8-flash").strip(),
                 "--limit", str(max(0, int(params.get("limit") or 0))),
             ])
-            g_base = str(params.get("gemini_api_base") or "").strip()
-            if g_base:
-                cmd.extend(["--ocr-gemini-api-base", g_base])
+            if ocr_eng == "vlm_batch" or det == "vlm":
+                cmd.extend(["--ocr-provider", provider])
+                if provider == "gemini":
+                    cmd.extend([
+                        "--ocr-gemini-model",
+                        str(params.get("gemini_model") or "gemini-3.8-flash").strip(),
+                    ])
+                    g_base = str(params.get("gemini_api_base") or "").strip()
+                    if g_base:
+                        cmd.extend(["--ocr-gemini-api-base", g_base])
+                else:
+                    cmd.extend([
+                        "--ocr-api-base", str(params.get("api_base") or "http://127.0.0.1:8080/v1").strip(),
+                        "--ocr-model", str(params.get("model") or "qwen3.8-27b").strip(),
+                        "--ocr-api-key", str(params.get("api_key") or "sk-local").strip(),
+                    ])
 
         if subcmd in ("import-trans", "typeset", "run-all"):
             gt_out_raw = str(params.get("gt_output_dir") or f"{DEFAULT_TRANSLATION_DIR}/output").strip()
@@ -11052,26 +11110,28 @@ function populateMangaFontSelect(fonts) {
 async function refreshMangaCapabilities(showNotice = false) {
   const box = document.getElementById("mangaCapsBox");
   try {
-    const caps = await apiGet("/api/manga/capabilities");
+    const url = showNotice ? "/api/manga/capabilities?refresh=1" : "/api/manga/capabilities";
+    const caps = await apiGet(url);
     mangaCapsCache = caps;
     if (Array.isArray(caps.fonts)) populateMangaFontSelect(caps.fonts);
     if (!box) return;
     const pkgs = caps.packages || {};
     const dets = caps.detectors || {};
     const inps = caps.inpaint_backends || {};
+    const missList = (reqs) => reqs.filter(k => !pkgs[k]).join(", ");
     const items = [
-      { label: "Pillow", ok: Boolean(pkgs.PIL) },
-      { label: caps.cuda_available ? "PyTorch CUDA" : "PyTorch CPU", ok: Boolean(pkgs.torch), warn: Boolean(pkgs.torch) && !caps.cuda_available },
-      { label: "RT-DETR", ok: Boolean(dets.rtdetr), warn: !dets.rtdetr },
-      { label: "CTD ONNX", ok: Boolean(dets.ctd), warn: !dets.ctd },
-      { label: "LaMa Inpaint", ok: Boolean(inps.lama), warn: !inps.lama },
-      { label: "OpenCV", ok: Boolean(pkgs.cv2), warn: !pkgs.cv2 },
-      { label: "manga-ocr", ok: Boolean(pkgs.manga_ocr), warn: !pkgs.manga_ocr },
-      { label: `CJK Fonts: ${(caps.fonts || []).length}`, ok: (caps.fonts || []).length > 0, warn: !(caps.fonts || []).length },
+      { label: "Pillow", ok: Boolean(pkgs.PIL), tip: pkgs.PIL ? "Installed" : "Missing: Pillow" },
+      { label: caps.cuda_available ? "PyTorch CUDA" : "PyTorch CPU", ok: Boolean(pkgs.torch), warn: Boolean(pkgs.torch) && !caps.cuda_available, tip: pkgs.torch ? (caps.cuda_available ? "CUDA ready" : "CPU only") : "Missing: torch" },
+      { label: "RT-DETR", ok: Boolean(dets.rtdetr), warn: !dets.rtdetr, tip: dets.rtdetr ? "Ready" : `Missing: ${missList(["torch", "transformers", "PIL", "numpy"]) || "transformers"}` },
+      { label: "CTD ONNX", ok: Boolean(dets.ctd), warn: !dets.ctd, tip: dets.ctd ? "Ready" : `Missing: ${missList(["onnxruntime", "PIL", "numpy"]) || "onnxruntime"}` },
+      { label: "LaMa Inpaint", ok: Boolean(inps.lama), warn: !inps.lama, tip: inps.lama ? "Ready" : "Missing: torch + numpy (or simple-lama-inpainting)" },
+      { label: "OpenCV", ok: Boolean(pkgs.cv2), warn: !pkgs.cv2, tip: pkgs.cv2 ? "Ready (optional fallback)" : "Optional fallback: opencv-python-headless" },
+      { label: "manga-ocr", ok: Boolean(pkgs.manga_ocr), warn: !pkgs.manga_ocr, tip: pkgs.manga_ocr ? "Ready (optional offline OCR)" : "Optional offline OCR: manga-ocr" },
+      { label: `CJK Fonts: ${(caps.fonts || []).length}`, ok: (caps.fonts || []).length > 0, warn: !(caps.fonts || []).length, tip: caps.python_executable ? `Python: ${caps.python_executable}` : "" },
     ];
     box.innerHTML = items.map(it => {
       const cls = it.ok ? "ok" : (it.warn ? "warn" : "");
-      return `<span class="manga-cap-chip ${cls}">${it.ok ? "✓" : "○"} ${escHtml(it.label)}</span>`;
+      return `<span class="manga-cap-chip ${cls}" title="${escHtml(it.tip || "")}">${it.ok ? "✓" : "○"} ${escHtml(it.label)}</span>`;
     }).join("");
     if (showNotice) showToast("Manga capabilities refreshed.", "ok");
   } catch (err) {
@@ -12095,7 +12155,8 @@ class PipelineRequestHandler(BaseHTTPRequestHandler):
 
         if parsed.path == "/api/manga/capabilities":
             try:
-                caps = manga_core.probe_manga_capabilities()
+                force_ref = qs.get("refresh", ["0"])[0] == "1"
+                caps = probe_manga_capabilities_for_runtime(force_refresh=force_ref)
                 self._send_json({"ok": True, **caps})
             except Exception as exc:
                 self._send_json({"ok": False, "error": str(exc)}, HTTPStatus.BAD_REQUEST)

@@ -55,7 +55,7 @@ class MangaCoreTests(unittest.TestCase):
     def test_probe_manga_capabilities_structure(self):
         caps = manga_core.probe_manga_capabilities()
         for key in (
-            "comfy_bridge_available",
+            "standalone",
             "models_dir",
             "packages",
             "cuda_available",
@@ -68,6 +68,8 @@ class MangaCoreTests(unittest.TestCase):
             "fonts",
         ):
             self.assertIn(key, caps)
+        self.assertTrue(caps["standalone"])
+        self.assertNotIn("ComfyUI-MangaOCR", caps["models_dir"])
         self.assertIn("PIL", caps["packages"])
         self.assertIn("rtdetr", caps["detectors"])
         self.assertIn("lama", caps["inpaint_backends"])
@@ -87,13 +89,12 @@ class MangaCoreTests(unittest.TestCase):
         ltr = manga_core.sort_bubbles_reading_order(bubbles, "ltr")
         self.assertEqual([b["box"][0] for b in ltr], [50, 500, 50, 500])
 
-    def test_comfy_manga_ocr_bridge_loads_pure_python_helpers(self):
-        # ComfyUI-MangaOCR/nodes.py can be bridged without ComfyUI runtime
-        mod = manga_core.load_comfy_manga_module("nodes")
-        if manga_core.find_comfy_manga_ocr_dir() is not None:
-            self.assertIsNotNone(mod)
-            self.assertTrue(hasattr(mod, "_sort_boxes_reading_order"))
-            self.assertTrue(hasattr(mod, "_fit_and_draw_bubble"))
+    def test_standalone_helpers_have_zero_comfy_dependency(self):
+        self.assertFalse(hasattr(manga_core, "load_comfy_manga_module"))
+        self.assertFalse(hasattr(manga_core, "find_comfy_manga_ocr_dir"))
+        self.assertEqual(manga_core.parse_include_classes("bubble, text_free"), {"bubble", "text_free"})
+        self.assertTrue(manga_core.is_thin_margin_text(0, 0, 15, 400, 1000, 1500, "text_free"))
+        self.assertFalse(manga_core.is_thin_margin_text(0, 0, 15, 400, 1000, 1500, "bubble"))
 
     @unittest.skipUnless(HAS_PIL, "Requires Pillow")
     def test_pil_bubble_fill_and_typeset_end_to_end(self):
@@ -269,6 +270,74 @@ class MangaPipelineTests(unittest.TestCase):
             ts = manga_pipeline.typeset_single_page(img_dir, work_dir, "001.png")
             self.assertTrue(Path(ts["typeset_path"]).is_file())
             self.assertEqual(ts["bubble_count"], 1)
+
+    def test_detect_page_ctd_does_not_double_batch_4d_letterbox_tensor(self):
+        class _FakeArray:
+            def __init__(self, ndim):
+                self.ndim = ndim
+                self.shape = (1, 3, 1024, 1024) if ndim == 4 else (3, 1024, 1024)
+
+            def __getitem__(self, item):
+                raise AssertionError("4D _letterbox_rgb output must not be indexed with [None, ...]")
+
+        class _FakeInput:
+            name = "images"
+
+        captured = {}
+
+        class _FakeSession:
+            def get_inputs(self):
+                return [_FakeInput()]
+
+            def run(self, _out, feed):
+                captured.update(feed)
+                return []
+
+        class _FakeCtdMod:
+            @staticmethod
+            def get_ctd_session(**_kw):
+                return _FakeSession()
+
+            @staticmethod
+            def _letterbox_rgb(_page, input_size=1024):
+                return _FakeArray(4), 1.0, 64, 64
+
+            @staticmethod
+            def _postprocess_ctd_outputs(**_kw):
+                return [[10, 10, 40, 40]], [[0.0] * 64 for _ in range(64)]
+
+        class _FakeImg:
+            size = (64, 64)
+
+            def convert(self, _m):
+                return self
+
+        class _FakeNp:
+            uint8 = "uint8"
+
+            @staticmethod
+            def clip(x, _a, _b):
+                return x
+
+        class _FakeMaskArr(list):
+            def astype(self, _t):
+                return self
+
+        # Only run when PIL & numpy can be mocked cleanly
+        fake_np = mock.MagicMock()
+        fake_np.clip.return_value = mock.MagicMock(
+            __mul__=lambda self, other: mock.MagicMock(astype=lambda _t: "u8")
+        )
+        fake_pil_mod = mock.MagicMock()
+        fake_pil_mod.Image.fromarray.return_value = "FAKE_MASK_PIL"
+        with mock.patch.object(manga_core, "get_ctd_session", return_value=_FakeSession()), \
+             mock.patch.object(manga_core, "letterbox_rgb", return_value=(_FakeArray(4), 1.0, 64, 64)), \
+             mock.patch.object(manga_core, "postprocess_ctd_outputs", return_value=([[10, 10, 40, 40]], [[0.0] * 64 for _ in range(64)])), \
+             mock.patch.dict(sys.modules, {"numpy": fake_np, "PIL": fake_pil_mod, "PIL.Image": fake_pil_mod.Image}):
+            dets, mask = manga_pipeline.detect_page_ctd(_FakeImg())
+        self.assertEqual(captured["images"].ndim, 4)
+        self.assertEqual(len(dets), 1)
+        self.assertEqual(mask, "FAKE_MASK_PIL")
 
 
 class MangaTranslationModeTests(unittest.TestCase):
