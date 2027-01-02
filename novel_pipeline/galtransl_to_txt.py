@@ -532,12 +532,18 @@ def main():
         if illustrations_dir is None and (default_work_dir / "illustrations").is_dir():
             illustrations_dir = default_work_dir / "illustrations"
         cover_path = txt_to_epub.find_cover_image(args.cover, images_dir)
+        bi_text_for_toc = (
+            "\n\n".join(f"JP: {jp}\nZH: {zh}" for jp, zh in bilingual_pairs) + "\n"
+            if bilingual_pairs
+            else ""
+        )
         chapters, report = txt_to_epub.parse_txt_into_chapters(
             raw_text=txt_content,
             title=args.title,
             auto_toc=True,
             detect_short_headings=False,
             drop_printed_toc=False,
+            bilingual_text=bi_text_for_toc,
         )
         txt_to_epub.build_epub(
             epub_path,

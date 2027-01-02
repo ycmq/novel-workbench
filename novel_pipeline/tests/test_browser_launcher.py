@@ -793,5 +793,162 @@ class TestGuiBrowserEndpoints(unittest.TestCase):
         self.assertIn("bad url", data_err["error"])
 
 
+class TestHeadlessCaptureAndUpload(unittest.TestCase):
+    def test_parse_window_size_and_resolve_launch_mode(self):
+        self.assertEqual(bl.parse_window_size("1600,1200"), (1600, 1200))
+        self.assertEqual(bl.parse_window_size("1280x960"), (1280, 960))
+        with self.assertRaises(ValueError):
+            bl.parse_window_size("invalid")
+
+        with mock.patch.object(bl.sys, "platform", "linux"), \
+             mock.patch.object(bl, "is_wsl", return_value=False), \
+             mock.patch.object(bl, "has_linux_gui_display", return_value=False):
+            self.assertEqual(bl.resolve_launch_mode("auto"), "headless")
+
+        with mock.patch.object(bl.sys, "platform", "linux"), \
+             mock.patch.object(bl, "is_wsl", return_value=False), \
+             mock.patch.object(bl, "has_linux_gui_display", return_value=True):
+            self.assertEqual(bl.resolve_launch_mode("auto"), "headed")
+
+        with mock.patch.object(bl.sys, "platform", "linux"), \
+             mock.patch.object(bl.shutil, "which", return_value="/usr/bin/xvfb-run"):
+            self.assertEqual(bl.resolve_launch_mode("xvfb"), "xvfb")
+
+        with mock.patch.object(bl.sys, "platform", "linux"), \
+             mock.patch.object(bl.shutil, "which", return_value=None):
+            with self.assertRaises(ValueError):
+                bl.resolve_launch_mode("xvfb")
+
+    def test_build_debug_browser_command_headless_and_xvfb(self):
+        cmd_hl = bl.build_debug_browser_command(
+            "/usr/bin/chrome", 9222, "/tmp/prof", "https://example.com",
+            headless_mode="headless", window_size="1440x1080",
+        )
+        self.assertEqual(cmd_hl[0], "/usr/bin/chrome")
+        self.assertIn("--headless=new", cmd_hl)
+        self.assertIn("--window-size=1440,1080", cmd_hl)
+        self.assertEqual(cmd_hl[-1], "https://example.com")
+
+        cmd_xvfb = bl.build_debug_browser_command(
+            "/usr/bin/chrome", 9222, "/tmp/prof", "https://example.com",
+            headless_mode="xvfb", window_size="1600,1200", xvfb_bin="/usr/bin/xvfb-run",
+        )
+        self.assertEqual(cmd_xvfb[:4], ["/usr/bin/xvfb-run", "-a", "-s", "-screen 0 1600x1200x24"])
+        self.assertIn("/usr/bin/chrome", cmd_xvfb)
+        self.assertNotIn("--headless=new", cmd_xvfb)
+
+    def test_ws_read_text_message_extended_and_fragmented(self):
+        import socket
+        import struct
+        import time
+
+        s1, s2 = socket.socketpair()
+        try:
+            # Build an unmasked server text frame > 125 bytes (16-bit extended length) + fragmented continuation
+            part1 = ("A" * 200).encode("utf-8")
+            part2 = ("B" * 50).encode("utf-8")
+            frame1 = struct.pack("!BBH", 0x01, 126, len(part1)) + part1  # FIN=0, opcode=1
+            frame2 = struct.pack("!BB", 0x80, len(part2)) + part2        # FIN=1, opcode=0
+            s1.sendall(frame1 + frame2)
+            buf = bytearray()
+            msg = bl._ws_read_text_message(s2, buf, time.monotonic() + 2.0)
+            self.assertEqual(msg, "A" * 200 + "B" * 50)
+        finally:
+            s1.close()
+            s2.close()
+
+    def test_capture_and_interact_cdp_helpers(self):
+        fake_target = {"id": "t1", "title": "Reader", "url": "https://viewer.bookwalker.jp/1", "ws_url": "ws://127.0.0.1:9222/devtools/page/t1"}
+        with mock.patch.object(bl, "resolve_cdp_page_target", return_value=fake_target), \
+             mock.patch.object(bl, "_call_cdp_ws_commands", return_value=[
+                 {"result": {"value": '{"w": 1600, "h": 1200, "url": "https://viewer.bookwalker.jp/1", "title": "Reader"}'}},
+                 {"data": "ZmFrZWpwZWc="},
+             ]):
+            shot = bl.capture_cdp_tab_screenshot("http://localhost:9222")
+        self.assertTrue(shot["ok"])
+        self.assertEqual(shot["viewport_w"], 1600)
+        self.assertEqual(shot["data_b64"], "ZmFrZWpwZWc=")
+
+        with mock.patch.object(bl, "resolve_cdp_page_target", return_value=fake_target), \
+             mock.patch.object(bl, "_call_cdp_ws_commands", return_value=[{}, {}, {}]) as mock_ws:
+            res = bl.send_cdp_tab_action("http://localhost:9222", action="click", x=400, y=300)
+        self.assertTrue(res["ok"])
+        self.assertEqual(len(mock_ws.call_args.args[1]), 3)
+
+        with mock.patch.object(bl, "resolve_cdp_page_target", return_value=fake_target):
+            with self.assertRaises(ValueError):
+                bl.send_cdp_tab_action("http://localhost:9222", action="invalid_action")
+            with self.assertRaises(ValueError):
+                bl.send_cdp_tab_action("http://localhost:9222", action="key", key="NoSuchKey")
+
+    def test_import_uploaded_images_and_zip_cbz_security(self):
+        import base64
+        import io
+        import zipfile
+
+        png_bytes = b"\x89PNG\r\n\x1a\nFAKEPNG"
+        jpg_bytes = b"\xff\xd8\xff\xe0FAKEJPG"
+        zbuf = io.BytesIO()
+        with zipfile.ZipFile(zbuf, "w") as zf:
+            zf.writestr("vol1/001.png", png_bytes)
+            zf.writestr("vol1/002.jpg", jpg_bytes)
+            zf.writestr("../evil.png", png_bytes)  # Zip-Slip must be ignored
+            zf.writestr("vol1/not_an_image.png", b"PLAIN_TEXT_NOT_PNG")
+            zf.writestr("__MACOSX/._001.png", png_bytes)
+        zip_b64 = base64.b64encode(zbuf.getvalue()).decode("ascii")
+        png_b64 = "data:image/png;base64," + base64.b64encode(png_bytes).decode("ascii")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            pipe = root / "novel_pipeline"
+            pipe.mkdir()
+            orig_resolve = gui_app.resolve_safe_path
+
+            def _res(raw_path: str, base_dir: Path | None = None) -> Path:
+                return orig_resolve(raw_path, base_dir=pipe if base_dir is None else base_dir)
+
+            with mock.patch.object(gui_app, "ROOT_DIR", root), \
+                 mock.patch.object(gui_app, "PIPELINE_DIR", pipe), \
+                 mock.patch.object(gui_app, "resolve_safe_path", side_effect=_res):
+                res = gui_app.import_uploaded_images(
+                    "../output",
+                    [
+                        {"name": "chapter1.cbz", "data_b64": zip_b64},
+                        {"name": "003.png", "data_b64": png_b64},
+                    ],
+                    overwrite=False,
+                )
+                self.assertTrue(res["ok"])
+                self.assertEqual(res["saved_count"], 3)
+                self.assertEqual(res["skipped_count"], 1)  # not_an_image.png
+                out_dir = root / "output"
+                self.assertTrue((out_dir / "001.png").is_file())
+                self.assertTrue((out_dir / "002.jpg").is_file())
+                self.assertTrue((out_dir / "003.png").is_file())
+                self.assertFalse((root / "evil.png").exists())
+
+                # Second upload with overwrite=False skips existing
+                res2 = gui_app.import_uploaded_images(
+                    "../output",
+                    [{"name": "003.png", "data_b64": png_b64}],
+                    overwrite=False,
+                )
+                self.assertEqual(res2["saved_count"], 0)
+                self.assertEqual(res2["skipped_count"], 1)
+
+    def test_gui_html_contains_headless_controls_and_routes(self):
+        for marker in (
+            'id="cap_headless_mode"',
+            'id="cap_window_size"',
+            'id="headlessGuideDetails"',
+            'id="cdpLiveImg"',
+            'id="capUploadDropzone"',
+            "/api/browser/screenshot",
+            "/api/browser/interact",
+            "/api/images/upload",
+        ):
+            self.assertIn(marker, gui_app.HTML_PAGE)
+
+
 if __name__ == "__main__":
     unittest.main()

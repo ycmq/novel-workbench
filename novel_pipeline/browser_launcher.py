@@ -66,6 +66,69 @@ def has_linux_gui_display() -> bool:
     return bool(os.environ.get("WAYLAND_DISPLAY") or os.environ.get("DISPLAY"))
 
 
+def detect_headless_capabilities() -> dict[str, Any]:
+    """Probe headless Linux server status and available virtual-display helpers."""
+    wsl = is_wsl()
+    linux_gui = has_linux_gui_display()
+    is_headless_linux = sys.platform == "linux" and not wsl and not linux_gui
+    xvfb_path = shutil.which("xvfb-run") or ""
+    x11vnc_path = shutil.which("x11vnc") or ""
+    novnc_path = shutil.which("novnc_proxy") or shutil.which("websockify") or ""
+    return {
+        "platform": sys.platform,
+        "is_wsl": wsl,
+        "has_linux_gui": linux_gui,
+        "is_headless_linux": is_headless_linux,
+        "has_xvfb": bool(xvfb_path),
+        "xvfb_path": xvfb_path,
+        "has_x11vnc": bool(x11vnc_path),
+        "has_novnc": bool(novnc_path),
+    }
+
+
+def parse_window_size(window_size: str = "1600,1200") -> tuple[int, int]:
+    """Parse 'WxH' or 'W,H' window dimensions into clamped (width, height)."""
+    raw = str(window_size or "1600,1200").strip()
+    m = re.match(r"^\s*(\d{3,4})\s*[,xX×]\s*(\d{3,4})\s*$", raw)
+    if not m:
+        raise ValueError(f"Invalid window_size {window_size!r} (expected e.g. '1600,1200' or '1600x1200')")
+    w = max(320, min(4096, int(m.group(1))))
+    h = max(320, min(4096, int(m.group(2))))
+    return w, h
+
+
+def resolve_launch_mode(
+    headless_mode: str = "auto",
+    is_windows_exe: bool = False,
+) -> str:
+    """
+    Resolve requested browser display mode ('auto'|'headed'|'xvfb'|'headless') into
+    a concrete launch mode ('headed'|'xvfb'|'headless').
+    """
+    mode = (headless_mode or "auto").strip().lower()
+    if mode not in ("auto", "headed", "xvfb", "headless"):
+        raise ValueError(f"Unsupported headless_mode: {headless_mode!r}")
+
+    if mode == "headed":
+        return "headed"
+    if mode == "headless":
+        return "headless"
+    if mode == "xvfb":
+        if is_windows_exe or sys.platform != "linux":
+            raise ValueError("Xvfb virtual display mode is only supported for Linux browsers.")
+        if not shutil.which("xvfb-run"):
+            raise ValueError(
+                "xvfb-run is not installed on this server. Install it (e.g. sudo apt install xvfb) "
+                "or switch to Headless (--headless=new) mode."
+            )
+        return "xvfb"
+
+    # mode == "auto"
+    if not is_windows_exe and sys.platform == "linux" and not is_wsl() and not has_linux_gui_display():
+        return "headless"
+    return "headed"
+
+
 def parse_cdp_url(cdp_url: str) -> tuple[str, str, int, bool]:
     """
     Parse and validate a Chrome DevTools Protocol HTTP URL.
@@ -753,6 +816,351 @@ def find_browser_pids_for_port(
     return sorted(found)
 
 
+def _ws_pack_frame(payload: bytes, opcode: int = 0x01) -> bytes:
+    """Pack a single FIN=1 client-masked RFC 6455 WebSocket frame."""
+    mask = os.urandom(4)
+    masked = bytes(b ^ mask[i % 4] for i, b in enumerate(payload))
+    n = len(payload)
+    first = 0x80 | (opcode & 0x0F)
+    if n < 126:
+        return struct.pack("!BB", first, 0x80 | n) + mask + masked
+    if n < 65536:
+        return struct.pack("!BBH", first, 0x80 | 126, n) + mask + masked
+    return struct.pack("!BBQ", first, 0x80 | 127, n) + mask + masked
+
+
+def _ws_read_exact(sock: socket.socket, n: int, buf: bytearray, deadline: float) -> bytes:
+    """Read exactly n bytes from buf + sock before deadline."""
+    while len(buf) < n:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("Timed out reading WebSocket frame")
+        sock.settimeout(remaining)
+        chunk = sock.recv(max(4096, n - len(buf)))
+        if not chunk:
+            raise EOFError("WebSocket closed before frame completed")
+        buf.extend(chunk)
+    out = bytes(buf[:n])
+    del buf[:n]
+    return out
+
+
+def _ws_read_text_message(
+    sock: socket.socket,
+    buf: bytearray,
+    deadline: float,
+    max_bytes: int = 24 * 1024 * 1024,
+) -> str | None:
+    """Read one complete RFC 6455 text message (handling continuations and pings)."""
+    fragments: list[bytes] = []
+    total_len = 0
+    while True:
+        hdr = _ws_read_exact(sock, 2, buf, deadline)
+        fin = bool(hdr[0] & 0x80)
+        opcode = hdr[0] & 0x0F
+        masked = bool(hdr[1] & 0x80)
+        length = hdr[1] & 0x7F
+        if length == 126:
+            length = struct.unpack("!H", _ws_read_exact(sock, 2, buf, deadline))[0]
+        elif length == 127:
+            length = struct.unpack("!Q", _ws_read_exact(sock, 8, buf, deadline))[0]
+        if length > max_bytes or (total_len + length) > max_bytes:
+            raise ValueError("CDP WebSocket message exceeds safety size limit")
+        mask_key = _ws_read_exact(sock, 4, buf, deadline) if masked else b""
+        payload = _ws_read_exact(sock, length, buf, deadline) if length else b""
+        if masked and payload:
+            payload = bytes(b ^ mask_key[i % 4] for i, b in enumerate(payload))
+
+        if opcode == 0x08:  # Close
+            return None
+        if opcode == 0x09:  # Ping -> Pong
+            try:
+                sock.sendall(_ws_pack_frame(payload, opcode=0x0A))
+            except OSError:
+                pass
+            continue
+        if opcode == 0x0A:  # Pong
+            continue
+        if opcode in (0x00, 0x01, 0x02):
+            fragments.append(payload)
+            total_len += len(payload)
+            if fin:
+                return b"".join(fragments).decode("utf-8", errors="replace")
+
+
+def _call_cdp_ws_commands(
+    ws_url: str,
+    commands: list[tuple[str, dict[str, Any] | None]],
+    timeout: float = 6.0,
+) -> list[dict[str, Any]]:
+    """
+    Execute one or more CDP commands sequentially over a single pure-stdlib
+    RFC 6455 WebSocket connection and return each command's `result` dict.
+    """
+    parsed = urllib.parse.urlparse(ws_url)
+    if parsed.scheme not in ("ws", "wss"):
+        raise ValueError(f"Unsupported WebSocket scheme: {ws_url!r}")
+    if parsed.scheme == "wss":
+        raise ValueError("wss:// CDP endpoints are not supported by the stdlib client")
+    host = parsed.hostname or "localhost"
+    port = parsed.port or 80
+    path = parsed.path or "/"
+    if parsed.query:
+        path += f"?{parsed.query}"
+
+    sock = None
+    deadline = time.monotonic() + max(0.5, timeout)
+    try:
+        sock = socket.create_connection((host, port), timeout=max(0.5, timeout))
+        sock.settimeout(max(0.5, timeout))
+
+        key = base64.b64encode(os.urandom(16)).decode("ascii")
+        handshake = (
+            f"GET {path} HTTP/1.1\r\n"
+            f"Host: {host}:{port}\r\n"
+            "Upgrade: websocket\r\n"
+            "Connection: Upgrade\r\n"
+            f"Sec-WebSocket-Key: {key}\r\n"
+            "Sec-WebSocket-Version: 13\r\n"
+            "\r\n"
+        )
+        sock.sendall(handshake.encode("ascii"))
+
+        raw_hdr = b""
+        while b"\r\n\r\n" not in raw_hdr:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError("Timed out waiting for CDP WebSocket handshake")
+            sock.settimeout(remaining)
+            chunk = sock.recv(4096)
+            if not chunk:
+                raise EOFError("CDP WebSocket closed during handshake")
+            raw_hdr += chunk
+        header, _, remainder = raw_hdr.partition(b"\r\n\r\n")
+        status_line = header.splitlines()[0] if header else b""
+        if b"101" not in status_line:
+            raise RuntimeError(f"CDP WebSocket upgrade failed: {status_line.decode('ascii', errors='replace')}")
+
+        buf = bytearray(remainder)
+        results: list[dict[str, Any]] = []
+        for req_id, (method, params) in enumerate(commands, start=1):
+            body = {"id": req_id, "method": method}
+            if params:
+                body["params"] = params
+            sock.sendall(_ws_pack_frame(json.dumps(body).encode("utf-8"), opcode=0x01))
+
+            while True:
+                msg_text = _ws_read_text_message(sock, buf, deadline)
+                if msg_text is None:
+                    raise EOFError("CDP WebSocket closed while awaiting command response")
+                try:
+                    msg = json.loads(msg_text)
+                except json.JSONDecodeError:
+                    continue
+                if isinstance(msg, dict) and msg.get("id") == req_id:
+                    if "error" in msg:
+                        err = msg["error"]
+                        err_msg = err.get("message") if isinstance(err, dict) else str(err)
+                        raise RuntimeError(f"CDP {method} failed: {err_msg}")
+                    res = msg.get("result")
+                    results.append(res if isinstance(res, dict) else {})
+                    break
+
+        try:
+            sock.sendall(_ws_pack_frame(b"", opcode=0x08))
+        except OSError:
+            pass
+        return results
+    finally:
+        if sock is not None:
+            try:
+                sock.close()
+            except OSError:
+                pass
+
+
+def resolve_cdp_page_target(
+    cdp_url: str,
+    target_url: str = "",
+    timeout: float = 2.0,
+) -> dict[str, Any]:
+    """Select the target page tab from CDP /json/list and return its metadata + ws_url."""
+    base_url, _, _, _ = parse_cdp_url(cdp_url)
+    opener = _no_proxy_opener()
+    req = urllib.request.Request(f"{base_url}/json/list", method="GET")
+    with opener.open(req, timeout=timeout) as resp:
+        raw_targets = json.loads(resp.read().decode("utf-8", errors="replace"))
+    if not isinstance(raw_targets, list):
+        raise RuntimeError("Invalid CDP /json/list payload")
+
+    pages: list[dict[str, Any]] = []
+    for item in raw_targets:
+        if not isinstance(item, dict):
+            continue
+        if item.get("type") not in (None, "page"):
+            continue
+        url = str(item.get("url") or "")
+        if url.lower().startswith(("devtools://", "chrome-extension://", "chrome://", "edge://")):
+            continue
+        ws_url = str(item.get("webSocketDebuggerUrl") or "")
+        if not ws_url:
+            continue
+        pages.append({
+            "id": str(item.get("id") or ""),
+            "title": str(item.get("title") or ""),
+            "url": url,
+            "ws_url": ws_url,
+            "is_reader": any(m in url.lower() for m in READER_URL_MARKERS),
+        })
+
+    if not pages:
+        raise RuntimeError("No inspectable browser page tab found on CDP endpoint")
+
+    needle = (target_url or "").strip().lower()
+    if needle:
+        for p in pages:
+            if p["url"].lower() == needle or p["title"].lower() == needle:
+                return p
+        for p in pages:
+            if needle in p["url"].lower() or needle in p["title"].lower():
+                return p
+
+    for p in pages:
+        if p["is_reader"]:
+            return p
+    return pages[0]
+
+
+_CDP_KEY_MAP: dict[str, tuple[str, int, str]] = {
+    "enter": ("Enter", 13, "\r"),
+    "tab": ("Tab", 9, ""),
+    "backspace": ("Backspace", 8, ""),
+    "escape": ("Escape", 27, ""),
+    "arrowleft": ("ArrowLeft", 37, ""),
+    "arrowup": ("ArrowUp", 38, ""),
+    "arrowright": ("ArrowRight", 39, ""),
+    "arrowdown": ("ArrowDown", 40, ""),
+    "pageup": ("PageUp", 33, ""),
+    "pagedown": ("PageDown", 34, ""),
+    "space": ("Space", 32, " "),
+}
+
+
+def capture_cdp_tab_screenshot(
+    cdp_url: str,
+    target_url: str = "",
+    quality: int = 75,
+    timeout: float = 6.0,
+) -> dict[str, Any]:
+    """Capture a live JPEG viewport screenshot of the active/selected CDP page tab."""
+    target = resolve_cdp_page_target(cdp_url, target_url=target_url, timeout=min(timeout, 2.5))
+    q = max(30, min(95, int(quality or 75)))
+    eval_expr = "JSON.stringify({w: window.innerWidth||0, h: window.innerHeight||0, url: location.href||'', title: document.title||''})"
+    results = _call_cdp_ws_commands(
+        target["ws_url"],
+        [
+            ("Runtime.evaluate", {"expression": eval_expr, "returnByValue": True}),
+            ("Page.captureScreenshot", {"format": "jpeg", "quality": q}),
+        ],
+        timeout=timeout,
+    )
+    meta = {"w": 0, "h": 0, "url": target["url"], "title": target["title"]}
+    try:
+        val = results[0].get("result", {}).get("value")
+        if isinstance(val, str) and val:
+            parsed_meta = json.loads(val)
+            if isinstance(parsed_meta, dict):
+                meta.update(parsed_meta)
+    except Exception:
+        pass
+    data_b64 = str(results[1].get("data") or "")
+    if not data_b64:
+        raise RuntimeError("CDP Page.captureScreenshot returned empty image")
+    return {
+        "ok": True,
+        "mime": "image/jpeg",
+        "data_b64": data_b64,
+        "viewport_w": int(meta.get("w") or 0),
+        "viewport_h": int(meta.get("h") or 0),
+        "title": str(meta.get("title") or target["title"]),
+        "url": str(meta.get("url") or target["url"]),
+        "tab_id": target["id"],
+    }
+
+
+def send_cdp_tab_action(
+    cdp_url: str,
+    action: str,
+    target_url: str = "",
+    x: float = 0.0,
+    y: float = 0.0,
+    text: str = "",
+    key: str = "",
+    url: str = "",
+    delta_y: float = 0.0,
+    timeout: float = 5.0,
+) -> dict[str, Any]:
+    """Send a remote interactive action (click, type, key, scroll, navigate, reload, back) to a CDP tab."""
+    act = (action or "").strip().lower()
+    target = resolve_cdp_page_target(cdp_url, target_url=target_url, timeout=min(timeout, 2.5))
+    cmds: list[tuple[str, dict[str, Any] | None]] = []
+
+    if act == "click":
+        px = max(0.0, float(x))
+        py = max(0.0, float(y))
+        cmds = [
+            ("Input.dispatchMouseEvent", {"type": "mouseMoved", "x": px, "y": py}),
+            ("Input.dispatchMouseEvent", {"type": "mousePressed", "x": px, "y": py, "button": "left", "clickCount": 1}),
+            ("Input.dispatchMouseEvent", {"type": "mouseReleased", "x": px, "y": py, "button": "left", "clickCount": 1}),
+        ]
+    elif act == "type":
+        if not text:
+            raise ValueError("Text cannot be empty for 'type' action")
+        cmds = [("Input.insertText", {"text": str(text)})]
+    elif act == "key":
+        k_norm = (key or "").strip().lower()
+        if k_norm not in _CDP_KEY_MAP:
+            raise ValueError(f"Unsupported key: {key!r}")
+        code, vk, txt = _CDP_KEY_MAP[k_norm]
+        key_name = " " if k_norm == "space" else code
+        down_params: dict[str, Any] = {
+            "type": "rawKeyDown",
+            "key": key_name,
+            "code": code,
+            "windowsVirtualKeyCode": vk,
+            "nativeVirtualKeyCode": vk,
+        }
+        if txt:
+            down_params["text"] = txt
+        up_params = {
+            "type": "keyUp",
+            "key": key_name,
+            "code": code,
+            "windowsVirtualKeyCode": vk,
+            "nativeVirtualKeyCode": vk,
+        }
+        cmds = [("Input.dispatchKeyEvent", down_params), ("Input.dispatchKeyEvent", up_params)]
+    elif act == "scroll":
+        cmds = [(
+            "Input.dispatchMouseEvent",
+            {"type": "mouseWheel", "x": max(0.0, float(x)), "y": max(0.0, float(y)), "deltaX": 0, "deltaY": float(delta_y or 400)},
+        )]
+    elif act == "navigate":
+        clean = validate_target_url(url)
+        if not clean:
+            raise ValueError("Navigation URL cannot be empty")
+        cmds = [("Page.navigate", {"url": clean})]
+    elif act == "reload":
+        cmds = [("Page.reload", {})]
+    elif act == "back":
+        cmds = [("Runtime.evaluate", {"expression": "window.history.back()"})]
+    else:
+        raise ValueError(f"Unsupported CDP interact action: {action!r}")
+
+    _call_cdp_ws_commands(target["ws_url"], cmds, timeout=timeout)
+    return {"ok": True, "action": act, "tab_id": target["id"], "url": target["url"]}
+
+
 def _send_cdp_ws_command(ws_url: str, method: str, timeout: float = 2.0) -> bool:
     """
     Minimal pure-stdlib RFC 6455 WebSocket client: perform the HTTP Upgrade
@@ -1098,8 +1506,12 @@ def build_debug_browser_command(
     port: int,
     profile_dir: str,
     target_url: str = "",
+    headless_mode: str = "headed",
+    window_size: str = "1600,1200",
+    xvfb_bin: str = "",
 ) -> list[str]:
     """Build safe subprocess argv list for launching a Chromium-family debug browser."""
+    mode = (headless_mode or "headed").strip().lower()
     cmd = [
         exe_path,
         f"--remote-debugging-port={port}",
@@ -1107,8 +1519,20 @@ def build_debug_browser_command(
         "--no-first-run",
         "--no-default-browser-check",
     ]
+    if mode in ("headless", "xvfb"):
+        w, h = parse_window_size(window_size)
+        cmd.append(f"--window-size={w},{h}")
+        if mode == "headless":
+            cmd.append("--headless=new")
+            if sys.platform == "linux":
+                cmd.append("--disable-gpu")
     if target_url:
         cmd.append(target_url)
+
+    if mode == "xvfb":
+        w, h = parse_window_size(window_size)
+        xvfb = xvfb_bin or shutil.which("xvfb-run") or "xvfb-run"
+        return [xvfb, "-a", "-s", f"-screen 0 {w}x{h}x24", *cmd]
     return cmd
 
 
@@ -1121,6 +1545,8 @@ def launch_debug_browser(
     default_profile_dir: Path | None = None,
     wait_ready_seconds: float = 4.0,
     state_file: Path | None = None,
+    headless_mode: str = "auto",
+    window_size: str = "1600,1200",
 ) -> dict[str, Any]:
     """
     Launch a detached Chromium-family browser with CDP remote debugging enabled.
@@ -1153,6 +1579,7 @@ def launch_debug_browser(
             "browser_path": "",
             "browser_label": existing.get("browser") or "",
             "profile_dir": "",
+            "launch_mode": "existing",
             "status": existing,
         }
 
@@ -1163,10 +1590,12 @@ def launch_debug_browser(
         )
 
     browser_info = resolve_browser_executable(browser_choice, custom_path=custom_path)
+    is_win_exe = bool(browser_info.get("is_windows_exe"))
+    resolved_mode = resolve_launch_mode(headless_mode, is_windows_exe=is_win_exe)
     default_dir = default_profile_dir or (Path(__file__).resolve().parent / ".browser_profile")
     resolved_profile = resolve_profile_dir_for_browser(
         profile_dir=profile_dir,
-        is_windows_exe=bool(browser_info.get("is_windows_exe")),
+        is_windows_exe=is_win_exe,
         default_profile_dir=default_dir,
         base_dir=default_dir.parent,
     )
@@ -1176,6 +1605,8 @@ def launch_debug_browser(
         port=port,
         profile_dir=resolved_profile,
         target_url=clean_url,
+        headless_mode=resolved_mode,
+        window_size=window_size,
     )
 
     popen_kwargs: dict[str, Any] = {
@@ -1199,7 +1630,7 @@ def launch_debug_browser(
         cdp_url=base_url,
         browser_path=browser_info["path"],
         profile_dir=resolved_profile,
-        is_windows_exe=bool(browser_info.get("is_windows_exe")),
+        is_windows_exe=is_win_exe,
         state_file=state_file,
     )
 
@@ -1226,8 +1657,9 @@ def launch_debug_browser(
         "port": port,
         "browser_path": browser_info["path"],
         "browser_label": browser_info["label"],
-        "is_windows_exe": bool(browser_info.get("is_windows_exe")),
+        "is_windows_exe": is_win_exe,
         "profile_dir": resolved_profile,
+        "launch_mode": resolved_mode,
         "status": status,
     }
 

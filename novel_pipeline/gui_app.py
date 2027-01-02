@@ -31,6 +31,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import zipfile
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -71,6 +72,9 @@ if str(PIPELINE_DIR) not in sys.path:
     sys.path.insert(0, str(PIPELINE_DIR))
 
 import browser_launcher  # noqa: E402
+import manga_core  # noqa: E402
+import manga_export  # noqa: E402
+import manga_pipeline  # noqa: E402
 import ocr_extract  # noqa: E402
 import txt_to_epub  # noqa: E402
 
@@ -96,6 +100,8 @@ ALLOWED_SETTING_KEYS = {
     "cap_browser_choice",
     "cap_browser_custom_path",
     "cap_browser_profile",
+    "cap_headless_mode",
+    "cap_window_size",
     "ocr_provider",
     "ocr_api_base",
     "ocr_model",
@@ -154,6 +160,27 @@ ALLOWED_SETTING_KEYS = {
     "ep_short_headings",
     "ep_drop_toc",
     "ep_no_auto_toc",
+    "workflow_mode",
+    "manga_detector",
+    "manga_ocr_engine",
+    "manga_reading_order",
+    "manga_include_classes",
+    "manga_conf_thresh",
+    "manga_mask_dilate",
+    "manga_inpaint_backend",
+    "manga_font_path",
+    "manga_orientation",
+    "manga_max_font_size",
+    "manga_min_font_size",
+    "manga_stroke_width",
+    "manga_auto_contrast",
+    "manga_preserve_color",
+    "manga_export_format",
+    "manga_export_direction",
+    "manga_export_compress",
+    "manga_export_quality",
+    "manga_export_max_dim",
+    "manga_force_cpu",
 }
 
 
@@ -569,6 +596,11 @@ def compute_project_stats(proj: dict) -> dict:
         "dict_resolved": "",
         "txt_count": 0,
         "epub_count": 0,
+        "cbz_count": 0,
+        "manga_detected_pages": 0,
+        "manga_bubbles": 0,
+        "manga_cleaned_pages": 0,
+        "manga_typeset_pages": 0,
     }
     try:
         img_dir = resolve_safe_path(proj.get("images_dir") or "../output")
@@ -584,7 +616,35 @@ def compute_project_stats(proj: dict) -> dict:
             stats["ocr_exists"] = (work_dir / "ocr_pages.json").is_file()
             stats["jp_clean_exists"] = (work_dir / "book_jp_clean.txt").is_file()
             stats["txt_count"] = sum(1 for f in work_dir.iterdir() if f.is_file() and f.suffix.lower() == ".txt")
-            stats["epub_count"] = sum(1 for f in work_dir.iterdir() if f.is_file() and f.suffix.lower() == ".epub")
+            epub_cnt = sum(1 for f in work_dir.iterdir() if f.is_file() and f.suffix.lower() == ".epub")
+            cbz_cnt = sum(1 for f in work_dir.iterdir() if f.is_file() and f.suffix.lower() == ".cbz")
+            out_sub = work_dir / "output"
+            if out_sub.is_dir():
+                epub_cnt += sum(1 for f in out_sub.iterdir() if f.is_file() and f.suffix.lower() == ".epub")
+                cbz_cnt += sum(1 for f in out_sub.iterdir() if f.is_file() and f.suffix.lower() == ".cbz")
+            stats["epub_count"] = epub_cnt
+            stats["cbz_count"] = cbz_cnt
+            mp_file = work_dir / "manga_pages.json"
+            if mp_file.is_file():
+                try:
+                    mp_data = json.loads(mp_file.read_text(encoding="utf-8"))
+                    mp_pages = mp_data.get("pages", {}) if isinstance(mp_data, dict) else {}
+                    stats["manga_detected_pages"] = len(mp_pages)
+                    stats["manga_bubbles"] = sum(
+                        len(pg.get("bubbles") or []) for pg in mp_pages.values() if isinstance(pg, dict)
+                    )
+                except Exception:
+                    pass
+            clean_dir = work_dir / "manga_clean"
+            if clean_dir.is_dir():
+                stats["manga_cleaned_pages"] = sum(
+                    1 for f in clean_dir.iterdir() if f.is_file() and f.suffix.lower() in IMAGE_EXTS
+                )
+            ts_dir = work_dir / "manga_typeset"
+            if ts_dir.is_dir():
+                stats["manga_typeset_pages"] = sum(
+                    1 for f in ts_dir.iterdir() if f.is_file() and f.suffix.lower() in IMAGE_EXTS
+                )
     except Exception:
         pass
     try:
@@ -990,24 +1050,32 @@ def discover_workspace_assets() -> dict:
 
     txt_paths: list[Path] = []
     epub_paths: list[Path] = []
+    cbz_paths: list[Path] = []
     seen_files: set[Path] = set()
     for base in scan_bases:
-        for p in base.iterdir():
-            if not p.is_file():
-                continue
-            try:
-                rp = p.resolve()
-            except Exception:
-                continue
-            if rp in seen_files:
-                continue
-            seen_files.add(rp)
-            suf = p.suffix.lower()
-            if suf == ".txt":
-                if not is_ignored_txt_asset(p):
-                    txt_paths.append(p)
-            elif suf == ".epub":
-                epub_paths.append(p)
+        sub_dirs_to_scan = [base]
+        out_sub = base / "output"
+        if out_sub.is_dir():
+            sub_dirs_to_scan.append(out_sub)
+        for scan_d in sub_dirs_to_scan:
+            for p in scan_d.iterdir():
+                if not p.is_file():
+                    continue
+                try:
+                    rp = p.resolve()
+                except Exception:
+                    continue
+                if rp in seen_files:
+                    continue
+                seen_files.add(rp)
+                suf = p.suffix.lower()
+                if suf == ".txt" and scan_d == base:
+                    if not is_ignored_txt_asset(p):
+                        txt_paths.append(p)
+                elif suf == ".epub":
+                    epub_paths.append(p)
+                elif suf == ".cbz":
+                    cbz_paths.append(p)
 
     txt_files = sorted(
         [classify_txt_asset(p, project_by_work_dir) for p in txt_paths],
@@ -1026,6 +1094,15 @@ def discover_workspace_assets() -> dict:
             "work_dir": "/".join(to_pipeline_rel(p).replace("\\", "/").split("/")[:-1]),
         }
         for p in sorted(epub_paths, key=lambda p: natural_key(to_pipeline_rel(p)))
+    ]
+    cbz_files = [
+        {
+            "path": to_pipeline_rel(p),
+            "name": p.name,
+            "size": p.stat().st_size,
+            "work_dir": "/".join(to_pipeline_rel(p).replace("\\", "/").split("/")[:-1]),
+        }
+        for p in sorted(cbz_paths, key=lambda p: natural_key(to_pipeline_rel(p)))
     ]
 
     if active_proj:
@@ -1053,6 +1130,7 @@ def discover_workspace_assets() -> dict:
         "image_dirs": image_dirs,
         "txt_files": txt_files,
         "epub_files": epub_files,
+        "cbz_files": cbz_files,
         "gt_input_count": gt_in_count,
         "gt_output_count": gt_out_count,
         "active_project_id": active_id,
@@ -1195,6 +1273,123 @@ def _validate_safe_image_filename(name: str) -> str:
     if p.suffix.lower() not in IMAGE_EXTS:
         raise ValueError(f"Unsupported image extension: {p.suffix}")
     return raw
+
+
+def _has_valid_image_magic(raw_bytes: bytes) -> bool:
+    return (
+        raw_bytes.startswith(b"\x89PNG\r\n\x1a\n")
+        or raw_bytes.startswith(b"\xff\xd8\xff")
+        or raw_bytes.startswith(b"RIFF")
+        or raw_bytes.startswith(b"GIF8")
+        or raw_bytes.startswith(b"BM")
+    )
+
+
+def import_uploaded_images(
+    output_dir_raw: str,
+    files: list[dict],
+    overwrite: bool = False,
+) -> dict:
+    """
+    Safely import uploaded images and/or .zip/.cbz archives into `output_dir_raw`.
+    Enforces strict path containment, Zip-Slip protection, magic-byte validation,
+    and file/size limits.
+    """
+    if not isinstance(files, list) or not files:
+        raise ValueError("No files provided for upload")
+    if len(files) > 500:
+        raise ValueError("Too many files in a single upload batch (max 500)")
+
+    out_dir = resolve_safe_path(output_dir_raw or "../output")
+    out_dir.mkdir(parents=True, exist_ok=True)
+    out_dir_resolved = out_dir.resolve()
+
+    max_single_bytes = 32 * 1024 * 1024
+    max_total_bytes = 200 * 1024 * 1024
+    max_extracted_files = 1000
+
+    saved: list[str] = []
+    skipped: list[str] = []
+    total_written = 0
+
+    def _write_image_bytes(raw_name: str, payload: bytes):
+        nonlocal total_written
+        if len(payload) > max_single_bytes:
+            raise ValueError(f"Image exceeds 32 MB limit: {raw_name}")
+        if total_written + len(payload) > max_total_bytes:
+            raise ValueError("Upload exceeds 200 MB total extraction limit")
+        if not _has_valid_image_magic(payload):
+            skipped.append(raw_name)
+            return
+        safe_name = _validate_safe_image_filename(Path(raw_name).name)
+        dest = (out_dir_resolved / safe_name).resolve()
+        if dest.parent != out_dir_resolved:
+            raise ValueError(f"Unsafe target filename: {raw_name}")
+        if dest.exists() and not overwrite:
+            skipped.append(safe_name)
+            return
+        tmp = dest.with_suffix(dest.suffix + ".tmp")
+        tmp.write_bytes(payload)
+        tmp.replace(dest)
+        total_written += len(payload)
+        saved.append(safe_name)
+
+    for item in files:
+        if not isinstance(item, dict):
+            continue
+        raw_name = str(item.get("name") or "").strip()
+        data_b64 = str(item.get("data_b64") or "").strip()
+        if not raw_name or not data_b64:
+            continue
+        if ";base64," in data_b64:
+            data_b64 = data_b64.split(";base64,", 1)[1]
+        if len(data_b64) > 64 * 1024 * 1024:
+            raise ValueError(f"Uploaded payload too large: {raw_name}")
+        try:
+            raw_bytes = base64.b64decode(data_b64, validate=True)
+        except Exception as exc:
+            raise ValueError(f"Invalid base64 payload for {raw_name}: {exc}") from exc
+
+        suffix = Path(raw_name).suffix.lower()
+        if suffix in (".zip", ".cbz"):
+            try:
+                zf_ctx = zipfile.ZipFile(io.BytesIO(raw_bytes), "r")
+            except zipfile.BadZipFile as exc:
+                raise ValueError(f"Invalid ZIP/CBZ archive: {raw_name}") from exc
+            with zf_ctx as zf:
+                infos = sorted(zf.infolist(), key=lambda info: natural_key(info.filename))
+                extracted_count = 0
+                for info in infos:
+                    if info.is_dir():
+                        continue
+                    # Reject POSIX symlinks stored in zip
+                    if ((info.external_attr >> 16) & 0o170000) == 0o120000:
+                        continue
+                    member_parts = Path(info.filename.replace("\\", "/")).parts
+                    if any(part in ("..", "__MACOSX") or part.startswith(".") for part in member_parts):
+                        continue
+                    base_name = Path(info.filename.replace("\\", "/")).name
+                    if not base_name or Path(base_name).suffix.lower() not in IMAGE_EXTS:
+                        continue
+                    if info.file_size > max_single_bytes:
+                        raise ValueError(f"Archive entry exceeds 32 MB limit: {base_name}")
+                    extracted_count += 1
+                    if extracted_count > max_extracted_files:
+                        raise ValueError("Archive contains too many images (max 1000)")
+                    _write_image_bytes(base_name, zf.read(info))
+        elif suffix in IMAGE_EXTS:
+            _write_image_bytes(raw_name, raw_bytes)
+        else:
+            skipped.append(raw_name)
+
+    return {
+        "ok": True,
+        "output_dir": to_pipeline_rel(out_dir_resolved),
+        "saved_count": len(saved),
+        "skipped_count": len(skipped),
+        "saved": saved[:50],
+        "skipped": skipped[:50],
+    }
 
 
 def _snippet_around(lines: list[str], start_idx: int, step: int, max_len: int = 60) -> str:
@@ -1624,6 +1819,172 @@ def edit_txt_illustrations(
     }
 
 
+def _file_mtime_ms(p: Path) -> int:
+    try:
+        return int(p.stat().st_mtime * 1000)
+    except Exception:
+        return 0
+
+
+def list_manga_workbench_pages(images_dir_raw: str, work_dir_raw: str) -> dict:
+    """List source manga pages merged with manga_pages.json annotations and rendered layer paths."""
+    img_dir = resolve_safe_path(images_dir_raw or "../output")
+    work_dir = resolve_safe_path(work_dir_raw or "work")
+    cp_path = manga_pipeline.checkpoint_path_for(work_dir)
+    store = manga_pipeline.load_manga_checkpoint(cp_path)
+    stored_pages = store.get("pages", {}) if isinstance(store, dict) else {}
+
+    src_images = manga_pipeline.list_source_manga_images(img_dir) if img_dir.is_dir() else []
+    page_names = [p.name for p in src_images]
+    src_map = {p.name: p for p in src_images}
+    for stored_name in sorted(stored_pages.keys(), key=natural_key):
+        if stored_name not in src_map:
+            page_names.append(stored_name)
+
+    masks_dir = work_dir / "manga_masks"
+    clean_dir = work_dir / "manga_clean"
+    typeset_dir = work_dir / "manga_typeset"
+
+    pages_out: list[dict] = []
+    total_bubbles = 0
+    translated_bubbles = 0
+    for name in page_names:
+        src_p = src_map.get(name)
+        entry = stored_pages.get(name) if isinstance(stored_pages.get(name), dict) else {}
+        stem = Path(name).stem
+        mask_p = masks_dir / f"{stem}_mask.png"
+        clean_p = clean_dir / f"{stem}.png"
+        if not clean_p.is_file():
+            alt_clean = clean_dir / f"{stem}_clean.png"
+            if alt_clean.is_file():
+                clean_p = alt_clean
+        typeset_p = typeset_dir / f"{stem}.png"
+        if not typeset_p.is_file():
+            alt_ts = typeset_dir / f"{stem}.jpg"
+            if alt_ts.is_file():
+                typeset_p = alt_ts
+
+        bubbles = entry.get("bubbles") if isinstance(entry.get("bubbles"), list) else []
+        total_bubbles += len(bubbles)
+        translated_bubbles += sum(1 for b in bubbles if isinstance(b, dict) and str(b.get("translated_text") or "").strip())
+
+        pages_out.append({
+            "page": name,
+            "source_path": to_pipeline_rel(src_p) if src_p and src_p.is_file() else "",
+            "source_mtime": _file_mtime_ms(src_p) if src_p and src_p.is_file() else 0,
+            "mask_path": to_pipeline_rel(mask_p) if mask_p.is_file() else "",
+            "mask_mtime": _file_mtime_ms(mask_p) if mask_p.is_file() else 0,
+            "clean_path": to_pipeline_rel(clean_p) if clean_p.is_file() else "",
+            "clean_mtime": _file_mtime_ms(clean_p) if clean_p.is_file() else 0,
+            "typeset_path": to_pipeline_rel(typeset_p) if typeset_p.is_file() else "",
+            "typeset_mtime": _file_mtime_ms(typeset_p) if typeset_p.is_file() else 0,
+            "width": int(entry.get("width") or 0),
+            "height": int(entry.get("height") or 0),
+            "detector": str(entry.get("detector") or ""),
+            "ocr_engine": str(entry.get("ocr_engine") or ""),
+            "inpaint_backend": str(entry.get("inpaint_backend") or ""),
+            "bubbles": bubbles,
+        })
+
+    return {
+        "ok": True,
+        "images_dir": to_pipeline_rel(img_dir),
+        "work_dir": to_pipeline_rel(work_dir),
+        "total_pages": len(pages_out),
+        "total_bubbles": total_bubbles,
+        "translated_bubbles": translated_bubbles,
+        "pages": pages_out,
+        "fonts": manga_core.discover_cjk_fonts(),
+    }
+
+
+def update_manga_page_data(body: dict) -> dict:
+    """Persist edited bubble boxes/texts and optional manual brush mask PNG for a page."""
+    work_dir = resolve_safe_path(str(body.get("work_dir") or "work"))
+    page_name = Path(str(body.get("page") or "")).name
+    if not page_name:
+        raise ValueError("Missing page filename")
+
+    cp_path = manga_pipeline.checkpoint_path_for(work_dir)
+    store = manga_pipeline.load_manga_checkpoint(cp_path)
+    pages = store.setdefault("pages", {})
+    entry = pages.get(page_name)
+    if not isinstance(entry, dict):
+        entry = {"page": page_name, "bubbles": []}
+        pages[page_name] = entry
+
+    if "width" in body and int(body.get("width") or 0) > 0:
+        entry["width"] = int(body["width"])
+    if "height" in body and int(body.get("height") or 0) > 0:
+        entry["height"] = int(body["height"])
+
+    if "bubbles" in body and isinstance(body.get("bubbles"), list):
+        cleaned_bubbles: list[dict] = []
+        for idx, raw_b in enumerate(body["bubbles"], start=1):
+            if not isinstance(raw_b, dict):
+                continue
+            box = raw_b.get("box") or [0, 0, 10, 10]
+            if not isinstance(box, list) or len(box) != 4:
+                continue
+            x1, y1, x2, y2 = [int(round(float(v))) for v in box]
+            if x2 < x1:
+                x1, x2 = x2, x1
+            if y2 < y1:
+                y1, y2 = y2, y1
+            if x2 - x1 < 4 or y2 - y1 < 4:
+                continue
+            ocr_txt = str(raw_b.get("text") if raw_b.get("text") is not None else (raw_b.get("ocr_text") or ""))
+            b_clean = {
+                "id": int(raw_b.get("id") or idx),
+                "box": [x1, y1, x2, y2],
+                "class_name": str(raw_b.get("class_name") or "bubble"),
+                "score": round(float(raw_b.get("score") if raw_b.get("score") is not None else (raw_b.get("confidence") or 1.0)), 4),
+                "text": ocr_txt,
+                "translated_text": str(raw_b.get("translated_text") or ""),
+                "orientation": str(raw_b.get("orientation") or "auto"),
+                "font_size_override": int(raw_b.get("font_size_override") or 0),
+                "locked": bool(raw_b.get("locked", False)),
+            }
+            if raw_b.get("text_color") is not None:
+                b_clean["text_color"] = raw_b.get("text_color")
+            cleaned_bubbles.append(b_clean)
+        for new_idx, b in enumerate(cleaned_bubbles, start=1):
+            b["id"] = new_idx
+        entry["bubbles"] = cleaned_bubbles
+
+    mask_rel = ""
+    mask_mtime = 0
+    mask_data_url = str(body.get("mask_data_url") or "").strip()
+    if mask_data_url:
+        mask_path = work_dir / "manga_masks" / f"{Path(page_name).stem}_mask.png"
+        ew = int(entry.get("width") or 0)
+        eh = int(entry.get("height") or 0)
+        expected_sz = (ew, eh) if ew > 0 and eh > 0 else None
+        saved_mask = manga_pipeline.save_page_mask_data_url(
+            mask_path,
+            mask_data_url,
+            expected_size=expected_sz,
+        )
+        entry["mask_file"] = saved_mask.name
+        mask_rel = to_pipeline_rel(saved_mask)
+        mask_mtime = _file_mtime_ms(saved_mask)
+
+    manga_pipeline.save_manga_checkpoint(cp_path, store)
+
+    gt_in_raw = str(body.get("gt_input_dir") or "").strip()
+    if body.get("sync_galtransl") and gt_in_raw:
+        gt_in_dir = resolve_safe_path(gt_in_raw)
+        manga_pipeline.export_bubbles_to_galtransl(store, gt_in_dir)
+
+    return {
+        "ok": True,
+        "page": page_name,
+        "bubbles": entry.get("bubbles") or [],
+        "mask_path": mask_rel,
+        "mask_mtime": mask_mtime,
+    }
+
+
 def build_command_for_action(action: str, params: dict) -> tuple[list[str], Path]:
     """Validate parameters and construct the safe subprocess command list."""
     if action == "capture":
@@ -1992,7 +2353,7 @@ def build_command_for_action(action: str, params: dict) -> tuple[list[str], Path
         if gendic_json_raw:
             cmd.extend(["--gendic-json", to_pipeline_rel(resolve_safe_path(gendic_json_raw))])
         content_mode = str(params.get("content_mode") or "").strip().lower()
-        if content_mode in ("auto", "novel", "galgame"):
+        if content_mode in ("auto", "novel", "galgame", "manga"):
             cmd.extend(["--content-mode", content_mode])
         if params.get("translate_names") is False:
             cmd.append("--no-translate-names")
@@ -2019,6 +2380,137 @@ def build_command_for_action(action: str, params: dict) -> tuple[list[str], Path
             cmd.extend(["--batch-name", bname])
         if params.get("force"):
             cmd.append("--force")
+        return cmd, PIPELINE_DIR
+
+    if action in ("manga_detect_ocr", "manga_import_trans", "manga_inpaint", "manga_typeset", "manga_run_all"):
+        py = str(VENV_PYTHON) if VENV_PYTHON.is_file() else sys.executable
+        subcmd_map = {
+            "manga_detect_ocr": "detect-ocr",
+            "manga_import_trans": "import-trans",
+            "manga_inpaint": "inpaint",
+            "manga_typeset": "typeset",
+            "manga_run_all": "run-all",
+        }
+        subcmd = subcmd_map[action]
+        work_dir = resolve_safe_path(params.get("work_dir") or "work")
+        cmd = [
+            py,
+            str(PIPELINE_DIR / "manga_pipeline.py"),
+            subcmd,
+            "--work-dir",
+            to_pipeline_rel(work_dir),
+        ]
+        if subcmd in ("detect-ocr", "inpaint", "typeset", "run-all"):
+            in_dir = resolve_safe_path(params.get("input_dir") or "../output")
+            cmd.extend(["--images-dir", to_pipeline_rel(in_dir)])
+
+        if subcmd in ("detect-ocr", "run-all"):
+            gt_in_raw = str(params.get("gt_input_dir") or f"{DEFAULT_TRANSLATION_DIR}/input").strip()
+            if gt_in_raw:
+                cmd.extend(["--gt-input-dir", to_pipeline_rel(resolve_safe_path(gt_in_raw))])
+            det = str(params.get("detector") or "hybrid").strip().lower()
+            if det not in ("auto", "hybrid", "rtdetr", "ctd", "ysgyolo", "vlm"):
+                det = "hybrid"
+            ocr_eng = str(params.get("ocr_engine") or "vlm_batch").strip().lower()
+            if ocr_eng not in ("vlm_batch", "manga_ocr", "none"):
+                ocr_eng = "vlm_batch"
+            reading_raw = str(params.get("reading_order") or "rtl").strip().lower()
+            reading = "ltr_ttb" if reading_raw in ("ltr", "ltr_ttb") else "manga_rtl"
+            provider = str(params.get("provider") or "openai").strip().lower()
+            if provider not in ("openai", "gemini"):
+                provider = "openai"
+            cmd.extend([
+                "--detector", det,
+                "--ocr-engine", ocr_eng,
+                "--reading-order", reading,
+                "--include-classes", str(params.get("include_classes") or "bubble,text_free").strip(),
+                "--conf-thresh", str(float(params.get("conf_thresh") if params.get("conf_thresh") not in (None, "") else 0.35)),
+                "--mask-dilate", str(int(params.get("mask_dilate") if params.get("mask_dilate") not in (None, "") else 12)),
+                "--ocr-provider", provider,
+                "--ocr-api-base", str(params.get("api_base") or "http://127.0.0.1:8080/v1").strip(),
+                "--ocr-model", str(params.get("model") or "qwen3.8-27b").strip(),
+                "--ocr-api-key", str(params.get("api_key") or "sk-local").strip(),
+                "--ocr-gemini-model", str(params.get("gemini_model") or "gemini-3.8-flash").strip(),
+                "--limit", str(max(0, int(params.get("limit") or 0))),
+            ])
+            g_base = str(params.get("gemini_api_base") or "").strip()
+            if g_base:
+                cmd.extend(["--ocr-gemini-api-base", g_base])
+
+        if subcmd in ("import-trans", "typeset", "run-all"):
+            gt_out_raw = str(params.get("gt_output_dir") or f"{DEFAULT_TRANSLATION_DIR}/output").strip()
+            if gt_out_raw:
+                cmd.extend(["--gt-output-dir", to_pipeline_rel(resolve_safe_path(gt_out_raw))])
+
+        if subcmd in ("inpaint", "typeset", "run-all"):
+            backend = str(params.get("backend") or "auto").strip().lower()
+            if backend not in ("auto", "lama", "opencv", "bubble_fill"):
+                backend = "auto"
+            cmd.extend(["--inpaint-backend", backend])
+
+        if subcmd in ("typeset", "run-all"):
+            orient = str(params.get("orientation") or "auto").strip().lower()
+            if orient not in ("auto", "vertical", "horizontal"):
+                orient = "auto"
+            cmd.extend([
+                "--orientation", orient,
+                "--max-font-size", str(int(params.get("max_font_size") or 42)),
+                "--min-font-size", str(int(params.get("min_font_size") or 12)),
+                "--stroke-width", str(int(params.get("stroke_width") if params.get("stroke_width") not in (None, "") else 2)),
+            ])
+            font_path = str(params.get("font_path") or "").strip()
+            if font_path:
+                cmd.extend(["--font-path", font_path])
+            if params.get("auto_contrast") is False:
+                cmd.append("--no-auto-contrast")
+            if params.get("preserve_text_color") is False:
+                cmd.append("--no-preserve-color")
+
+        if params.get("force") and subcmd in ("detect-ocr", "inpaint", "run-all"):
+            cmd.append("--force")
+        if params.get("force_cpu") and subcmd in ("detect-ocr", "inpaint", "run-all"):
+            cmd.append("--force-cpu")
+        return cmd, PIPELINE_DIR
+
+    if action == "manga_export":
+        py = str(VENV_PYTHON) if VENV_PYTHON.is_file() else sys.executable
+        work_dir = resolve_safe_path(params.get("work_dir") or "work")
+        fmt = str(params.get("format") or "cbz").strip().lower()
+        if fmt not in ("cbz", "epub", "folder", "all"):
+            fmt = "cbz"
+        direction = str(params.get("direction") or "rtl").strip().lower()
+        if direction not in ("rtl", "ltr"):
+            direction = "rtl"
+        cmd = [
+            py,
+            str(PIPELINE_DIR / "manga_export.py"),
+            "--work-dir",
+            to_pipeline_rel(work_dir),
+            "--format",
+            fmt,
+            "--title",
+            str(params.get("title") or "Manga").strip(),
+            "--author",
+            str(params.get("author") or "").strip(),
+            "--series",
+            str(params.get("series") or "").strip(),
+            "--lang",
+            str(params.get("lang") or "zh-CN").strip() or "zh-CN",
+            "--direction",
+            direction,
+        ]
+        in_dir_raw = str(params.get("input_dir") or "").strip()
+        if in_dir_raw:
+            cmd.extend(["--input-dir", to_pipeline_rel(resolve_safe_path(in_dir_raw))])
+        cover_raw = str(params.get("cover") or "").strip()
+        if cover_raw:
+            cmd.extend(["--cover", to_pipeline_rel(resolve_safe_path(cover_raw))])
+        if params.get("image_compress"):
+            cmd.append("--image-compress")
+            cmd.extend(["--image-quality", str(int(params.get("image_quality") or 88))])
+        max_dim = int(params.get("image_max_dim") or 0)
+        if max_dim > 0:
+            cmd.extend(["--image-max-dim", str(max_dim)])
         return cmd, PIPELINE_DIR
 
     raise ValueError(f"Unknown action: {action}")
@@ -3230,6 +3722,263 @@ HTML_PAGE = r"""<!DOCTYPE html>
     border-radius: 4px;
   }
 
+  /* Headless Server Capture: Live Remote CDP Viewport & Upload Dropzone */
+  .cdp-remote-stage {
+    position: relative;
+    background: var(--stage-bg);
+    border: 1px solid var(--border);
+    border-radius: 9px;
+    min-height: 220px;
+    max-height: 560px;
+    overflow: auto;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 8px;
+  }
+  .cdp-remote-img {
+    max-width: 100%;
+    max-height: 540px;
+    display: block;
+    cursor: pointer;
+    border-radius: 4px;
+    box-shadow: var(--shadow-md);
+  }
+  .tunnel-code {
+    font-family: "JetBrains Mono", ui-monospace, SFMono-Regular, Consolas, monospace;
+    font-size: 11.5px;
+    background: var(--console-bg);
+    color: var(--console-text);
+    border: 1px solid var(--border);
+    border-radius: 7px;
+    padding: 8px 10px;
+    overflow-x: auto;
+    white-space: pre;
+    flex: 1;
+    min-width: 0;
+  }
+  .upload-dropzone {
+    border: 2px dashed var(--border-hover);
+    border-radius: 10px;
+    padding: 18px 14px;
+    text-align: center;
+    background: var(--input-bg);
+    cursor: pointer;
+    transition: border-color 0.15s ease, background 0.15s ease;
+  }
+  .upload-dropzone:hover,
+  .upload-dropzone.dragover {
+    border-color: var(--accent);
+    background: var(--accent-soft);
+  }
+  /* Manga Workflow & Bubble Proofreading Studio */
+  .manga-cap-row {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    margin-bottom: 12px;
+  }
+  .manga-cap-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    padding: 3px 9px;
+    border-radius: 999px;
+    font-size: 11.5px;
+    font-weight: 600;
+    border: 1px solid var(--border);
+    background: var(--panel-2);
+    color: var(--muted);
+  }
+  .manga-cap-chip.ok {
+    border-color: var(--ok-border);
+    background: var(--ok-bg);
+    color: var(--ok-text);
+  }
+  .manga-cap-chip.warn {
+    border-color: var(--warn-border);
+    background: var(--warn-bg);
+    color: var(--warn-text);
+  }
+  .wb-mode-bar {
+    display: inline-flex;
+    gap: 4px;
+    padding: 3px;
+    border-radius: 9px;
+    border: 1px solid var(--border);
+    background: var(--panel-2);
+  }
+  .wb-mode-btn {
+    border: none;
+    background: transparent;
+    color: var(--muted);
+    padding: 5px 12px;
+    border-radius: 7px;
+    font-size: 12px;
+    font-weight: 600;
+    cursor: pointer;
+    transition: background 0.15s ease, color 0.15s ease;
+  }
+  .wb-mode-btn.active {
+    background: var(--accent);
+    color: #0b1120;
+  }
+  .mb-studio-grid {
+    display: grid;
+    grid-template-columns: 205px minmax(0, 1fr) 340px;
+    gap: 12px;
+    align-items: start;
+  }
+  @media (max-width: 1260px) {
+    .mb-studio-grid {
+      grid-template-columns: 180px minmax(0, 1fr);
+    }
+    .mb-inspector-col {
+      grid-column: 1 / -1;
+    }
+  }
+  @media (max-width: 820px) {
+    .mb-studio-grid {
+      grid-template-columns: 1fr;
+    }
+  }
+  .mb-page-list {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    max-height: 74vh;
+    overflow-y: auto;
+    padding-right: 4px;
+  }
+  .mb-page-item {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 6px;
+    border-radius: 8px;
+    border: 1px solid var(--border);
+    background: var(--panel-2);
+    cursor: pointer;
+    transition: border-color 0.15s ease, background 0.15s ease;
+  }
+  .mb-page-item:hover {
+    border-color: var(--border-hover);
+  }
+  .mb-page-item.active {
+    border-color: var(--accent);
+    background: var(--accent-surface);
+  }
+  .mb-page-item img {
+    width: 44px;
+    height: 62px;
+    object-fit: cover;
+    border-radius: 4px;
+    background: var(--stage-bg);
+    flex-shrink: 0;
+  }
+  .mb-page-meta {
+    min-width: 0;
+    flex: 1;
+    font-size: 11.5px;
+  }
+  .mb-page-name {
+    font-weight: 600;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .mb-page-badges {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 4px;
+    margin-top: 3px;
+  }
+  .mb-badge {
+    font-size: 10px;
+    padding: 1px 5px;
+    border-radius: 4px;
+    background: var(--chip);
+    color: var(--muted);
+  }
+  .mb-badge.ok {
+    background: var(--ok-bg);
+    color: var(--ok-text);
+  }
+  .mb-toolbar {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    align-items: center;
+    justify-content: space-between;
+    margin-bottom: 8px;
+  }
+  .mb-stage {
+    position: relative;
+    background: var(--stage-bg);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    min-height: 440px;
+    max-height: 76vh;
+    overflow: auto;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 10px;
+  }
+  .mb-stage canvas {
+    display: block;
+    max-width: 100%;
+    height: auto;
+    cursor: crosshair;
+    user-select: none;
+    touch-action: none;
+  }
+  .mb-split-bar {
+    display: none;
+    align-items: center;
+    gap: 10px;
+    margin-top: 8px;
+    padding: 6px 10px;
+    border-radius: 8px;
+    border: 1px solid var(--border);
+    background: var(--panel-2);
+    font-size: 12px;
+  }
+  .mb-bubble-list {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    max-height: 74vh;
+    overflow-y: auto;
+    padding-right: 4px;
+  }
+  .mb-bubble-card {
+    border: 1px solid var(--border);
+    border-radius: 9px;
+    padding: 8px 10px;
+    background: var(--panel-2);
+    transition: border-color 0.15s ease;
+  }
+  .mb-bubble-card.active {
+    border-color: var(--accent);
+    box-shadow: 0 0 0 1px var(--accent-soft);
+  }
+  .mb-bubble-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+    margin-bottom: 6px;
+    flex-wrap: wrap;
+  }
+  .mb-bubble-card textarea {
+    width: 100%;
+    min-height: 42px;
+    font-size: 12.5px;
+    padding: 6px 8px;
+    resize: vertical;
+  }
+
   @media (prefers-reduced-motion: reduce) {
     *, *::before, *::after {
       animation-duration: 0.01ms !important;
@@ -3254,6 +4003,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
     <div class="mode-switch" role="group" aria-label="Workflow Mode">
       <button type="button" class="mode-btn active" id="btnModeNovel" onclick="switchWorkflowMode('novel')" data-i18n="modeNovel">轻小说 / 文档</button>
       <button type="button" class="mode-btn" id="btnModeGalgame" onclick="switchWorkflowMode('galgame')" data-i18n="modeGalgame">Galgame / JSON</button>
+      <button type="button" class="mode-btn" id="btnModeManga" onclick="switchWorkflowMode('manga')" data-i18n="modeManga">漫画 / Manga</button>
     </div>
     <select id="activeProjectSelect" onchange="selectProject(this.value)" style="width:auto; min-width:170px; max-width:260px; padding:5px 9px; font-size:12px;"></select>
     <span id="jobBadge" class="badge" onclick="focusConsolePanel()" data-i18n="status_idle">空闲</span>
@@ -3265,15 +4015,17 @@ HTML_PAGE = r"""<!DOCTYPE html>
 
 <div class="container">
   <div class="tabs">
-    <button class="tab-btn active" data-wf="both" data-tab="tab-projects" onclick="switchTab('tab-projects')" data-i18n="tabProjects">0. 项目管理</button>
-    <button class="tab-btn" data-wf="novel" data-tab="tab-capture" onclick="switchTab('tab-capture')" data-i18n="tabCapture">1. 截图采集</button>
+    <button class="tab-btn active" data-wf="all" data-tab="tab-projects" onclick="switchTab('tab-projects')" data-i18n="tabProjects">0. 项目管理</button>
+    <button class="tab-btn" data-wf="novel manga" data-tab="tab-capture" onclick="switchTab('tab-capture')" data-i18n="tabCapture">1. 截图采集</button>
     <button class="tab-btn" data-wf="novel" data-tab="tab-ocr" onclick="switchTab('tab-ocr')" data-i18n="tabOcr">2. 批量 OCR</button>
     <button class="tab-btn" data-wf="novel" data-tab="tab-galtransl" onclick="switchTab('tab-galtransl')" data-i18n="tabGaltransl">3. 清洗 &amp; 分段准备</button>
     <button class="tab-btn" data-wf="galgame" data-tab="tab-galgame" onclick="switchTab('tab-galgame')" style="display:none;" data-i18n="tabGalgame">1. Galgame JSON &amp; 字典翻译</button>
-    <button class="tab-btn" data-wf="both" data-tab="tab-batch" onclick="switchTab('tab-batch')" data-i18n="tabBatch">3.5. AI 翻译 &amp; 审校 (Gemini / 本地 LLM)</button>
+    <button class="tab-btn" data-wf="manga" data-tab="tab-manga-detect" onclick="switchTab('tab-manga-detect')" style="display:none;" data-i18n="tabMangaDetect">2. 气泡检测 &amp; OCR</button>
+    <button class="tab-btn" data-wf="all" data-tab="tab-batch" onclick="switchTab('tab-batch')" data-i18n="tabBatch">3.5. AI 翻译 &amp; 审校 (Gemini / 本地 LLM)</button>
     <button class="tab-btn" data-wf="novel" data-tab="tab-reconstruct" onclick="switchTab('tab-reconstruct')" data-i18n="tabReconstruct">4. 译文还原</button>
     <button class="tab-btn" data-wf="novel" data-tab="tab-epub" onclick="switchTab('tab-epub')" data-i18n="tabEpub">5. TXT 校对 &amp; 目录转 EPUB</button>
-    <button class="tab-btn" data-wf="novel" data-tab="tab-images" onclick="switchTab('tab-images')" data-i18n="tabImages">6. 图像工作台</button>
+    <button class="tab-btn" data-wf="manga" data-tab="tab-manga-export" onclick="switchTab('tab-manga-export')" style="display:none;" data-i18n="tabMangaExport">4. 去字嵌字 &amp; 导出</button>
+    <button class="tab-btn" data-wf="novel manga" data-tab="tab-images" onclick="switchTab('tab-images')" data-i18n="tabImages">6. 图像工作台</button>
   </div>
 
   <!-- TAB 0: PROJECTS -->
@@ -3403,6 +4155,19 @@ HTML_PAGE = r"""<!DOCTYPE html>
           <label data-i18n="lblBrowserProfile">独立配置目录（可选，保留登录状态）</label>
           <input type="text" id="cap_browser_profile" value="" data-i18n-ph="phBrowserProfile" placeholder="留空使用默认 .browser_profile"/>
         </div>
+        <div class="field">
+          <label data-i18n="lblHeadlessMode">运行显示模式（Headless Server 适配）</label>
+          <select id="cap_headless_mode">
+            <option value="auto" data-i18n="optHeadlessAuto">自动（有桌面开窗口 / 无头服务器自动 --headless=new）</option>
+            <option value="headed" data-i18n="optHeadlessHeaded">桌面窗口模式（需要显示器 / WSLg）</option>
+            <option value="headless" data-i18n="optHeadlessNew">纯无头模式（--headless=new，无显示器可用）</option>
+            <option value="xvfb" data-i18n="optHeadlessXvfb">Xvfb 虚拟桌面（xvfb-run，规避 Headless 检测）</option>
+          </select>
+        </div>
+        <div class="field">
+          <label data-i18n="lblWindowSize">无头/虚拟视口分辨率 (--window-size)</label>
+          <input type="text" id="cap_window_size" value="1600,1200" placeholder="1600,1200"/>
+        </div>
         <div class="field" id="cap_browser_custom_field" style="display:none; grid-column: 1 / -1;">
           <label data-i18n="lblBrowserCustomPath">自定义浏览器可执行文件路径</label>
           <input type="text" id="cap_browser_custom_path" value="" data-i18n-ph="phBrowserCustomPath" placeholder="/usr/bin/google-chrome 或 /mnt/c/Program Files/Google/Chrome/Application/chrome.exe"/>
@@ -3424,6 +4189,74 @@ HTML_PAGE = r"""<!DOCTYPE html>
           <span class="muted" id="cdpBrowserMeta"></span>
         </div>
         <div id="cdpTabsList" class="cdp-tabs-list" style="display:none;"></div>
+      </div>
+
+      <details id="headlessGuideDetails" class="cdp-status-box" style="margin-top:12px;">
+        <summary style="cursor:pointer; font-weight:600; display:flex; align-items:center; justify-content:space-between; gap:8px; flex-wrap:wrap;">
+          <span data-i18n="headlessGuideTitle">Headless 无头服务器采集指南 &amp; SSH 反向隧道命令</span>
+          <span id="headlessEnvBadges" class="wb-tool-group"></span>
+        </summary>
+        <div style="margin-top:10px; display:flex; flex-direction:column; gap:8px;">
+          <div class="muted" data-i18n="headlessGuideDesc">方案 1（最稳）：在自己电脑打开真实 Chrome 并通过下方 SSH 反向隧道连到本服务器；方案 2：上方选择「纯无头」或「Xvfb 虚拟桌面」启动服务端浏览器，并用下方「远程实时浏览器视图」点击登录；方案 3：直接拖入本地图片或 ZIP/CBZ 上传。</div>
+          <div class="inline-row">
+            <code id="sshTunnelCmd" class="tunnel-code">ssh -L 7860:127.0.0.1:7860 -R 9222:127.0.0.1:9222 user@your-server</code>
+            <button class="btn sm" type="button" onclick="copyTextEl('sshTunnelCmd')" data-i18n="btnCopyCmd">复制</button>
+          </div>
+          <div class="inline-row">
+            <code id="localChromeCmd" class="tunnel-code">chrome --remote-debugging-port=9222 --user-data-dir=./bw_profile</code>
+            <button class="btn sm" type="button" onclick="copyTextEl('localChromeCmd')" data-i18n="btnCopyCmd">复制</button>
+          </div>
+        </div>
+      </details>
+    </div>
+
+    <div class="grid-2">
+      <div class="card" id="cdpRemoteCard">
+        <div style="display:flex; justify-content:space-between; align-items:center; gap:8px; flex-wrap:wrap; margin-bottom:6px;">
+          <h2 style="margin:0;" data-i18n="cdpRemoteTitle">远程实时浏览器视图 (免 VNC 交互)</h2>
+          <div class="wb-tool-group">
+            <button class="btn sm primary" type="button" id="btnCdpPeek" onclick="refreshCdpPreview()" data-i18n="btnCdpPeek">刷新画面</button>
+            <label class="check-item" style="font-size:12px;"><input type="checkbox" id="cdp_auto_peek" onchange="toggleCdpAutoPeek()"/> <span data-i18n="chkCdpAutoPeek">自动刷新 (2s)</span></label>
+          </div>
+        </div>
+        <p class="desc" data-i18n="cdpRemoteDesc">无显示器环境下可直接在画面中点击页面元素、输入账号密码或翻页定位，完成后点击上方「开始采集截图」。</p>
+        <div class="inline-row" style="margin-bottom:8px;">
+          <input type="text" id="cdp_nav_url" data-i18n-ph="phCdpNavUrl" placeholder="输入 https://... 跳转当前标签页" onkeydown="if(event.key==='Enter'){event.preventDefault();cdpRemoteNavigate();}"/>
+          <button class="btn sm" type="button" onclick="cdpRemoteNavigate()" data-i18n="btnCdpGo">跳转</button>
+          <button class="btn sm" type="button" onclick="cdpRemoteAction('back')" title="Back">←</button>
+          <button class="btn sm" type="button" onclick="cdpRemoteAction('reload')" title="Reload">↻</button>
+        </div>
+        <div class="cdp-remote-stage" id="cdpRemoteStage">
+          <img id="cdpLiveImg" class="cdp-remote-img" style="display:none;" alt="Live CDP viewport" onclick="onCdpPreviewClick(event)"/>
+          <div id="cdpRemoteEmpty" class="muted" data-i18n="cdpRemoteEmpty">连接 CDP 后点击「刷新画面」即可查看并操作远程浏览器页面</div>
+        </div>
+        <div class="inline-row" style="margin-top:8px;">
+          <input type="text" id="cdp_type_text" data-i18n-ph="phCdpTypeText" placeholder="点击画面输入框后，在此输入文本发送..." onkeydown="if(event.key==='Enter'){event.preventDefault();cdpRemoteType();}"/>
+          <button class="btn sm" type="button" onclick="cdpRemoteType()" data-i18n="btnCdpSendText">发送文本</button>
+        </div>
+        <div class="btn-row" style="margin-top:6px;">
+          <button class="btn xs" type="button" onclick="cdpRemoteKey('ArrowLeft')">◀ Left</button>
+          <button class="btn xs" type="button" onclick="cdpRemoteKey('ArrowRight')">Right ▶</button>
+          <button class="btn xs" type="button" onclick="cdpRemoteKey('Enter')">Enter</button>
+          <button class="btn xs" type="button" onclick="cdpRemoteKey('Tab')">Tab</button>
+          <button class="btn xs" type="button" onclick="cdpRemoteKey('Backspace')">Backspace</button>
+          <button class="btn xs" type="button" onclick="cdpRemoteKey('Escape')">Esc</button>
+          <span class="muted" id="cdpRemoteMeta" style="margin-left:auto; font-variant-numeric:tabular-nums;"></span>
+        </div>
+      </div>
+
+      <div class="card" id="capUploadCard">
+        <h2 data-i18n="capUploadTitle">本地图片 / ZIP / CBZ 直接上传</h2>
+        <p class="desc" data-i18n="capUploadDesc">如果在其他设备已完成截图或已有本地图包，可直接拖拽多张图片或 .zip / .cbz 压缩包上传并解压到当前项目的截图目录。</p>
+        <div id="capUploadDropzone" class="upload-dropzone" onclick="document.getElementById('cap_upload_input').click()">
+          <div style="font-weight:600; margin-bottom:4px;" data-i18n="capUploadDropHint">点击选择或拖拽图片 / .zip / .cbz 到此处</div>
+          <div class="muted" id="capUploadTargetHint">PNG / JPG / WEBP / ZIP / CBZ</div>
+          <input type="file" id="cap_upload_input" multiple accept="image/*,.zip,.cbz" style="display:none;" onchange="handleCapUploadFiles(this.files)"/>
+        </div>
+        <div class="checks" style="margin-top:10px;">
+          <label class="check-item"><input type="checkbox" id="cap_upload_overwrite"/> <span data-i18n="chkUploadOverwrite">覆盖同名已有图片</span></label>
+        </div>
+        <div class="muted" id="capUploadStatus" style="margin-top:6px;">--</div>
       </div>
     </div>
   </section>
@@ -4204,9 +5037,11 @@ HTML_PAGE = r"""<!DOCTYPE html>
         <div class="card">
           <h2 data-i18n="tocPreviewTitle">章节检测结果 &amp; 未匹配目录项</h2>
           <p class="desc" id="tocSummary" data-i18n="tocSummaryEmpty">点击上方「检测章节与目录映射」查看当前章节切分效果；点击表格任意一行可在左侧跳到对应行号。</p>
+          <div id="tocWarningsBox" style="display:none; margin-bottom:10px;"></div>
           <div id="unmatchedWrap" style="display:none; margin-bottom:10px;">
             <div class="muted" data-i18n="lblUnmatchedHint">未在正文匹配到的印刷目录（点击可在左侧编辑器搜索，或复制为 ## 标题）：</div>
             <div id="unmatchedChips" class="chips"></div>
+            <div id="unmatchedSuggestionsBox" style="display:none; margin-top:8px;"></div>
           </div>
           <div class="table-wrap">
             <table>
@@ -4227,6 +5062,214 @@ HTML_PAGE = r"""<!DOCTYPE html>
     </div>
   </section>
 
+  <!-- TAB MANGA DETECT & OCR -->
+  <section id="tab-manga-detect" class="tab-panel">
+    <div class="card">
+      <div style="display:flex; justify-content:space-between; align-items:center; gap:10px; flex-wrap:wrap; margin-bottom:8px;">
+        <div>
+          <h2 style="margin-bottom:2px;" data-i18n="mangaDetectTitle">漫画气泡检测 &amp; OCR 提取 (纯 Python 独立引擎)</h2>
+          <p class="desc" style="margin-bottom:0;" data-i18n="mangaDetectDesc">无需 ComfyUI 运行时：默认采用 Hybrid（RT-DETR 气泡框 + CTD 紧致文字掩码 + 自动剔除页边条）与批量 VLM OCR，自动导出 GalTransl JSON 供第 3 步统一 AI 翻译。</p>
+        </div>
+        <button class="btn sm" type="button" onclick="refreshMangaCapabilities(true)" data-i18n="btnMangaProbeCaps">刷新环境检测</button>
+      </div>
+      <div id="mangaCapsBox" class="manga-cap-row"></div>
+      <div class="form-grid">
+        <div class="field">
+          <label data-i18n="lblMangaInputDir">漫画原图目录 (--input-dir)</label>
+          <div class="inline-row">
+            <select id="manga_img_pick" onchange="syncPick('manga_img_pick','manga_input_dir'); syncImagesDir(document.getElementById('manga_input_dir').value,'manga_input_dir')"></select>
+            <input type="text" id="manga_input_dir" value="../output" onchange="syncImagesDir(this.value,'manga_input_dir')"/>
+          </div>
+        </div>
+        <div class="field">
+          <label data-i18n="lblMangaWorkDir">漫画工作目录 (--work-dir)</label>
+          <input type="text" id="manga_work_dir" value="work" onchange="syncPipelineWorkDir(this.value)"/>
+        </div>
+        <div class="field">
+          <label data-i18n="lblMangaGtIn">GalTransl 待翻目录 (--gt-input-dir)</label>
+          <input type="text" id="manga_gt_in" value="translation/input"/>
+        </div>
+        <div class="field">
+          <label data-i18n="lblMangaGtOut">GalTransl 译文目录 (--gt-output-dir)</label>
+          <input type="text" id="manga_gt_out" value="translation/output"/>
+        </div>
+        <div class="field">
+          <label data-i18n="lblMangaDetector">气泡检测引擎 (--detector)</label>
+          <select id="manga_detector">
+            <option value="hybrid" data-i18n="optMangaDetHybrid">Hybrid (RT-DETR 气泡 + CTD 紧致掩码，推荐)</option>
+            <option value="rtdetr" data-i18n="optMangaDetRtdetr">RT-DETR (ogkalu 气泡/自由文字检测)</option>
+            <option value="ctd" data-i18n="optMangaDetCtd">CTD ONNX (文字检测 + 精细掩码)</option>
+            <option value="ysgyolo" data-i18n="optMangaDetYsg">YSGYolo (Ultralytics YOLO)</option>
+            <option value="vlm" data-i18n="optMangaDetVlm">VLM 纯视觉检测+OCR (零本地权重依赖)</option>
+          </select>
+        </div>
+        <div class="field">
+          <label data-i18n="lblMangaOcrEngine">OCR 识别引擎 (--ocr-engine)</label>
+          <select id="manga_ocr_engine">
+            <option value="vlm_batch" data-i18n="optMangaOcrVlm">共享 VLM 批量识别 (复用第 2 步 API 配置，推荐)</option>
+            <option value="manga_ocr" data-i18n="optMangaOcrLocal">离线 manga-ocr (本地轻量日漫 OCR)</option>
+            <option value="none" data-i18n="optMangaOcrNone">仅检测气泡框（跳过 OCR）</option>
+          </select>
+        </div>
+        <div class="field">
+          <label data-i18n="lblMangaReadingOrder">阅读顺序 (--reading-order)</label>
+          <select id="manga_reading_order">
+            <option value="rtl" data-i18n="optMangaOrderRtl">日漫从右到左 (RTL)</option>
+            <option value="ltr" data-i18n="optMangaOrderLtr">欧美/条漫从左到右 (LTR)</option>
+          </select>
+        </div>
+        <div class="field">
+          <label data-i18n="lblMangaIncludeClasses">保留类别 (--include-classes)</label>
+          <input type="text" id="manga_include_classes" value="bubble,text_free" placeholder="bubble,text_free"/>
+        </div>
+        <div class="field">
+          <label data-i18n="lblMangaConfThresh">检测置信度阈值 (--conf-thresh)</label>
+          <input type="number" id="manga_conf_thresh" value="0.35" step="0.05" min="0.05" max="0.95"/>
+        </div>
+        <div class="field">
+          <label data-i18n="lblMangaMaskDilate">掩码膨胀像素 (--mask-dilate)</label>
+          <input type="number" id="manga_mask_dilate" value="12" step="2" min="0" max="64"/>
+        </div>
+        <div class="field">
+          <label data-i18n="lblMangaWorkers">OCR 并发线程 (--workers)</label>
+          <input type="number" id="manga_workers" value="2" min="1" max="16"/>
+        </div>
+        <div class="field">
+          <label data-i18n="lblMangaLimit">仅处理前 N 页 (0=全部)</label>
+          <input type="number" id="manga_limit" value="0" min="0"/>
+        </div>
+      </div>
+      <div class="check-row">
+        <label><input type="checkbox" id="manga_force"/> <span data-i18n="chkMangaForce">强制重跑已缓存页面 (--force)</span></label>
+        <label><input type="checkbox" id="manga_force_cpu"/> <span data-i18n="chkMangaForceCpu">强制 CPU 推理 (--force-cpu)</span></label>
+      </div>
+      <div class="muted" id="mangaOcrEngineHint" style="margin-top:8px;"></div>
+      <div class="btn-row">
+        <button class="btn primary" type="button" onclick="runMangaTask('manga_detect_ocr')" data-i18n="btnMangaDetectOcr">1. 开始检测气泡 &amp; OCR (导出 JSON)</button>
+        <button class="btn" type="button" onclick="switchTab('tab-batch')" data-i18n="btnMangaGotoTranslate">2. 前往 AI 翻译 &amp; 术语表</button>
+        <button class="btn ok" type="button" onclick="runMangaTask('manga_import_trans')" data-i18n="btnMangaImportTrans">3. 回填译文 (gt_output -> manga_pages)</button>
+        <button class="btn" type="button" onclick="openMangaStudioTab()" data-i18n="btnMangaOpenStudio">打开气泡校对工作室</button>
+        <button class="btn warn" type="button" onclick="runMangaTask('manga_run_all')" data-i18n="btnMangaRunAll">一键全流程 (检测→去字→嵌字)</button>
+        <button class="btn danger" type="button" onclick="stopJob()" data-i18n="btnStopJob">安全停止任务 (SIGINT)</button>
+      </div>
+    </div>
+  </section>
+
+  <!-- TAB MANGA INPAINT, TYPESET & EXPORT -->
+  <section id="tab-manga-export" class="tab-panel">
+    <div class="grid-2">
+      <div class="card">
+        <h2 data-i18n="mangaTypesetTitle">批量去字 (Inpaint) &amp; 嵌字排版 (Typeset)</h2>
+        <p class="desc" data-i18n="mangaTypesetDesc">使用 CTD 紧致掩码 + LaMa 修复底图（无 LaMa 时自动降级至 OpenCV / 纯 PIL 气泡填充），并按原文字色、自适应对比度与纵横排规则渲染译文。</p>
+        <div class="form-grid">
+          <div class="field">
+            <label data-i18n="lblMangaInpaintBackend">去字修复引擎 (--backend)</label>
+            <select id="manga_inpaint_backend">
+              <option value="auto" data-i18n="optMangaInpAuto">自动优选 (LaMa → OpenCV → PIL 气泡填充)</option>
+              <option value="lama" data-i18n="optMangaInpLama">LaMa 深度学习修复 (simple-lama-inpainting)</option>
+              <option value="opencv" data-i18n="optMangaInpOpencv">OpenCV Telea 快速修复</option>
+              <option value="bubble_fill" data-i18n="optMangaInpFill">纯 PIL 气泡背景色填充 (零依赖)</option>
+            </select>
+          </div>
+          <div class="field">
+            <label data-i18n="lblMangaOrientation">默认文字排向 (--orientation)</label>
+            <select id="manga_orientation">
+              <option value="auto" data-i18n="optMangaOrientAuto">自动根据气泡宽高比 (推荐)</option>
+              <option value="vertical" data-i18n="optMangaOrientVert">竖排 (传统日漫)</option>
+              <option value="horizontal" data-i18n="optMangaOrientHoriz">横排 (现代/条漫)</option>
+            </select>
+          </div>
+          <div class="field full">
+            <label data-i18n="lblMangaFont">嵌字中文字体 (自动扫描系统 CJK 字体或手动指定路径)</label>
+            <div class="inline-row">
+              <select id="manga_font_pick" onchange="syncPick('manga_font_pick','manga_font_path'); saveGuiSettingsDebounced();"></select>
+              <input type="text" id="manga_font_path" value="" data-i18n-ph="phMangaFontPath" placeholder="留空自动选用系统 CJK 字体"/>
+            </div>
+          </div>
+          <div class="field">
+            <label data-i18n="lblMangaMaxFont">最大字号 (--max-font-size)</label>
+            <input type="number" id="manga_max_font_size" value="42" min="12" max="120"/>
+          </div>
+          <div class="field">
+            <label data-i18n="lblMangaMinFont">最小字号 (--min-font-size)</label>
+            <input type="number" id="manga_min_font_size" value="12" min="8" max="48"/>
+          </div>
+          <div class="field">
+            <label data-i18n="lblMangaStroke">文字描边像素 (--stroke-width)</label>
+            <input type="number" id="manga_stroke_width" value="2" min="0" max="8"/>
+          </div>
+        </div>
+        <div class="check-row">
+          <label><input type="checkbox" id="manga_preserve_color" checked/> <span data-i18n="chkMangaPreserveColor">保留原文彩色文字色</span></label>
+          <label><input type="checkbox" id="manga_auto_contrast" checked/> <span data-i18n="chkMangaAutoContrast">暗底白字/亮底黑字自动对比度</span></label>
+        </div>
+        <div class="btn-row">
+          <button class="btn primary" type="button" onclick="runMangaTask('manga_inpaint')" data-i18n="btnMangaRunInpaint">批量去字 (生成 manga_clean/)</button>
+          <button class="btn ok" type="button" onclick="runMangaTask('manga_typeset')" data-i18n="btnMangaRunTypeset">批量嵌字 (生成 manga_typeset/)</button>
+          <button class="btn" type="button" onclick="openMangaStudioTab()" data-i18n="btnMangaOpenStudio">打开气泡校对工作室</button>
+        </div>
+      </div>
+
+      <div class="card">
+        <h2 data-i18n="mangaExportTitle">打包导出 (CBZ / 固定版式 EPUB 3 / 图片目录)</h2>
+        <p class="desc" data-i18n="mangaExportDesc">自动写入 ComicInfo.xml（兼容 Komga / Kavita / Mihon）或 EPUB 3 Pre-Paginated 固定版式元数据（支持日漫右翻与双页展开）。</p>
+        <div class="form-grid">
+          <div class="field">
+            <label data-i18n="lblMangaExportFormat">导出格式 (--format)</label>
+            <select id="manga_export_format">
+              <option value="cbz" data-i18n="optMangaExpCbz">CBZ 漫画包 (含 ComicInfo.xml)</option>
+              <option value="epub" data-i18n="optMangaExpEpub">EPUB 3 固定版式 (Fixed-Layout Pre-Paginated)</option>
+              <option value="folder" data-i18n="optMangaExpFolder">编号图片文件夹</option>
+              <option value="all" data-i18n="optMangaExpAll">全部导出 (CBZ + EPUB 3 + 图片文件夹)</option>
+            </select>
+          </div>
+          <div class="field">
+            <label data-i18n="lblMangaExportDir">翻页方向 (--direction)</label>
+            <select id="manga_export_direction">
+              <option value="rtl" data-i18n="optMangaDirRtl">右翻 / 日漫 (RTL)</option>
+              <option value="ltr" data-i18n="optMangaDirLtr">左翻 / 欧美条漫 (LTR)</option>
+            </select>
+          </div>
+          <div class="field">
+            <label data-i18n="lblMangaExportTitle">漫画标题 (--title)</label>
+            <input type="text" id="manga_export_title" value="Manga"/>
+          </div>
+          <div class="field">
+            <label data-i18n="lblMangaExportAuthor">作者 (--author)</label>
+            <input type="text" id="manga_export_author" value=""/>
+          </div>
+          <div class="field">
+            <label data-i18n="lblMangaExportSeries">系列名 (--series)</label>
+            <input type="text" id="manga_export_series" value=""/>
+          </div>
+          <div class="field">
+            <label data-i18n="lblMangaExportLang">语言代码 (--lang)</label>
+            <input type="text" id="manga_export_lang" value="zh-CN"/>
+          </div>
+          <div class="field">
+            <label data-i18n="lblMangaExportQuality">JPEG 压缩质量 (40-98)</label>
+            <input type="number" id="manga_export_quality" value="88" min="40" max="98"/>
+          </div>
+          <div class="field">
+            <label data-i18n="lblMangaExportMaxDim">最大长边像素 (0=原尺寸)</label>
+            <input type="number" id="manga_export_max_dim" value="0" min="0" step="100"/>
+          </div>
+        </div>
+        <div class="check-row">
+          <label><input type="checkbox" id="manga_export_compress"/> <span data-i18n="chkMangaExportCompress">导出时压缩为高质量 JPEG 以减小体积</span></label>
+        </div>
+        <div class="btn-row">
+          <button class="btn primary" type="button" onclick="runMangaExport()" data-i18n="btnMangaExport">开始打包导出</button>
+          <button class="btn sm" type="button" onclick="refreshState(false)" data-i18n="btnRefresh">刷新资产</button>
+        </div>
+        <div style="margin-top:14px;">
+          <strong style="font-size:12.5px;" data-i18n="mangaDownloadsTitle">已生成的 CBZ / EPUB 成品</strong>
+          <div id="mangaDownloadsBox" style="margin-top:6px;"><div class="muted">--</div></div>
+        </div>
+      </div>
+    </div>
+  </section>
+
   <!-- TAB 6: IMAGE WORKBENCH & CROPPER -->
   <section id="tab-images" class="tab-panel">
     <div class="card wb-config-bar">
@@ -4237,8 +5280,12 @@ HTML_PAGE = r"""<!DOCTYPE html>
             <p class="desc" style="margin-bottom:0;" data-i18n="wbDesc">集中查看原截图与已裁剪插画，支持在画布上框选重裁、旋转、智能去白边并保存到 work/illustrations/，同时管理译文 TXT 中的【插画：...】位置。</p>
           </div>
           <div class="btn-row" style="margin-top:0;" onclick="event.stopPropagation();">
+            <div class="wb-mode-bar" role="group" aria-label="Workbench Submode">
+              <button type="button" class="wb-mode-btn active" id="wbModeCropBtn" onclick="setWbSubmode('crop')" data-i18n="wbSubmodeCrop">插画剪裁</button>
+              <button type="button" class="wb-mode-btn" id="wbModeMangaBtn" onclick="setWbSubmode('manga')" data-i18n="wbSubmodeManga">漫画气泡校对</button>
+            </div>
             <span class="src-tag" id="wbBackendModeBadge">Canvas</span>
-            <button class="btn primary sm" type="button" onclick="refreshImageWorkbench()" data-i18n="btnWbRefresh">刷新图像工作台</button>
+            <button class="btn primary sm" type="button" onclick="refreshActiveWorkbench()" data-i18n="btnWbRefresh">刷新图像工作台</button>
           </div>
         </summary>
         <div class="form-grid" style="margin-top:12px;">
@@ -4264,7 +5311,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
       </details>
     </div>
 
-    <div class="wb-layout">
+    <div id="wbCropWorkspace" class="wb-layout">
       <div>
         <div class="card">
           <div class="wb-filter-bar">
@@ -4431,6 +5478,77 @@ HTML_PAGE = r"""<!DOCTYPE html>
           <div class="btn-row">
             <button class="btn primary" type="button" onclick="insertIllustrationIntoTxt()" data-i18n="btnInsertIllustTxt">插入【插画：...】到 TXT</button>
           </div>
+        </div>
+      </div>
+    </div>
+
+    <div id="wbMangaWorkspace" style="display:none;">
+      <div class="card" style="padding:10px 14px; margin-bottom:12px;">
+        <div class="mb-toolbar" style="margin-bottom:0;">
+          <div class="wb-tool-group">
+            <button class="btn sm primary" type="button" id="mbLayerOrig" onclick="setMbLayer('orig')" data-i18n="mbLayerOrig">原图</button>
+            <button class="btn sm" type="button" id="mbLayerMask" onclick="setMbLayer('mask')" data-i18n="mbLayerMask">掩码叠加</button>
+            <button class="btn sm" type="button" id="mbLayerClean" onclick="setMbLayer('clean')" data-i18n="mbLayerClean">去字底图</button>
+            <button class="btn sm" type="button" id="mbLayerTypeset" onclick="setMbLayer('typeset')" data-i18n="mbLayerTypeset">嵌字成品</button>
+            <button class="btn sm" type="button" id="mbLayerSplit" onclick="setMbLayer('split')" data-i18n="mbLayerSplit">左右对比</button>
+          </div>
+          <div class="wb-tool-group">
+            <button class="btn sm primary" type="button" id="mbToolSelect" onclick="setMbTool('select')" data-i18n="mbToolSelect">气泡框编辑</button>
+            <button class="btn sm" type="button" id="mbToolBrush" onclick="setMbTool('brush')" data-i18n="mbToolBrush">掩码画笔</button>
+            <button class="btn sm" type="button" id="mbToolEraser" onclick="setMbTool('eraser')" data-i18n="mbToolEraser">掩码橡皮</button>
+            <label class="muted" style="font-size:11.5px; display:inline-flex; align-items:center; gap:5px; margin-left:4px;">
+              <span data-i18n="lblMbBrushSize">画笔</span>
+              <input type="range" id="mbBrushSize" min="6" max="64" value="22" style="width:76px;" oninput="document.getElementById('mbBrushVal').textContent=this.value+'px'"/>
+              <span id="mbBrushVal" style="min-width:30px;">22px</span>
+            </label>
+            <button class="btn xs" type="button" onclick="clearMbMaskPaint()" data-i18n="btnMbClearMask">清空画笔</button>
+          </div>
+          <div class="wb-tool-group">
+            <button class="btn xs" type="button" onclick="stepMbPage(-1)">◀</button>
+            <span class="muted" id="mbPageNavIdx" style="font-variant-numeric:tabular-nums;">0 / 0</span>
+            <button class="btn xs" type="button" onclick="stepMbPage(1)">▶</button>
+          </div>
+        </div>
+      </div>
+
+      <div class="mb-studio-grid">
+        <div class="card" style="padding:10px;">
+          <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:8px;">
+            <strong style="font-size:12.5px;" data-i18n="mbPagesListTitle">页面列表</strong>
+            <span class="src-tag" id="mbPagesStats">0</span>
+          </div>
+          <div id="mbPageList" class="mb-page-list"></div>
+        </div>
+
+        <div class="card" style="padding:12px;">
+          <div class="mb-toolbar">
+            <span class="muted" id="mbStageMeta" style="font-size:12px;">--</span>
+            <div class="wb-tool-group">
+              <button class="btn sm" type="button" onclick="saveMbPage(false)" data-i18n="btnMbSave">保存标注</button>
+              <button class="btn sm warn" type="button" onclick="inpaintMbPage()" data-i18n="btnMbInpaint">保存掩码 &amp; 去字重绘</button>
+              <button class="btn sm ok" type="button" onclick="renderMbPage()" data-i18n="btnMbRender">即时嵌字渲染</button>
+            </div>
+          </div>
+          <div class="mb-stage" id="mbStageWrap">
+            <canvas id="mbStageCanvas"></canvas>
+          </div>
+          <div class="mb-split-bar" id="mbSplitBar">
+            <span data-i18n="mbSplitLeft">左：原图</span>
+            <input type="range" id="mbSplitSlider" min="0" max="100" value="50" style="flex:1;" oninput="mbSplitPos=Number(this.value)/100; drawMbCanvas();"/>
+            <span data-i18n="mbSplitRight">右：成品</span>
+          </div>
+          <div class="muted" style="font-size:11.5px; margin-top:6px;" data-i18n="mbStageHint">提示：「气泡框编辑」下拖拽框体移动/调角点缩放，空白处拖拽可新建气泡；「掩码画笔/橡皮」可手工涂抹残留文字后点击「保存掩码 &amp; 去字重绘」。</div>
+        </div>
+
+        <div class="card mb-inspector-col" style="padding:10px;">
+          <div style="display:flex; justify-content:space-between; align-items:center; gap:6px; flex-wrap:wrap; margin-bottom:8px;">
+            <strong style="font-size:12.5px;" data-i18n="mbInspectorTitle">气泡校对列表</strong>
+            <div class="wb-tool-group">
+              <button class="btn xs" type="button" onclick="quickOcrMbPage()" data-i18n="btnMbQuickOcr">整页重 OCR</button>
+              <button class="btn xs primary" type="button" onclick="quickTranslateMbPage()" data-i18n="btnMbQuickTrans">整页快译</button>
+            </div>
+          </div>
+          <div id="mbBubbleList" class="mb-bubble-list"></div>
         </div>
       </div>
     </div>
@@ -4651,6 +5769,31 @@ const I18N = {
     phBrowserCustomPath: "/usr/bin/google-chrome 或 /mnt/c/Program Files/Google/Chrome/Application/chrome.exe",
     lblBrowserProfile: "独立配置目录（可选，保留登录状态）",
     phBrowserProfile: "留空使用默认 .browser_profile",
+    lblHeadlessMode: "运行显示模式（Headless Server 适配）",
+    optHeadlessAuto: "自动（有桌面开窗口 / 无头服务器自动 --headless=new）",
+    optHeadlessHeaded: "桌面窗口模式（需要显示器 / WSLg）",
+    optHeadlessNew: "纯无头模式（--headless=new，无显示器可用）",
+    optHeadlessXvfb: "Xvfb 虚拟桌面（xvfb-run，规避 Headless 检测）",
+    lblWindowSize: "无头/虚拟视口分辨率 (--window-size)",
+    headlessGuideTitle: "Headless 无头服务器采集指南 & SSH 反向隧道命令",
+    headlessGuideDesc: "方案 1（最稳）：在自己电脑打开真实 Chrome 并通过下方 SSH 反向隧道连到本服务器；方案 2：上方选择「纯无头」或「Xvfb 虚拟桌面」启动服务端浏览器，并用下方「远程实时浏览器视图」点击登录；方案 3：直接拖入本地图片或 ZIP/CBZ 上传。",
+    btnCopyCmd: "复制",
+    msgCmdCopied: "命令已复制到剪贴板。",
+    cdpRemoteTitle: "远程实时浏览器视图 (免 VNC 交互)",
+    cdpRemoteDesc: "无显示器环境下可直接在画面中点击页面元素、输入账号密码或翻页定位，完成后点击上方「开始采集截图」。",
+    btnCdpPeek: "刷新画面",
+    chkCdpAutoPeek: "自动刷新 (2s)",
+    phCdpNavUrl: "输入 https://... 跳转当前标签页",
+    btnCdpGo: "跳转",
+    cdpRemoteEmpty: "连接 CDP 后点击「刷新画面」即可查看并操作远程浏览器页面",
+    phCdpTypeText: "点击画面输入框后，在此输入文本发送...",
+    btnCdpSendText: "发送文本",
+    capUploadTitle: "本地图片 / ZIP / CBZ 直接上传",
+    capUploadDesc: "如果在其他设备已完成截图或已有本地图包，可直接拖拽多张图片或 .zip / .cbz 压缩包上传并解压到当前项目的截图目录。",
+    capUploadDropHint: "点击选择或拖拽图片 / .zip / .cbz 到此处",
+    chkUploadOverwrite: "覆盖同名已有图片",
+    msgUploadProgress: (done, total) => `正在上传 ${done} / ${total}...`,
+    msgUploadDone: (saved, skipped, dir) => `上传完成：保存 ${saved} 张，跳过 ${skipped} 项 -> ${dir}`,
     btnOpenBrowser: "打开采集浏览器",
     btnOpeningBrowser: "正在启动浏览器...",
     btnCheckCdp: "检测 CDP 状态",
@@ -4808,14 +5951,25 @@ const I18N = {
     thSource: "来源",
     thBlocks: "段落数",
     src_explicit_md: "手动 ## 标记",
-    src_printed_toc: "印刷目录匹配",
+    src_printed_toc: "印刷目录精确",
+    src_printed_toc_multiline: "印刷目录双行",
+    src_printed_toc_bilingual: "双语原文对齐",
+    src_printed_toc_fuzzy: "印刷目录模糊",
+    src_part_heading: "部/卷级标题",
     src_std_regex: "标准章回正则",
+    src_std_regex_multiline: "双行章回标题",
+    src_english_heading: "英文标准章节",
+    src_numbered_heading: "独立序号标题",
     src_custom_regex: "自定义正则",
     src_short_heading: "短标题启发",
     src_printed_toc_block: "目录页",
     src_frontispiece: "卷首插画",
     src_fallback_title: "默认书名",
     src_default: "自动",
+    tocWarningsTitle: "目录健康诊断提示：",
+    tocSuggestionsTitle: "智能候选位置（点击可一键标记为 ## 标题）：",
+    btnAcceptSuggestion: "标记为 ##",
+    msgTocHeadingApplied: (line) => `已更新第 ${line} 行标题标记，并重新检测目录。`,
     consoleTitle: "实时运行日志",
     btnStopShort: "停止任务",
     btnClearLog: "清空视图",
@@ -4930,6 +6084,120 @@ const I18N = {
     msgLogCopied: "运行日志已复制到剪贴板。",
     msgThemeDark: "已切换至深色主题",
     msgThemeLight: "已切换至浅色主题",
+    modeManga: "漫画 / Manga",
+    tabMangaDetect: "2. 气泡检测 & OCR",
+    tabMangaExport: "4. 去字嵌字 & 导出",
+    tabBatchManga: "3. 漫画 AI 翻译 & 术语表",
+    tabImagesManga: "5. 气泡校对工作室",
+    mangaDetectTitle: "漫画气泡检测 & OCR 提取 (纯 Python 独立引擎)",
+    mangaDetectDesc: "无需 ComfyUI 运行时：默认采用 Hybrid（RT-DETR 气泡框 + CTD 紧致文字掩码 + 自动剔除页边条）与批量 VLM OCR，自动导出 GalTransl JSON 供第 3 步统一 AI 翻译。",
+    btnMangaProbeCaps: "刷新环境检测",
+    lblMangaInputDir: "漫画原图目录 (--input-dir)",
+    lblMangaWorkDir: "漫画工作目录 (--work-dir)",
+    lblMangaGtIn: "GalTransl 待翻目录 (--gt-input-dir)",
+    lblMangaGtOut: "GalTransl 译文目录 (--gt-output-dir)",
+    lblMangaDetector: "气泡检测引擎 (--detector)",
+    optMangaDetHybrid: "Hybrid (RT-DETR 气泡 + CTD 紧致掩码，推荐)",
+    optMangaDetRtdetr: "RT-DETR (ogkalu 气泡/自由文字检测)",
+    optMangaDetCtd: "CTD ONNX (文字检测 + 精细掩码)",
+    optMangaDetYsg: "YSGYolo (Ultralytics YOLO)",
+    optMangaDetVlm: "VLM 纯视觉检测+OCR (零本地权重依赖)",
+    lblMangaOcrEngine: "OCR 识别引擎 (--ocr-engine)",
+    optMangaOcrVlm: "共享 VLM 批量识别 (复用第 2 步 API 配置，推荐)",
+    optMangaOcrLocal: "离线 manga-ocr (本地轻量日漫 OCR)",
+    optMangaOcrNone: "仅检测气泡框（跳过 OCR）",
+    lblMangaReadingOrder: "阅读顺序 (--reading-order)",
+    optMangaOrderRtl: "日漫从右到左 (RTL)",
+    optMangaOrderLtr: "欧美/条漫从左到右 (LTR)",
+    lblMangaIncludeClasses: "保留类别 (--include-classes)",
+    lblMangaConfThresh: "检测置信度阈值 (--conf-thresh)",
+    lblMangaMaskDilate: "掩码膨胀像素 (--mask-dilate)",
+    lblMangaWorkers: "OCR 并发线程 (--workers)",
+    lblMangaLimit: "仅处理前 N 页 (0=全部)",
+    chkMangaForce: "强制重跑已缓存页面 (--force)",
+    chkMangaForceCpu: "强制 CPU 推理 (--force-cpu)",
+    btnMangaDetectOcr: "1. 开始检测气泡 & OCR (导出 JSON)",
+    btnMangaGotoTranslate: "2. 前往 AI 翻译 & 术语表",
+    btnMangaImportTrans: "3. 回填译文 (gt_output -> manga_pages)",
+    btnMangaOpenStudio: "打开气泡校对工作室",
+    btnMangaRunAll: "一键全流程 (检测→去字→嵌字)",
+    mangaTypesetTitle: "批量去字 (Inpaint) & 嵌字排版 (Typeset)",
+    mangaTypesetDesc: "使用 CTD 紧致掩码 + LaMa 修复底图（无 LaMa 时自动降级至 OpenCV / 纯 PIL 气泡填充），并按原文字色、自适应对比度与纵横排规则渲染译文。",
+    lblMangaInpaintBackend: "去字修复引擎 (--backend)",
+    optMangaInpAuto: "自动优选 (LaMa → OpenCV → PIL 气泡填充)",
+    optMangaInpLama: "LaMa 深度学习修复 (simple-lama-inpainting)",
+    optMangaInpOpencv: "OpenCV Telea 快速修复",
+    optMangaInpFill: "纯 PIL 气泡背景色填充 (零依赖)",
+    lblMangaOrientation: "默认文字排向 (--orientation)",
+    optMangaOrientAuto: "自动根据气泡宽高比 (推荐)",
+    optMangaOrientVert: "竖排 (传统日漫)",
+    optMangaOrientHoriz: "横排 (现代/条漫)",
+    lblMangaFont: "嵌字中文字体 (自动扫描系统 CJK 字体或手动指定路径)",
+    phMangaFontPath: "留空自动选用系统 CJK 字体",
+    lblMangaMaxFont: "最大字号 (--max-font-size)",
+    lblMangaMinFont: "最小字号 (--min-font-size)",
+    lblMangaStroke: "文字描边像素 (--stroke-width)",
+    chkMangaPreserveColor: "保留原文彩色文字色",
+    chkMangaAutoContrast: "暗底白字/亮底黑字自动对比度",
+    btnMangaRunInpaint: "批量去字 (生成 manga_clean/)",
+    btnMangaRunTypeset: "批量嵌字 (生成 manga_typeset/)",
+    mangaExportTitle: "打包导出 (CBZ / 固定版式 EPUB 3 / 图片目录)",
+    mangaExportDesc: "自动写入 ComicInfo.xml（兼容 Komga / Kavita / Mihon）或 EPUB 3 Pre-Paginated 固定版式元数据（支持日漫右翻与双页展开）。",
+    lblMangaExportFormat: "导出格式 (--format)",
+    optMangaExpCbz: "CBZ 漫画包 (含 ComicInfo.xml)",
+    optMangaExpEpub: "EPUB 3 固定版式 (Fixed-Layout Pre-Paginated)",
+    optMangaExpFolder: "编号图片文件夹",
+    optMangaExpAll: "全部导出 (CBZ + EPUB 3 + 图片文件夹)",
+    lblMangaExportDir: "翻页方向 (--direction)",
+    optMangaDirRtl: "右翻 / 日漫 (RTL)",
+    optMangaDirLtr: "左翻 / 欧美条漫 (LTR)",
+    lblMangaExportTitle: "漫画标题 (--title)",
+    lblMangaExportAuthor: "作者 (--author)",
+    lblMangaExportSeries: "系列名 (--series)",
+    lblMangaExportLang: "语言代码 (--lang)",
+    lblMangaExportQuality: "JPEG 压缩质量 (40-98)",
+    lblMangaExportMaxDim: "最大长边像素 (0=原尺寸)",
+    chkMangaExportCompress: "导出时压缩为高质量 JPEG 以减小体积",
+    btnMangaExport: "开始打包导出",
+    mangaDownloadsTitle: "已生成的 CBZ / EPUB 成品",
+    wbSubmodeCrop: "插画剪裁",
+    wbSubmodeManga: "漫画气泡校对",
+    mbLayerOrig: "原图",
+    mbLayerMask: "掩码叠加",
+    mbLayerClean: "去字底图",
+    mbLayerTypeset: "嵌字成品",
+    mbLayerSplit: "左右对比",
+    mbToolSelect: "气泡框编辑",
+    mbToolBrush: "掩码画笔",
+    mbToolEraser: "掩码橡皮",
+    lblMbBrushSize: "画笔",
+    btnMbClearMask: "清空画笔",
+    mbPagesListTitle: "页面列表",
+    btnMbSave: "保存标注",
+    btnMbInpaint: "保存掩码 & 去字重绘",
+    btnMbRender: "即时嵌字渲染",
+    mbSplitLeft: "左：原图",
+    mbSplitRight: "右：成品",
+    mbStageHint: "提示：「气泡框编辑」下拖拽框体移动/调角点缩放，空白处拖拽可新建气泡；「掩码画笔/橡皮」可手工涂抹残留文字后点击「保存掩码 & 去字重绘」。",
+    mbInspectorTitle: "气泡校对列表",
+    btnMbQuickOcr: "整页重 OCR",
+    btnMbQuickTrans: "整页快译",
+    mbNoPages: "当前图片目录为空，请先在第 1 步采集或上传漫画图片。",
+    mbNoBubbles: "当前页暂无气泡：可先运行「检测气泡」，或在画布空白处拖拽框选新建气泡。",
+    mbLblOcr: "OCR 原文",
+    mbLblTrans: "译文",
+    mbLblLocked: "锁定",
+    mbBtnOcrOne: "重 OCR",
+    mbBtnTransOne: "快译",
+    mbBtnDel: "删除",
+    mbSavedOk: "气泡标注已保存。",
+    mbInpaintedOk: (backend) => `去字重绘完成 (${backend || "auto"})`,
+    mbRenderedOk: (cnt) => `嵌字渲染完成 (${cnt} 个气泡)`,
+    mbOcrDone: (cnt) => `OCR 完成 (更新 ${cnt} 个气泡)`,
+    mbTransDone: (cnt) => `快译完成 (更新 ${cnt} 个气泡)`,
+    mbMaskCleared: "已清空本页手绘掩码。",
+    optMangaFontAuto: "自动选用系统 CJK 字体",
+    mangaOcrHintFmt: (prov, model) => `VLM OCR 当前复用配置：${prov} · ${model}（如需切换 API/模型，可在轻小说「批量 OCR」或「AI 翻译」页调整）`,
   },
   en: {
     appTitle: "Multilingual Book & Document Localization Studio",
@@ -5109,6 +6377,31 @@ const I18N = {
     phBrowserCustomPath: "/usr/bin/google-chrome or /mnt/c/Program Files/Google/Chrome/Application/chrome.exe",
     lblBrowserProfile: "Isolated Profile Dir (Optional, keeps login)",
     phBrowserProfile: "Leave empty for default .browser_profile",
+    lblHeadlessMode: "Display Launch Mode (Headless Server Support)",
+    optHeadlessAuto: "Auto (Window on desktop / --headless=new on headless Linux)",
+    optHeadlessHeaded: "Desktop Window (requires DISPLAY / WSLg)",
+    optHeadlessNew: "Pure Headless (--headless=new, no display required)",
+    optHeadlessXvfb: "Xvfb Virtual Display (xvfb-run, avoids Headless fingerprint)",
+    lblWindowSize: "Headless / Virtual Viewport (--window-size)",
+    headlessGuideTitle: "Headless Server Capture Guide & SSH Reverse Tunnel",
+    headlessGuideDesc: "Option 1 (Most Reliable): Open real Chrome locally and forward CDP over SSH below. Option 2: Launch Headless or Xvfb above and log in via the Live Remote Viewport below. Option 3: Upload local images or ZIP/CBZ archives directly.",
+    btnCopyCmd: "Copy",
+    msgCmdCopied: "Command copied to clipboard.",
+    cdpRemoteTitle: "Live Remote Browser Viewport (No VNC Needed)",
+    cdpRemoteDesc: "On a headless server, click directly on the live page preview, type credentials, or navigate to the reader before starting capture.",
+    btnCdpPeek: "Refresh View",
+    chkCdpAutoPeek: "Auto Refresh (2s)",
+    phCdpNavUrl: "Enter https://... to navigate active tab",
+    btnCdpGo: "Go",
+    cdpRemoteEmpty: "Connect CDP and click 'Refresh View' to inspect and interact with the remote browser",
+    phCdpTypeText: "Click an input in the preview, then type text to send...",
+    btnCdpSendText: "Send Text",
+    capUploadTitle: "Direct Local Image / ZIP / CBZ Upload",
+    capUploadDesc: "Already have screenshots or comic archives on another machine? Drag and drop images or .zip / .cbz files directly into the active project's images directory.",
+    capUploadDropHint: "Click to pick or drag images / .zip / .cbz files here",
+    chkUploadOverwrite: "Overwrite existing files with the same name",
+    msgUploadProgress: (done, total) => `Uploading ${done} / ${total}...`,
+    msgUploadDone: (saved, skipped, dir) => `Upload complete: saved ${saved}, skipped ${skipped} -> ${dir}`,
     btnOpenBrowser: "Open Capture Browser",
     btnOpeningBrowser: "Launching Browser...",
     btnCheckCdp: "Check CDP Status",
@@ -5267,13 +6560,24 @@ const I18N = {
     thBlocks: "Blocks",
     src_explicit_md: "Manual ##",
     src_printed_toc: "Printed TOC",
+    src_printed_toc_multiline: "TOC Multiline",
+    src_printed_toc_bilingual: "Bilingual Align",
+    src_printed_toc_fuzzy: "TOC Fuzzy",
+    src_part_heading: "Part / Volume",
     src_std_regex: "Chapter Regex",
+    src_std_regex_multiline: "Multiline Regex",
+    src_english_heading: "English Chapter",
+    src_numbered_heading: "Numbered Title",
     src_custom_regex: "Custom Regex",
     src_short_heading: "Short Heading",
     src_printed_toc_block: "TOC Page",
     src_frontispiece: "Frontispiece",
     src_fallback_title: "Book Title",
     src_default: "Auto",
+    tocWarningsTitle: "TOC Health Diagnostics:",
+    tocSuggestionsTitle: "Smart Candidate Matches (click to mark as ## heading):",
+    btnAcceptSuggestion: "Mark ##",
+    msgTocHeadingApplied: (line) => `Updated heading marker at line ${line} and refreshed TOC.`,
     consoleTitle: "Live Console Output",
     btnStopShort: "Stop Task",
     btnClearLog: "Clear View",
@@ -5388,6 +6692,120 @@ const I18N = {
     msgLogCopied: "Console logs copied to clipboard.",
     msgThemeDark: "Switched to Dark Theme",
     msgThemeLight: "Switched to Light Theme",
+    modeManga: "Manga / Comic",
+    tabMangaDetect: "2. Bubble Detect & OCR",
+    tabMangaExport: "4. Inpaint, Typeset & Export",
+    tabBatchManga: "3. Manga AI Translate & Glossary",
+    tabImagesManga: "5. Bubble Proofread Studio",
+    mangaDetectTitle: "Manga Bubble Detection & OCR (Standalone Python)",
+    mangaDetectDesc: "Zero ComfyUI runtime required: defaults to Hybrid (RT-DETR bubble boxes + CTD tight text masks + margin filter) and batched VLM OCR, exporting GalTransl JSON for Step 3 AI translation.",
+    btnMangaProbeCaps: "Probe Capabilities",
+    lblMangaInputDir: "Manga Source Images Dir (--input-dir)",
+    lblMangaWorkDir: "Manga Work Dir (--work-dir)",
+    lblMangaGtIn: "GalTransl Input Dir (--gt-input-dir)",
+    lblMangaGtOut: "GalTransl Output Dir (--gt-output-dir)",
+    lblMangaDetector: "Bubble Detector (--detector)",
+    optMangaDetHybrid: "Hybrid (RT-DETR bubbles + CTD tight mask, Recommended)",
+    optMangaDetRtdetr: "RT-DETR (ogkalu bubble/text_free detector)",
+    optMangaDetCtd: "CTD ONNX (Text detection + tight mask)",
+    optMangaDetYsg: "YSGYolo (Ultralytics YOLO)",
+    optMangaDetVlm: "VLM Vision Detect+OCR (Zero local weights)",
+    lblMangaOcrEngine: "OCR Engine (--ocr-engine)",
+    optMangaOcrVlm: "Shared VLM Batch OCR (Reuses Stage 2 API, Recommended)",
+    optMangaOcrLocal: "Offline manga-ocr (Local lightweight Japanese OCR)",
+    optMangaOcrNone: "Detect Boxes Only (Skip OCR)",
+    lblMangaReadingOrder: "Reading Order (--reading-order)",
+    optMangaOrderRtl: "Right-to-Left (Japanese Manga, RTL)",
+    optMangaOrderLtr: "Left-to-Right (Western / Webtoon, LTR)",
+    lblMangaIncludeClasses: "Included Classes (--include-classes)",
+    lblMangaConfThresh: "Confidence Threshold (--conf-thresh)",
+    lblMangaMaskDilate: "Mask Dilate Pixels (--mask-dilate)",
+    lblMangaWorkers: "OCR Workers (--workers)",
+    lblMangaLimit: "Limit First N Pages (0=All)",
+    chkMangaForce: "Force Re-run Cached Pages (--force)",
+    chkMangaForceCpu: "Force CPU Inference (--force-cpu)",
+    btnMangaDetectOcr: "1. Detect Bubbles & OCR (Export JSON)",
+    btnMangaGotoTranslate: "2. Go to AI Translate & Glossary",
+    btnMangaImportTrans: "3. Import Translations (gt_output -> manga_pages)",
+    btnMangaOpenStudio: "Open Bubble Proofread Studio",
+    btnMangaRunAll: "Run Full Pipeline (Detect -> Inpaint -> Typeset)",
+    mangaTypesetTitle: "Batch Inpainting & Typesetting",
+    mangaTypesetDesc: "Uses CTD tight masks + LaMa neural inpainting (auto-falls back to OpenCV / pure-PIL bubble fill), then renders translated text with color preservation, auto-contrast, and smart CJK layout.",
+    lblMangaInpaintBackend: "Inpainting Backend (--backend)",
+    optMangaInpAuto: "Auto Best (LaMa -> OpenCV -> PIL Bubble Fill)",
+    optMangaInpLama: "LaMa Deep Inpainting (simple-lama-inpainting)",
+    optMangaInpOpencv: "OpenCV Telea Fast Inpainting",
+    optMangaInpFill: "Pure PIL Bubble Background Fill (Zero extra deps)",
+    lblMangaOrientation: "Default Orientation (--orientation)",
+    optMangaOrientAuto: "Auto by Bubble Aspect Ratio (Recommended)",
+    optMangaOrientVert: "Vertical (Traditional Manga)",
+    optMangaOrientHoriz: "Horizontal (Modern / Webtoon)",
+    lblMangaFont: "Typesetting CJK Font (Auto-scanned or custom path)",
+    phMangaFontPath: "Leave empty to auto-select system CJK font",
+    lblMangaMaxFont: "Max Font Size (--max-font-size)",
+    lblMangaMinFont: "Min Font Size (--min-font-size)",
+    lblMangaStroke: "Text Stroke Width (--stroke-width)",
+    chkMangaPreserveColor: "Preserve Original Colored Text",
+    chkMangaAutoContrast: "Auto Contrast (White on Dark / Black on Light)",
+    btnMangaRunInpaint: "Batch Inpaint (manga_clean/)",
+    btnMangaRunTypeset: "Batch Typeset (manga_typeset/)",
+    mangaExportTitle: "Package & Export (CBZ / Fixed-Layout EPUB 3 / Folder)",
+    mangaExportDesc: "Generates ComicInfo.xml (Komga / Kavita / Mihon compatible) or EPUB 3 Pre-Paginated Fixed-Layout ebooks with RTL/LTR spread metadata.",
+    lblMangaExportFormat: "Export Format (--format)",
+    optMangaExpCbz: "CBZ Comic Archive (with ComicInfo.xml)",
+    optMangaExpEpub: "Fixed-Layout EPUB 3 (Pre-Paginated)",
+    optMangaExpFolder: "Numbered Image Folder",
+    optMangaExpAll: "Export All (CBZ + EPUB 3 + Folder)",
+    lblMangaExportDir: "Page Direction (--direction)",
+    optMangaDirRtl: "Right-to-Left / Manga (RTL)",
+    optMangaDirLtr: "Left-to-Right / Western (LTR)",
+    lblMangaExportTitle: "Manga Title (--title)",
+    lblMangaExportAuthor: "Author (--author)",
+    lblMangaExportSeries: "Series (--series)",
+    lblMangaExportLang: "Language Code (--lang)",
+    lblMangaExportQuality: "JPEG Quality (40-98)",
+    lblMangaExportMaxDim: "Max Edge Pixels (0=Original)",
+    chkMangaExportCompress: "Compress pages to high-quality JPEG on export",
+    btnMangaExport: "Export Manga",
+    mangaDownloadsTitle: "Exported CBZ / EPUB Packages",
+    wbSubmodeCrop: "Illustration Crop",
+    wbSubmodeManga: "Bubble Proofread",
+    mbLayerOrig: "Original",
+    mbLayerMask: "Mask Overlay",
+    mbLayerClean: "Cleaned",
+    mbLayerTypeset: "Typeset",
+    mbLayerSplit: "Split Compare",
+    mbToolSelect: "Bubble Boxes",
+    mbToolBrush: "Mask Brush",
+    mbToolEraser: "Mask Eraser",
+    lblMbBrushSize: "Brush",
+    btnMbClearMask: "Clear Brush",
+    mbPagesListTitle: "Pages",
+    btnMbSave: "Save Boxes",
+    btnMbInpaint: "Save Mask & Re-Inpaint",
+    btnMbRender: "Live Typeset Render",
+    mbSplitLeft: "Left: Original",
+    mbSplitRight: "Right: Result",
+    mbStageHint: "Tip: In Bubble Boxes mode, drag boxes to move, drag handles to resize, or drag blank area to add a bubble. In Mask Brush/Eraser mode, paint residual text then click Save Mask & Re-Inpaint.",
+    mbInspectorTitle: "Bubble Inspector",
+    btnMbQuickOcr: "Page Re-OCR",
+    btnMbQuickTrans: "Page Quick Translate",
+    mbNoPages: "No images found in images_dir. Capture or upload manga pages in Step 1 first.",
+    mbNoBubbles: "No bubbles on this page yet. Run Detect Bubbles or drag on the canvas to create one.",
+    mbLblOcr: "OCR Text",
+    mbLblTrans: "Translation",
+    mbLblLocked: "Lock",
+    mbBtnOcrOne: "Re-OCR",
+    mbBtnTransOne: "Translate",
+    mbBtnDel: "Delete",
+    mbSavedOk: "Bubble annotations saved.",
+    mbInpaintedOk: (backend) => `Re-inpaint finished (${backend || "auto"})`,
+    mbRenderedOk: (cnt) => `Typeset rendered (${cnt} bubbles)`,
+    mbOcrDone: (cnt) => `OCR finished (${cnt} bubble(s) updated)`,
+    mbTransDone: (cnt) => `Quick translate finished (${cnt} bubble(s) updated)`,
+    mbMaskCleared: "Cleared manual brush mask.",
+    optMangaFontAuto: "Auto-select system CJK font",
+    mangaOcrHintFmt: (prov, model) => `VLM OCR reuses API settings: ${prov} · ${model} (adjustable in OCR / AI Translate settings)`,
   }
 };
 
@@ -5519,30 +6937,42 @@ function toggleLang() {
 }
 
 function switchWorkflowMode(mode, opts = {}) {
-  const m = (mode === "galgame") ? "galgame" : "novel";
+  const m = (mode === "galgame") ? "galgame" : (mode === "manga" ? "manga" : "novel");
   const hiddenEl = document.getElementById("workflow_mode");
   if (hiddenEl) hiddenEl.value = m;
   const btnN = document.getElementById("btnModeNovel");
   const btnG = document.getElementById("btnModeGalgame");
+  const btnM = document.getElementById("btnModeManga");
   if (btnN) btnN.classList.toggle("active", m === "novel");
   if (btnG) btnG.classList.toggle("active", m === "galgame");
+  if (btnM) btnM.classList.toggle("active", m === "manga");
 
   document.querySelectorAll(".tab-btn[data-wf]").forEach(btn => {
-    const wf = btn.dataset.wf;
-    const show = (wf === "both" || wf === m);
+    const wf = String(btn.dataset.wf || "").trim();
+    const tokens = wf.split(/\s+/);
+    const show = (wf === "all" || wf === "both" || tokens.includes(m));
     btn.style.display = show ? "" : "none";
   });
 
   const batchTabBtn = document.querySelector('.tab-btn[data-tab="tab-batch"]');
   if (batchTabBtn) {
-    batchTabBtn.textContent = t(m === "galgame" ? "tabBatchEngine" : "tabBatch");
+    const key = m === "galgame" ? "tabBatchEngine" : (m === "manga" ? "tabBatchManga" : "tabBatch");
+    batchTabBtn.textContent = t(key);
+  }
+  const imgTabBtn = document.querySelector('.tab-btn[data-tab="tab-images"]');
+  if (imgTabBtn) {
+    imgTabBtn.textContent = t(m === "manga" ? "tabImagesManga" : "tabImages");
+  }
+  if (typeof setWbSubmode === "function") {
+    setWbSubmode(m === "manga" ? "manga" : "crop", { silent: true });
   }
 
   const activeBtn = document.querySelector(".tab-btn.active");
   if (!activeBtn || activeBtn.style.display === "none") {
-    switchTab(m === "galgame" ? "tab-galgame" : "tab-galtransl");
+    switchTab(m === "galgame" ? "tab-galgame" : (m === "manga" ? "tab-manga-detect" : "tab-galtransl"));
   }
   updateGalEngineSummary();
+  updateMangaOcrHint();
   if (!opts.silent) {
     saveGuiSettingsDebounced();
   }
@@ -5589,8 +7019,12 @@ function switchTab(tabId) {
   if (tabId === "tab-capture") {
     checkCdpStatus(false);
   }
+  if (tabId === "tab-manga-detect" || tabId === "tab-manga-export") {
+    refreshMangaCapabilities(false);
+    updateMangaOcrHint();
+  }
   if (tabId === "tab-images") {
-    refreshImageWorkbench();
+    refreshActiveWorkbench();
   }
 }
 
@@ -5761,7 +7195,7 @@ function renderAssets(assets) {
   document.getElementById("wsSubtitle").textContent =
     `${assets.pipeline_dir}  |  gt_input: ${assets.gt_input_count}  |  gt_output: ${assets.gt_output_count}`;
 
-  const imgSelectIds = ["proj_img_pick", "ocr_dir_pick", "rec_img_pick", "ep_img_pick", "wb_img_pick"];
+  const imgSelectIds = ["proj_img_pick", "ocr_dir_pick", "rec_img_pick", "ep_img_pick", "wb_img_pick", "manga_img_pick"];
   imgSelectIds.forEach(sid => {
     const sel = document.getElementById(sid);
     if (!sel) return;
@@ -5787,19 +7221,37 @@ function renderAssets(assets) {
     const wd = String(f.work_dir || extractParentDir(f.path)).replace(/\\/g, "/").replace(/\/+$/, "");
     return Boolean(activeWorkDir && wd === activeWorkDir);
   };
+  const cbzFiles = Array.isArray(assets.cbz_files) ? assets.cbz_files : [];
   const visibleTxts = (assets.txt_files || []).filter(f => f.role !== "source");
   const allDownloads = [
+    ...cbzFiles.map(f => ({ ...f, kind: "CBZ" })),
     ...assets.epub_files.map(f => ({ ...f, kind: "EPUB" })),
     ...visibleTxts.map(f => ({ ...f, kind: "TXT" })),
   ].sort((a, b) => {
     const aAct = isInActive(a) ? 0 : 1;
     const bAct = isInActive(b) ? 0 : 1;
     if (aAct !== bAct) return aAct - bAct;
-    const aKind = a.kind === "EPUB" ? 0 : 1;
-    const bKind = b.kind === "EPUB" ? 0 : 1;
+    const kindOrd = { CBZ: 0, EPUB: 1, TXT: 2 };
+    const aKind = kindOrd[a.kind] ?? 3;
+    const bKind = kindOrd[b.kind] ?? 3;
     if (aKind !== bKind) return aKind - bKind;
     return naturalCompare(a.path, b.path);
   });
+  const mangaDlBox = document.getElementById("mangaDownloadsBox");
+  if (mangaDlBox) {
+    const mangaPackages = allDownloads.filter(f => f.kind === "CBZ" || f.kind === "EPUB");
+    mangaDlBox.innerHTML = mangaPackages.length
+      ? mangaPackages.map(f => `
+          <div class="file-row">
+            <div>
+              <strong>[${f.kind}] ${escHtml(f.name)}</strong>
+              <div class="file-meta">${escHtml(f.path)} · ${formatBytes(f.size)}</div>
+            </div>
+            <a class="btn sm primary" style="text-decoration:none;" href="/api/download?path=${encodeURIComponent(f.path)}">${t("btnDownload")}</a>
+          </div>
+        `).join("")
+      : `<div class="muted">--</div>`;
+  }
   if (!allDownloads.length) {
     box.innerHTML = `<div class="muted">--</div>`;
     return;
@@ -5895,6 +7347,12 @@ function syncPipelineWorkDir(newWorkDir, opts = {}) {
   document.getElementById("aux_file_path").value = `${workDir}/merge_audit.log`;
   const wbWorkEl = document.getElementById("wb_work_dir");
   if (wbWorkEl) wbWorkEl.value = workDir;
+  const mangaWorkEl = document.getElementById("manga_work_dir");
+  if (mangaWorkEl) mangaWorkEl.value = workDir;
+  const mangaGtInEl = document.getElementById("manga_gt_in");
+  if (mangaGtInEl) mangaGtInEl.value = `${gtDir}/${inSub}`;
+  const mangaGtOutEl = document.getElementById("manga_gt_out");
+  if (mangaGtOutEl) mangaGtOutEl.value = `${gtDir}/${outSub}`;
 
   if (!opts.silent) {
     showToast(t("msgSyncedWorkDir", workDir));
@@ -5904,8 +7362,9 @@ function syncPipelineWorkDir(newWorkDir, opts = {}) {
 function syncImagesDir(newImgDir, sourceId) {
   const val = String(newImgDir || "").trim();
   if (!val) return;
-  ["cap_output_dir", "ocr_input_dir", "rec_images_dir", "ep_images_dir", "wb_images_dir"].forEach(id => {
-    if (id !== sourceId) document.getElementById(id).value = val;
+  ["cap_output_dir", "ocr_input_dir", "rec_images_dir", "ep_images_dir", "wb_images_dir", "manga_input_dir"].forEach(id => {
+    const el = document.getElementById(id);
+    if (id !== sourceId && el) el.value = val;
   });
 }
 
@@ -5928,6 +7387,12 @@ function applyProjectToForms(proj, opts = {}) {
   document.getElementById("ep_author").value = proj.author || "Unknown";
   document.getElementById("rec_cover").value = proj.cover || "";
   document.getElementById("ep_cover").value = proj.cover || "";
+  const mTitleEl = document.getElementById("manga_export_title");
+  if (mTitleEl) mTitleEl.value = proj.name || "Manga";
+  const mAuthEl = document.getElementById("manga_export_author");
+  if (mAuthEl) mAuthEl.value = proj.author || "";
+  const mSeriesEl = document.getElementById("manga_export_series");
+  if (mSeriesEl) mSeriesEl.value = proj.series || proj.name || "";
 
   const workPrefix = (proj.work_dir || "work").replace(/[/\\]+$/, "") + "/";
   let matchedTxt = "";
@@ -6078,6 +7543,11 @@ function renderProjects(projects, activeId) {
           <span class="proj-chip ${s.config_exists ? "ok" : ""}">config.yaml: ${s.config_exists ? "✓" : "-"}</span>
           <span class="proj-chip ${s.dict_exists ? "ok" : ""}">${escHtml(t("chipDictPrefix"))}: ${escHtml(dictChipText)}</span>
           <span class="proj-chip ${s.epub_count > 0 ? "ok" : ""}">EPUB: ${s.epub_count || 0}</span>
+          ${(s.manga_detected_pages || s.manga_typeset_pages || s.cbz_count) ? `
+            <span class="proj-chip ${s.manga_bubbles > 0 ? "ok" : ""}">Bubbles: ${s.manga_bubbles || 0}</span>
+            <span class="proj-chip ${s.manga_typeset_pages > 0 ? "ok" : ""}">Typeset: ${s.manga_typeset_pages || 0}</span>
+            <span class="proj-chip ${s.cbz_count > 0 ? "ok" : ""}">CBZ: ${s.cbz_count || 0}</span>
+          ` : ""}
         </div>
       </div>
     `;
@@ -6488,10 +7958,239 @@ async function loadDetectedBrowsers(preferredValue) {
     const data = await apiGet("/api/browser/list");
     detectedBrowsers = Array.isArray(data.browsers) ? data.browsers : [];
     renderBrowserSelect(preferredValue);
+    renderHeadlessEnvInfo(data);
   } catch (err) {
     console.error(err);
   }
 }
+
+let cdpRemoteMetaState = { viewport_w: 0, viewport_h: 0 };
+let cdpAutoPeekTimer = null;
+
+function renderHeadlessEnvInfo(data) {
+  const badgesEl = document.getElementById("headlessEnvBadges");
+  const detailsEl = document.getElementById("headlessGuideDetails");
+  const sshEl = document.getElementById("sshTunnelCmd");
+  const chromeEl = document.getElementById("localChromeCmd");
+  const guiPort = window.location.port || (window.location.protocol === "https:" ? "443" : "7860");
+  const cdpRaw = (document.getElementById("cap_cdp_url")?.value || "http://localhost:9222").trim();
+  let cdpPort = "9222";
+  try {
+    const u = new URL(cdpRaw.includes("://") ? cdpRaw : `http://${cdpRaw}`);
+    cdpPort = u.port || "9222";
+  } catch {}
+  if (sshEl) {
+    sshEl.textContent = `ssh -L ${guiPort}:127.0.0.1:${guiPort} -R ${cdpPort}:127.0.0.1:${cdpPort} user@your-server`;
+  }
+  if (chromeEl) {
+    chromeEl.textContent = `chrome --remote-debugging-port=${cdpPort} --user-data-dir=./bw_profile`;
+  }
+  if (!badgesEl || !data) return;
+  const chips = [];
+  if (data.is_headless_linux) {
+    chips.push(`<span class="proj-chip" style="border-color:var(--warn-border); color:var(--warn-text); background:var(--warn-bg);">Headless Linux</span>`);
+    if (detailsEl) detailsEl.open = true;
+  } else if (data.is_wsl) {
+    chips.push(`<span class="proj-chip">WSL</span>`);
+  }
+  if (data.has_linux_gui) {
+    chips.push(`<span class="proj-chip ok">DISPLAY: OK</span>`);
+  } else if (data.is_headless_linux) {
+    chips.push(`<span class="proj-chip">DISPLAY: None</span>`);
+  }
+  if (data.has_xvfb) {
+    chips.push(`<span class="proj-chip ok">Xvfb: OK</span>`);
+  } else if (data.is_headless_linux) {
+    chips.push(`<span class="proj-chip">Xvfb: N/A</span>`);
+  }
+  badgesEl.innerHTML = chips.join("");
+}
+
+async function copyTextEl(elId) {
+  const el = document.getElementById(elId);
+  if (!el) return;
+  try {
+    await navigator.clipboard.writeText(el.textContent || "");
+    showToast(t("msgCmdCopied"), "ok");
+  } catch {
+    showToast(t("msgCmdCopied"));
+  }
+}
+
+async function refreshCdpPreview(silent = false) {
+  const cdpUrl = (document.getElementById("cap_cdp_url")?.value || "http://localhost:9222").trim();
+  const targetUrl = (document.getElementById("cap_target_url")?.value || "").trim();
+  const imgEl = document.getElementById("cdpLiveImg");
+  const emptyEl = document.getElementById("cdpRemoteEmpty");
+  const metaEl = document.getElementById("cdpRemoteMeta");
+  try {
+    const qs = new URLSearchParams({ cdp_url: cdpUrl, target_url: targetUrl, quality: "75" });
+    const data = await apiGet(`/api/browser/screenshot?${qs.toString()}`);
+    if (imgEl && data.data_b64) {
+      imgEl.src = `data:${data.mime || "image/jpeg"};base64,${data.data_b64}`;
+      imgEl.style.display = "block";
+      if (emptyEl) emptyEl.style.display = "none";
+      cdpRemoteMetaState = { viewport_w: data.viewport_w || 0, viewport_h: data.viewport_h || 0 };
+      if (metaEl) {
+        const dims = data.viewport_w && data.viewport_h ? `${data.viewport_w}×${data.viewport_h}` : "";
+        metaEl.textContent = [dims, data.title || data.url || ""].filter(Boolean).join(" · ");
+      }
+      const navEl = document.getElementById("cdp_nav_url");
+      if (navEl && document.activeElement !== navEl && data.url) {
+        navEl.value = data.url;
+      }
+    }
+  } catch (err) {
+    if (!silent) showToast(err.message, "error");
+  }
+}
+
+function toggleCdpAutoPeek() {
+  const chk = document.getElementById("cdp_auto_peek");
+  if (cdpAutoPeekTimer) {
+    clearInterval(cdpAutoPeekTimer);
+    cdpAutoPeekTimer = null;
+  }
+  if (chk && chk.checked) {
+    refreshCdpPreview(true);
+    cdpAutoPeekTimer = setInterval(() => {
+      if (document.getElementById("tab-capture")?.classList.contains("active")) {
+        refreshCdpPreview(true);
+      }
+    }, 2000);
+  }
+}
+
+async function sendCdpInteractPayload(payload) {
+  const cdpUrl = (document.getElementById("cap_cdp_url")?.value || "http://localhost:9222").trim();
+  const targetUrl = (document.getElementById("cap_target_url")?.value || "").trim();
+  try {
+    await apiPost("/api/browser/interact", { cdp_url: cdpUrl, target_url: targetUrl, ...payload });
+    setTimeout(() => refreshCdpPreview(true), 350);
+  } catch (err) {
+    showToast(err.message, "error");
+  }
+}
+
+function onCdpPreviewClick(evt) {
+  const img = document.getElementById("cdpLiveImg");
+  if (!img || !img.clientWidth || !img.clientHeight) return;
+  const rect = img.getBoundingClientRect();
+  const rx = Math.max(0, Math.min(1, (evt.clientX - rect.left) / rect.width));
+  const ry = Math.max(0, Math.min(1, (evt.clientY - rect.top) / rect.height));
+  const vw = cdpRemoteMetaState.viewport_w || img.naturalWidth || 1600;
+  const vh = cdpRemoteMetaState.viewport_h || img.naturalHeight || 1200;
+  sendCdpInteractPayload({ action: "click", x: Math.round(rx * vw), y: Math.round(ry * vh) });
+}
+
+function cdpRemoteType() {
+  const inp = document.getElementById("cdp_type_text");
+  const txt = inp ? inp.value : "";
+  if (!txt) return;
+  sendCdpInteractPayload({ action: "type", text: txt });
+  if (inp) inp.value = "";
+}
+
+function cdpRemoteKey(keyName) {
+  sendCdpInteractPayload({ action: "key", key: keyName });
+}
+
+function cdpRemoteNavigate() {
+  const url = (document.getElementById("cdp_nav_url")?.value || "").trim();
+  if (!url) return;
+  sendCdpInteractPayload({ action: "navigate", url });
+}
+
+function cdpRemoteAction(act) {
+  sendCdpInteractPayload({ action: act });
+}
+
+function readFileAsBase64(file) {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(String(reader.result || ""));
+    reader.onerror = () => reject(new Error(`Failed to read file: ${file.name}`));
+    reader.readAsDataURL(file);
+  });
+}
+
+async function handleCapUploadFiles(fileList) {
+  const files = Array.from(fileList || []);
+  if (!files.length) return;
+  const outputDir = (document.getElementById("cap_output_dir")?.value || "../output").trim();
+  const overwrite = Boolean(document.getElementById("cap_upload_overwrite")?.checked);
+  const statusEl = document.getElementById("capUploadStatus");
+  let totalSaved = 0;
+  let totalSkipped = 0;
+  let lastDir = outputDir;
+
+  // Send in bounded batches (~12 MB raw per request) to stay well under server payload limits
+  const batches = [];
+  let curBatch = [];
+  let curBytes = 0;
+  for (const f of files) {
+    if (curBatch.length && (curBytes + f.size > 12 * 1024 * 1024 || curBatch.length >= 25)) {
+      batches.push(curBatch);
+      curBatch = [];
+      curBytes = 0;
+    }
+    curBatch.push(f);
+    curBytes += f.size;
+  }
+  if (curBatch.length) batches.push(curBatch);
+
+  let processed = 0;
+  try {
+    for (const batch of batches) {
+      if (statusEl) statusEl.textContent = t("msgUploadProgress", processed, files.length);
+      const payloadFiles = [];
+      for (const f of batch) {
+        const b64 = await readFileAsBase64(f);
+        payloadFiles.push({ name: f.name, data_b64: b64 });
+      }
+      const res = await apiPost("/api/images/upload", {
+        output_dir: outputDir,
+        overwrite,
+        files: payloadFiles,
+      });
+      totalSaved += res.saved_count || 0;
+      totalSkipped += res.skipped_count || 0;
+      if (res.output_dir) lastDir = res.output_dir;
+      processed += batch.length;
+    }
+    const doneMsg = t("msgUploadDone", totalSaved, totalSkipped, lastDir);
+    if (statusEl) statusEl.textContent = doneMsg;
+    showToast(doneMsg, "ok");
+    const inp = document.getElementById("cap_upload_input");
+    if (inp) inp.value = "";
+    await refreshState(false);
+  } catch (err) {
+    if (statusEl) statusEl.textContent = err.message;
+    showToast(err.message, "error");
+  }
+}
+
+(function initCapUploadDropzone() {
+  const dz = document.getElementById("capUploadDropzone");
+  if (!dz) return;
+  ["dragenter", "dragover"].forEach(ev => {
+    dz.addEventListener(ev, e => {
+      e.preventDefault();
+      dz.classList.add("dragover");
+    });
+  });
+  ["dragleave", "drop"].forEach(ev => {
+    dz.addEventListener(ev, e => {
+      e.preventDefault();
+      dz.classList.remove("dragover");
+    });
+  });
+  dz.addEventListener("drop", e => {
+    if (e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files.length) {
+      handleCapUploadFiles(e.dataTransfer.files);
+    }
+  });
+})();
 
 function renderCdpStatus(status) {
   latestCdpStatus = status;
@@ -6629,8 +8328,13 @@ async function launchCaptureBrowser() {
       browser_choice: document.getElementById("cap_browser_choice").value,
       custom_path: document.getElementById("cap_browser_custom_path").value,
       profile_dir: document.getElementById("cap_browser_profile").value,
+      headless_mode: document.getElementById("cap_headless_mode")?.value || "auto",
+      window_size: document.getElementById("cap_window_size")?.value || "1600,1200",
     });
     if (res.status) renderCdpStatus(res.status);
+    if (res.cdp_ready) {
+      setTimeout(() => refreshCdpPreview(true), 400);
+    }
     if (res.already_running) {
       showToast(t("msgBrowserAlreadyRunning", Boolean(res.tab_opened)));
     } else if (res.cdp_ready) {
@@ -6980,9 +8684,10 @@ function runGeminiBatch(mode, extraOpts = {}) {
   const localParams = getLocalLlmParams();
   const isLocal = localParams.provider === "local";
   const transNamesEl = document.getElementById("batch_translate_names");
+  const wfMode = document.getElementById("workflow_mode")?.value || "novel";
   startTask("gemini_batch", {
     mode,
-    content_mode: "novel",
+    content_mode: wfMode === "manga" ? "manga" : "novel",
     ...localParams,
     ...getSharedTokenSavingParams(),
     source_lang: document.getElementById("batch_source_lang").value || "auto",
@@ -7503,6 +9208,27 @@ async function onUnmatchedChipClick(title) {
   showToast(t("msgJumpSearch", title));
 }
 
+async function applyTocSuggestion(lineNo, title, action = "mark") {
+  const inputTxt = (document.getElementById("ep_input_txt")?.value || "").trim();
+  if (!inputTxt) return;
+  try {
+    if (editorDirty) await saveEpubTxt();
+    const res = await apiPost("/api/toc/apply_heading", {
+      input_txt: inputTxt,
+      line_no: lineNo,
+      action,
+      title,
+      level: 2,
+    });
+    showToast(t("msgTocHeadingApplied", res.line_no), "ok");
+    await loadEpubTxt();
+    await inspectToc(true);
+    jumpToLine(res.line_no);
+  } catch (err) {
+    showToast(err.message, "error");
+  }
+}
+
 async function inspectToc(skipSave = false) {
   if (editorDirty && !skipSave) await saveEpubTxt();
   const payload = {
@@ -7521,29 +9247,90 @@ async function inspectToc(skipSave = false) {
       res.toc_titles.length,
       res.matched_count
     );
+
+    const warnBox = document.getElementById("tocWarningsBox");
+    if (warnBox) {
+      const warns = res.warnings || [];
+      if (warns.length) {
+        warnBox.style.display = "block";
+        warnBox.innerHTML = `
+          <div class="cdp-status-box" style="margin-top:0; border-color:var(--warn-border); background:var(--warn-bg);">
+            <div style="font-weight:600; font-size:12px; color:var(--warn-text); margin-bottom:5px;">${escHtml(t("tocWarningsTitle"))}</div>
+            <div style="display:flex; flex-direction:column; gap:4px;">
+              ${warns.map(w => {
+                const msg = currentLang === "en" ? (w.message_en || w.message_zh) : (w.message_zh || w.message_en);
+                return `<div style="font-size:12px; cursor:pointer;" onclick="jumpToLine(${Number(w.line_no) || 1})">⚠️ ${escHtml(msg)}</div>`;
+              }).join("")}
+            </div>
+          </div>
+        `;
+      } else {
+        warnBox.style.display = "none";
+        warnBox.innerHTML = "";
+      }
+    }
+
     const wrap = document.getElementById("unmatchedWrap");
     const chips = document.getElementById("unmatchedChips");
+    const sugBox = document.getElementById("unmatchedSuggestionsBox");
     if (res.unmatched_toc && res.unmatched_toc.length) {
       wrap.style.display = "block";
       chips.innerHTML = res.unmatched_toc.map(
         u => `<button class="chip-btn" onclick="onUnmatchedChipClick(${JSON.stringify(u).replace(/"/g, '&quot;')})">${escHtml(u)}</button>`
       ).join("");
+      const sugs = res.unmatched_suggestions || [];
+      if (sugBox && sugs.length) {
+        sugBox.style.display = "block";
+        sugBox.innerHTML = `
+          <div class="muted" style="margin-bottom:4px;">${escHtml(t("tocSuggestionsTitle"))}</div>
+          <div class="wb-search-results" style="margin-top:0;">
+            ${sugs.map(s => {
+              const titleArg = JSON.stringify(s.toc_title).replace(/"/g, "&quot;");
+              const pct = Math.round((Number(s.score) || 0) * 100);
+              return `
+                <div class="wb-search-hit" onclick="jumpToLine(${Number(s.line_no) || 1})">
+                  <span class="wb-search-hit-text" title="${escHtml(s.line_text)}">
+                    <strong>${escHtml(s.toc_title)}</strong> → L${s.line_no} (${pct}%): ${escHtml(s.line_text)}
+                  </span>
+                  <button class="btn xs ok" type="button" onclick="event.stopPropagation(); applyTocSuggestion(${Number(s.line_no) || 1}, ${titleArg}, 'mark')">${escHtml(t("btnAcceptSuggestion"))}</button>
+                </div>
+              `;
+            }).join("")}
+          </div>
+        `;
+      } else if (sugBox) {
+        sugBox.style.display = "none";
+        sugBox.innerHTML = "";
+      }
     } else {
       wrap.style.display = "none";
       chips.innerHTML = "";
+      if (sugBox) {
+        sugBox.style.display = "none";
+        sugBox.innerHTML = "";
+      }
     }
+
     const tbody = document.getElementById("tocTableBody");
-    tbody.innerHTML = res.chapters.map((ch, idx) => `
-      <tr class="clickable" onclick="jumpToChapter(${ch.line_no}, ${JSON.stringify(ch.title).replace(/"/g, '&quot;')})">
-        <td>${idx + 1}</td>
-        <td>L${ch.line_no}</td>
-        <td>${escHtml(ch.title)}</td>
-        <td><span class="src-tag">${escHtml(t("src_" + (ch.source || "default")))}</span></td>
-        <td>${ch.blocks}</td>
-      </tr>
-    `).join("");
+    tbody.innerHTML = res.chapters.map((ch, idx) => {
+      const lvl = Math.max(1, Number(ch.level) || 1);
+      const padLeft = (lvl - 1) * 14;
+      const prefix = lvl > 1 ? "↳ " : "";
+      const isOversized = Number(ch.blocks) > 1200 || Number(ch.chars) > 60000;
+      const isEmpty = Number(ch.blocks) === 0 && ch.source !== "part_heading" && ch.source !== "frontispiece";
+      const blkWarn = isOversized ? ' style="color:var(--warn-text); font-weight:700;"' : (isEmpty ? ' style="color:var(--err-text); font-weight:700;"' : "");
+      return `
+        <tr class="clickable" onclick="jumpToChapter(${ch.line_no}, ${JSON.stringify(ch.title).replace(/"/g, '&quot;')})">
+          <td>${idx + 1}</td>
+          <td>L${ch.line_no}</td>
+          <td style="padding-left:${10 + padLeft}px;">${prefix}${escHtml(ch.title)}</td>
+          <td><span class="src-tag">${escHtml(t("src_" + (ch.source || "default")))}</span></td>
+          <td${blkWarn}>${ch.blocks}</td>
+        </tr>
+      `;
+    }).join("");
   } catch (err) {
-    alert(err.message);
+    showToast(err.message, "error");
   }
 }
 
@@ -7686,6 +9473,7 @@ const PERSIST_IDS = [
   "cap_cdp_url", "cap_wait",
   "cap_browser_url", "cap_direction", "cap_target_url",
   "cap_browser_choice", "cap_browser_custom_path", "cap_browser_profile",
+  "cap_headless_mode", "cap_window_size",
   "ocr_provider", "ocr_api_base", "ocr_model", "ocr_api_key",
   "ocr_gemini_model", "ocr_gemini_api_base",
   "ocr_thinking", "ocr_split_spread", "ocr_spread_direction",
@@ -7705,6 +9493,11 @@ const PERSIST_IDS = [
   "rec_quote_style", "rec_no_indent", "rec_no_blank", "rec_img_compress",
   "ep_win_size", "ep_chapter_regex", "ep_img_compress", "ep_img_quality", "ep_img_max_dim",
   "ep_short_headings", "ep_drop_toc", "ep_no_auto_toc",
+  "manga_detector", "manga_ocr_engine", "manga_reading_order", "manga_include_classes",
+  "manga_conf_thresh", "manga_mask_dilate", "manga_inpaint_backend", "manga_font_path",
+  "manga_orientation", "manga_max_font_size", "manga_min_font_size", "manga_stroke_width",
+  "manga_auto_contrast", "manga_preserve_color", "manga_export_format", "manga_export_direction",
+  "manga_export_compress", "manga_export_quality", "manga_export_max_dim", "manga_force_cpu",
 ];
 
 function collectGuiSettings() {
@@ -9029,6 +10822,877 @@ async function replaceTxtPlacement(lineNo) {
   }
 }
 
+// ==================== MANGA WORKFLOW & BUBBLE PROOFREADING STUDIO ====================
+let wbSubmode = "crop";
+let mangaCapsCache = null;
+let mbPages = [];
+let mbSelectedIdx = -1;
+let mbSelectedBubbleId = null;
+let mbLayer = "orig";
+let mbTool = "select";
+let mbSplitPos = 0.5;
+let mbImgs = { orig: null, mask: null, clean: null, typeset: null };
+let mbMaskCanvas = null;
+let mbMaskTintCanvas = null;
+let mbMaskDirty = false;
+let mbDrag = null;
+let mbCanvasWired = false;
+
+function setWbSubmode(submode, opts = {}) {
+  wbSubmode = submode === "manga" ? "manga" : "crop";
+  const btnCrop = document.getElementById("wbModeCropBtn");
+  const btnManga = document.getElementById("wbModeMangaBtn");
+  const wsCrop = document.getElementById("wbCropWorkspace");
+  const wsManga = document.getElementById("wbMangaWorkspace");
+  if (btnCrop) btnCrop.classList.toggle("active", wbSubmode === "crop");
+  if (btnManga) btnManga.classList.toggle("active", wbSubmode === "manga");
+  if (wsCrop) wsCrop.style.display = wbSubmode === "crop" ? "" : "none";
+  if (wsManga) wsManga.style.display = wbSubmode === "manga" ? "" : "none";
+  if (!opts.silent) {
+    refreshActiveWorkbench();
+  }
+}
+
+function refreshActiveWorkbench() {
+  if (wbSubmode === "manga") {
+    refreshMangaStudio();
+  } else {
+    refreshImageWorkbench();
+  }
+}
+
+function openMangaStudioTab() {
+  switchTab("tab-images");
+  setWbSubmode("manga", { silent: false });
+}
+
+function updateMangaOcrHint() {
+  const el = document.getElementById("mangaOcrEngineHint");
+  if (!el) return;
+  const prov = document.getElementById("ocr_provider")?.value || "openai";
+  const model = prov === "gemini"
+    ? (document.getElementById("ocr_gemini_model")?.value || "gemini-3.8-flash")
+    : (document.getElementById("ocr_model")?.value || "qwen3.8-27b");
+  el.textContent = t("mangaOcrHintFmt", prov === "gemini" ? "Gemini Vision" : "Local VLM", model);
+}
+
+function populateMangaFontSelect(fonts) {
+  const sel = document.getElementById("manga_font_pick");
+  if (!sel || !Array.isArray(fonts)) return;
+  const prev = sel.value;
+  const opts = [`<option value="">${escHtml(t("optMangaFontAuto"))}</option>`];
+  fonts.forEach(f => {
+    const fp = typeof f === "string" ? f : String(f?.path || "");
+    const name = typeof f === "string" ? (fp.split(/[\\/]/).pop() || fp) : String(f?.name || fp.split(/[\\/]/).pop() || fp);
+    if (fp) opts.push(`<option value="${escHtml(fp)}">${escHtml(name)}</option>`);
+  });
+  sel.innerHTML = opts.join("");
+  if (prev && Array.from(sel.options).some(o => o.value === prev)) {
+    sel.value = prev;
+  }
+}
+
+async function refreshMangaCapabilities(showNotice = false) {
+  const box = document.getElementById("mangaCapsBox");
+  try {
+    const caps = await apiGet("/api/manga/capabilities");
+    mangaCapsCache = caps;
+    if (Array.isArray(caps.fonts)) populateMangaFontSelect(caps.fonts);
+    if (!box) return;
+    const pkgs = caps.packages || {};
+    const dets = caps.detectors || {};
+    const inps = caps.inpaint_backends || {};
+    const items = [
+      { label: "Pillow", ok: Boolean(pkgs.PIL) },
+      { label: caps.cuda_available ? "PyTorch CUDA" : "PyTorch CPU", ok: Boolean(pkgs.torch), warn: Boolean(pkgs.torch) && !caps.cuda_available },
+      { label: "RT-DETR", ok: Boolean(dets.rtdetr), warn: !dets.rtdetr },
+      { label: "CTD ONNX", ok: Boolean(dets.ctd), warn: !dets.ctd },
+      { label: "LaMa Inpaint", ok: Boolean(inps.lama), warn: !inps.lama },
+      { label: "OpenCV", ok: Boolean(pkgs.cv2), warn: !pkgs.cv2 },
+      { label: "manga-ocr", ok: Boolean(pkgs.manga_ocr), warn: !pkgs.manga_ocr },
+      { label: `CJK Fonts: ${(caps.fonts || []).length}`, ok: (caps.fonts || []).length > 0, warn: !(caps.fonts || []).length },
+    ];
+    box.innerHTML = items.map(it => {
+      const cls = it.ok ? "ok" : (it.warn ? "warn" : "");
+      return `<span class="manga-cap-chip ${cls}">${it.ok ? "✓" : "○"} ${escHtml(it.label)}</span>`;
+    }).join("");
+    if (showNotice) showToast("Manga capabilities refreshed.", "ok");
+  } catch (err) {
+    if (box) box.innerHTML = `<span class="manga-cap-chip warn">${escHtml(err.message)}</span>`;
+  }
+}
+
+function collectMangaPipelineParams() {
+  const ocrProv = document.getElementById("ocr_provider")?.value || "openai";
+  return {
+    input_dir: document.getElementById("manga_input_dir")?.value || document.getElementById("wb_images_dir")?.value || "../output",
+    work_dir: document.getElementById("manga_work_dir")?.value || document.getElementById("wb_work_dir")?.value || "work",
+    gt_input_dir: document.getElementById("manga_gt_in")?.value || "translation/input",
+    gt_output_dir: document.getElementById("manga_gt_out")?.value || "translation/output",
+    detector: document.getElementById("manga_detector")?.value || "hybrid",
+    ocr_engine: document.getElementById("manga_ocr_engine")?.value || "vlm_batch",
+    reading_order: document.getElementById("manga_reading_order")?.value || "rtl",
+    include_classes: document.getElementById("manga_include_classes")?.value || "bubble,text_free",
+    conf_thresh: document.getElementById("manga_conf_thresh")?.value || "0.35",
+    mask_dilate: document.getElementById("manga_mask_dilate")?.value || "12",
+    workers: document.getElementById("manga_workers")?.value || "2",
+    limit: document.getElementById("manga_limit")?.value || "0",
+    force: Boolean(document.getElementById("manga_force")?.checked),
+    force_cpu: Boolean(document.getElementById("manga_force_cpu")?.checked),
+    provider: ocrProv,
+    api_base: document.getElementById("ocr_api_base")?.value || "http://127.0.0.1:8080/v1",
+    model: document.getElementById("ocr_model")?.value || "qwen3.8-27b",
+    api_key: document.getElementById("ocr_api_key")?.value || "sk-local",
+    gemini_model: document.getElementById("ocr_gemini_model")?.value || "gemini-3.8-flash",
+    gemini_api_base: document.getElementById("ocr_gemini_api_base")?.value || "",
+    gemini_api_key: document.getElementById("batch_api_key")?.value || "",
+    backend: document.getElementById("manga_inpaint_backend")?.value || "auto",
+    font_path: document.getElementById("manga_font_path")?.value || "",
+    orientation: document.getElementById("manga_orientation")?.value || "auto",
+    max_font_size: document.getElementById("manga_max_font_size")?.value || "42",
+    min_font_size: document.getElementById("manga_min_font_size")?.value || "12",
+    stroke_width: document.getElementById("manga_stroke_width")?.value || "2",
+    auto_contrast: Boolean(document.getElementById("manga_auto_contrast")?.checked ?? true),
+    preserve_text_color: Boolean(document.getElementById("manga_preserve_color")?.checked ?? true),
+  };
+}
+
+function runMangaTask(action) {
+  startTask(action, collectMangaPipelineParams());
+}
+
+function runMangaExport() {
+  startTask("manga_export", {
+    work_dir: document.getElementById("manga_work_dir")?.value || "work",
+    format: document.getElementById("manga_export_format")?.value || "cbz",
+    direction: document.getElementById("manga_export_direction")?.value || "rtl",
+    title: document.getElementById("manga_export_title")?.value || "Manga",
+    author: document.getElementById("manga_export_author")?.value || "",
+    series: document.getElementById("manga_export_series")?.value || "",
+    lang: document.getElementById("manga_export_lang")?.value || "zh-CN",
+    image_compress: Boolean(document.getElementById("manga_export_compress")?.checked),
+    image_quality: document.getElementById("manga_export_quality")?.value || "88",
+    image_max_dim: document.getElementById("manga_export_max_dim")?.value || "0",
+  });
+}
+
+function _mbCurrentPage() {
+  if (mbSelectedIdx < 0 || mbSelectedIdx >= mbPages.length) return null;
+  return mbPages[mbSelectedIdx];
+}
+
+async function refreshMangaStudio() {
+  wireMbCanvasEvents();
+  const imgDir = (document.getElementById("wb_images_dir")?.value || document.getElementById("manga_input_dir")?.value || "../output").trim();
+  const workDir = (document.getElementById("wb_work_dir")?.value || document.getElementById("manga_work_dir")?.value || "work").trim();
+  const prevPageName = _mbCurrentPage()?.page || "";
+  try {
+    const data = await apiGet(
+      `/api/manga/pages?images_dir=${encodeURIComponent(imgDir)}&work_dir=${encodeURIComponent(workDir)}`
+    );
+    mbPages = Array.isArray(data.pages) ? data.pages : [];
+    if (Array.isArray(data.fonts) && data.fonts.length) populateMangaFontSelect(data.fonts);
+    const statsEl = document.getElementById("mbPagesStats");
+    if (statsEl) statsEl.textContent = `${mbPages.length}p · ${data.translated_bubbles || 0}/${data.total_bubbles || 0}`;
+    if (!mbPages.length) {
+      mbSelectedIdx = -1;
+      mbSelectedBubbleId = null;
+      renderMbPageList();
+      renderMbBubbleList();
+      drawMbCanvas();
+      return;
+    }
+    const foundIdx = prevPageName ? mbPages.findIndex(p => p.page === prevPageName) : 0;
+    selectMbPage(foundIdx >= 0 ? foundIdx : 0);
+  } catch (err) {
+    showToast(err.message, "error");
+  }
+}
+
+function renderMbPageList() {
+  const listEl = document.getElementById("mbPageList");
+  const navEl = document.getElementById("mbPageNavIdx");
+  if (navEl) navEl.textContent = mbPages.length ? `${mbSelectedIdx + 1} / ${mbPages.length}` : "0 / 0";
+  if (!listEl) return;
+  if (!mbPages.length) {
+    listEl.innerHTML = `<div class="muted" style="font-size:12px;">${escHtml(t("mbNoPages"))}</div>`;
+    return;
+  }
+  listEl.innerHTML = mbPages.map((pg, idx) => {
+    const thumbPath = pg.typeset_path || pg.clean_path || pg.source_path;
+    const thumbVer = pg.typeset_mtime || pg.clean_mtime || pg.source_mtime || 0;
+    const thumbUrl = thumbPath ? `/api/image/thumb?path=${encodeURIComponent(thumbPath)}&w=140&v=${thumbVer}` : "";
+    const bCount = (pg.bubbles || []).length;
+    const trCount = (pg.bubbles || []).filter(b => String(b.translated_text || "").trim()).length;
+    return `
+      <div class="mb-page-item ${idx === mbSelectedIdx ? "active" : ""}" onclick="selectMbPage(${idx})">
+        ${thumbUrl ? `<img src="${thumbUrl}" loading="lazy" alt=""/>` : `<div style="width:44px;height:62px;background:var(--stage-bg);border-radius:4px;"></div>`}
+        <div class="mb-page-meta">
+          <div class="mb-page-name" title="${escHtml(pg.page)}">${escHtml(pg.page)}</div>
+          <div class="mb-page-badges">
+            <span class="mb-badge ${bCount ? "ok" : ""}">B:${bCount}</span>
+            ${trCount ? `<span class="mb-badge ok">T:${trCount}</span>` : ""}
+            ${pg.clean_path ? `<span class="mb-badge ok">C</span>` : ""}
+            ${pg.typeset_path ? `<span class="mb-badge ok">R</span>` : ""}
+          </div>
+        </div>
+      </div>
+    `;
+  }).join("");
+}
+
+function stepMbPage(delta) {
+  if (!mbPages.length) return;
+  const next = Math.max(0, Math.min(mbPages.length - 1, mbSelectedIdx + delta));
+  if (next !== mbSelectedIdx) selectMbPage(next);
+}
+
+function _loadImageAsync(url) {
+  return new Promise((resolve) => {
+    if (!url) { resolve(null); return; }
+    const im = new Image();
+    im.onload = () => resolve(im);
+    im.onerror = () => resolve(null);
+    im.src = url;
+  });
+}
+
+async function selectMbPage(idx) {
+  if (idx < 0 || idx >= mbPages.length) return;
+  mbSelectedIdx = idx;
+  const pg = mbPages[idx];
+  const bubbles = Array.isArray(pg.bubbles) ? pg.bubbles : [];
+  mbSelectedBubbleId = bubbles.length ? bubbles[0].id : null;
+  mbMaskDirty = false;
+  renderMbPageList();
+  renderMbBubbleList();
+
+  const mkUrl = (path, ver) => path ? `/api/image?path=${encodeURIComponent(path)}&v=${ver || Date.now()}` : "";
+  const [origIm, maskIm, cleanIm, tsIm] = await Promise.all([
+    _loadImageAsync(mkUrl(pg.source_path, pg.source_mtime)),
+    _loadImageAsync(mkUrl(pg.mask_path, pg.mask_mtime)),
+    _loadImageAsync(mkUrl(pg.clean_path, pg.clean_mtime)),
+    _loadImageAsync(mkUrl(pg.typeset_path, pg.typeset_mtime)),
+  ]);
+  if (_mbCurrentPage()?.page !== pg.page) return;
+  mbImgs = { orig: origIm, mask: maskIm, clean: cleanIm, typeset: tsIm };
+
+  const baseIm = origIm || cleanIm || tsIm;
+  const natW = baseIm ? baseIm.naturalWidth : (pg.width || 800);
+  const natH = baseIm ? baseIm.naturalHeight : (pg.height || 1200);
+  pg.width = natW;
+  pg.height = natH;
+
+  // Initialize offscreen editable mask canvas (alpha channel = mask coverage)
+  mbMaskCanvas = document.createElement("canvas");
+  mbMaskCanvas.width = natW;
+  mbMaskCanvas.height = natH;
+  const mctx = mbMaskCanvas.getContext("2d");
+  mctx.clearRect(0, 0, natW, natH);
+  if (maskIm) {
+    const tmp = document.createElement("canvas");
+    tmp.width = natW;
+    tmp.height = natH;
+    const tctx = tmp.getContext("2d");
+    tctx.drawImage(maskIm, 0, 0, natW, natH);
+    const idata = tctx.getImageData(0, 0, natW, natH);
+    const d = idata.data;
+    for (let i = 0; i < d.length; i += 4) {
+      const lum = (d[i] + d[i + 1] + d[i + 2]) / 3;
+      if (lum > 90) {
+        d[i] = 255; d[i + 1] = 255; d[i + 2] = 255; d[i + 3] = 255;
+      } else {
+        d[i + 3] = 0;
+      }
+    }
+    mctx.putImageData(idata, 0, 0);
+  }
+  const metaEl = document.getElementById("mbStageMeta");
+  if (metaEl) {
+    metaEl.textContent = `${pg.page} (${natW}×${natH}) · ${(pg.bubbles || []).length} bubbles${pg.inpaint_backend ? ` · ${pg.inpaint_backend}` : ""}`;
+  }
+  drawMbCanvas();
+}
+
+function setMbLayer(layer) {
+  mbLayer = layer;
+  ["orig", "mask", "clean", "typeset", "split"].forEach(k => {
+    const id = "mbLayer" + k.charAt(0).toUpperCase() + k.slice(1);
+    const el = document.getElementById(id);
+    if (el) el.classList.toggle("primary", k === layer);
+  });
+  const splitBar = document.getElementById("mbSplitBar");
+  if (splitBar) splitBar.style.display = layer === "split" ? "flex" : "none";
+  drawMbCanvas();
+}
+
+function setMbTool(tool) {
+  mbTool = tool;
+  ["select", "brush", "eraser"].forEach(k => {
+    const id = "mbTool" + k.charAt(0).toUpperCase() + k.slice(1);
+    const el = document.getElementById(id);
+    if (el) el.classList.toggle("primary", k === tool);
+  });
+  drawMbCanvas();
+}
+
+function clearMbMaskPaint() {
+  if (!mbMaskCanvas) return;
+  const mctx = mbMaskCanvas.getContext("2d");
+  mctx.clearRect(0, 0, mbMaskCanvas.width, mbMaskCanvas.height);
+  mbMaskDirty = true;
+  drawMbCanvas();
+  showToast(t("mbMaskCleared"));
+}
+
+function _exportMbMaskDataUrl() {
+  if (!mbMaskCanvas) return "";
+  const out = document.createElement("canvas");
+  out.width = mbMaskCanvas.width;
+  out.height = mbMaskCanvas.height;
+  const ctx = out.getContext("2d");
+  ctx.fillStyle = "#000000";
+  ctx.fillRect(0, 0, out.width, out.height);
+  ctx.drawImage(mbMaskCanvas, 0, 0);
+  return out.toDataURL("image/png");
+}
+
+function _mbHandleCoords(box) {
+  const [x1, y1, x2, y2] = box;
+  const mx = (x1 + x2) / 2;
+  const my = (y1 + y2) / 2;
+  return [
+    { k: "nw", x: x1, y: y1 }, { k: "n", x: mx, y: y1 }, { k: "ne", x: x2, y: y1 },
+    { k: "e", x: x2, y: my }, { k: "se", x: x2, y: y2 }, { k: "s", x: mx, y: y2 },
+    { k: "sw", x: x1, y: y2 }, { k: "w", x: x1, y: my },
+  ];
+}
+
+function drawMbCanvas() {
+  const canvas = document.getElementById("mbStageCanvas");
+  if (!canvas) return;
+  const ctx = canvas.getContext("2d");
+  const pg = _mbCurrentPage();
+  const baseIm = mbImgs.orig || mbImgs.clean || mbImgs.typeset;
+  if (!pg || !baseIm) {
+    canvas.width = 480;
+    canvas.height = 300;
+    ctx.fillStyle = "#0b1120";
+    ctx.fillRect(0, 0, canvas.width, canvas.height);
+    return;
+  }
+
+  const W = baseIm.naturalWidth;
+  const H = baseIm.naturalHeight;
+  if (canvas.width !== W || canvas.height !== H) {
+    canvas.width = W;
+    canvas.height = H;
+  }
+  ctx.clearRect(0, 0, W, H);
+
+  if (mbLayer === "split") {
+    const rightIm = mbImgs.typeset || mbImgs.clean || baseIm;
+    const sx = Math.round(W * mbSplitPos);
+    ctx.drawImage(baseIm, 0, 0, W, H);
+    ctx.save();
+    ctx.beginPath();
+    ctx.rect(sx, 0, W - sx, H);
+    ctx.clip();
+    ctx.drawImage(rightIm, 0, 0, W, H);
+    ctx.restore();
+    ctx.strokeStyle = "#38bdf8";
+    ctx.lineWidth = Math.max(3, Math.round(W / 320));
+    ctx.beginPath();
+    ctx.moveTo(sx, 0);
+    ctx.lineTo(sx, H);
+    ctx.stroke();
+    ctx.fillStyle = "#38bdf8";
+    ctx.beginPath();
+    ctx.arc(sx, H / 2, Math.max(12, Math.round(W / 70)), 0, Math.PI * 2);
+    ctx.fill();
+  } else if (mbLayer === "clean") {
+    ctx.drawImage(mbImgs.clean || baseIm, 0, 0, W, H);
+  } else if (mbLayer === "typeset") {
+    ctx.drawImage(mbImgs.typeset || mbImgs.clean || baseIm, 0, 0, W, H);
+  } else {
+    ctx.drawImage(baseIm, 0, 0, W, H);
+  }
+
+  // Draw red translucent mask overlay when in mask layer or brush/eraser tools
+  const showMask = (mbLayer === "mask" || mbTool === "brush" || mbTool === "eraser") && mbMaskCanvas;
+  if (showMask) {
+    if (!mbMaskTintCanvas) mbMaskTintCanvas = document.createElement("canvas");
+    if (mbMaskTintCanvas.width !== W || mbMaskTintCanvas.height !== H) {
+      mbMaskTintCanvas.width = W;
+      mbMaskTintCanvas.height = H;
+    }
+    const tctx = mbMaskTintCanvas.getContext("2d");
+    tctx.clearRect(0, 0, W, H);
+    tctx.drawImage(mbMaskCanvas, 0, 0);
+    tctx.globalCompositeOperation = "source-in";
+    tctx.fillStyle = "rgba(244, 63, 94, 0.52)";
+    tctx.fillRect(0, 0, W, H);
+    tctx.globalCompositeOperation = "source-over";
+    ctx.drawImage(mbMaskTintCanvas, 0, 0);
+  }
+
+  // Draw numbered bubble boxes
+  const showBoxes = (mbLayer !== "split") && (mbTool === "select" || mbLayer === "orig" || mbLayer === "mask");
+  if (showBoxes && Array.isArray(pg.bubbles)) {
+    const lw = Math.max(2, Math.round(W / 420));
+    const badgeFont = Math.max(14, Math.round(W / 55));
+    const hRad = Math.max(6, Math.round(W / 160));
+    pg.bubbles.forEach(b => {
+      if (!Array.isArray(b.box) || b.box.length !== 4) return;
+      const [x1, y1, x2, y2] = b.box;
+      const isSel = b.id === mbSelectedBubbleId;
+      const hasTrans = Boolean(String(b.translated_text || "").trim());
+      const stroke = isSel ? "#38bdf8" : (b.locked ? "#a855f7" : (hasTrans ? "#22c55e" : "#f59e0b"));
+      ctx.strokeStyle = stroke;
+      ctx.lineWidth = isSel ? lw * 1.7 : lw;
+      ctx.strokeRect(x1, y1, x2 - x1, y2 - y1);
+      if (isSel) {
+        ctx.fillStyle = "rgba(56, 189, 248, 0.14)";
+        ctx.fillRect(x1, y1, x2 - x1, y2 - y1);
+      }
+      // Number badge
+      const label = `#${b.id}${b.locked ? "🔒" : ""}`;
+      ctx.font = `700 ${badgeFont}px sans-serif`;
+      const tw = ctx.measureText(label).width + 10;
+      const th = badgeFont + 6;
+      const bx = x1;
+      const by = Math.max(0, y1 - th);
+      ctx.fillStyle = stroke;
+      ctx.fillRect(bx, by, tw, th);
+      ctx.fillStyle = "#0b1120";
+      ctx.fillText(label, bx + 5, by + badgeFont);
+
+      if (isSel && mbTool === "select") {
+        _mbHandleCoords(b.box).forEach(h => {
+          ctx.fillStyle = "#f8fafc";
+          ctx.strokeStyle = "#0284c7";
+          ctx.lineWidth = Math.max(1.5, lw * 0.7);
+          ctx.fillRect(h.x - hRad, h.y - hRad, hRad * 2, hRad * 2);
+          ctx.strokeRect(h.x - hRad, h.y - hRad, hRad * 2, hRad * 2);
+        });
+      }
+    });
+  }
+
+  // Drawing-in-progress new box
+  if (mbDrag && mbDrag.kind === "new") {
+    const x1 = Math.min(mbDrag.sx, mbDrag.cx);
+    const y1 = Math.min(mbDrag.sy, mbDrag.cy);
+    const w = Math.abs(mbDrag.cx - mbDrag.sx);
+    const h = Math.abs(mbDrag.cy - mbDrag.sy);
+    ctx.save();
+    ctx.setLineDash([8, 6]);
+    ctx.strokeStyle = "#38bdf8";
+    ctx.lineWidth = Math.max(2, Math.round(W / 350));
+    ctx.strokeRect(x1, y1, w, h);
+    ctx.restore();
+  }
+}
+
+function _mbEventToImgCoords(ev) {
+  const canvas = document.getElementById("mbStageCanvas");
+  const rect = canvas.getBoundingClientRect();
+  const scaleX = canvas.width / Math.max(1, rect.width);
+  const scaleY = canvas.height / Math.max(1, rect.height);
+  return {
+    x: Math.max(0, Math.min(canvas.width, (ev.clientX - rect.left) * scaleX)),
+    y: Math.max(0, Math.min(canvas.height, (ev.clientY - rect.top) * scaleY)),
+  };
+}
+
+function _mbPaintStroke(x0, y0, x1, y1) {
+  if (!mbMaskCanvas) return;
+  const ctx = mbMaskCanvas.getContext("2d");
+  const brushPx = Number(document.getElementById("mbBrushSize")?.value || 22);
+  const scaleFactor = Math.max(1, mbMaskCanvas.width / 900);
+  const r = Math.max(4, brushPx * scaleFactor);
+  ctx.save();
+  ctx.lineCap = "round";
+  ctx.lineJoin = "round";
+  ctx.lineWidth = r;
+  if (mbTool === "eraser") {
+    ctx.globalCompositeOperation = "destination-out";
+    ctx.strokeStyle = "rgba(0,0,0,1)";
+  } else {
+    ctx.globalCompositeOperation = "source-over";
+    ctx.strokeStyle = "#ffffff";
+  }
+  ctx.beginPath();
+  ctx.moveTo(x0, y0);
+  ctx.lineTo(x1, y1);
+  ctx.stroke();
+  ctx.restore();
+  mbMaskDirty = true;
+}
+
+function wireMbCanvasEvents() {
+  if (mbCanvasWired) return;
+  const canvas = document.getElementById("mbStageCanvas");
+  if (!canvas) return;
+  mbCanvasWired = true;
+
+  canvas.addEventListener("pointerdown", (ev) => {
+    const pg = _mbCurrentPage();
+    if (!pg) return;
+    canvas.setPointerCapture(ev.pointerId);
+    const pt = _mbEventToImgCoords(ev);
+
+    if (mbLayer === "split") {
+      mbDrag = { kind: "split" };
+      mbSplitPos = Math.max(0, Math.min(1, pt.x / Math.max(1, canvas.width)));
+      const sl = document.getElementById("mbSplitSlider");
+      if (sl) sl.value = String(Math.round(mbSplitPos * 100));
+      drawMbCanvas();
+      return;
+    }
+
+    if (mbTool === "brush" || mbTool === "eraser") {
+      mbDrag = { kind: "paint", lx: pt.x, ly: pt.y };
+      _mbPaintStroke(pt.x, pt.y, pt.x + 0.1, pt.y + 0.1);
+      drawMbCanvas();
+      return;
+    }
+
+    const bubbles = Array.isArray(pg.bubbles) ? pg.bubbles : (pg.bubbles = []);
+    const hitTol = Math.max(12, Math.round(canvas.width / 80));
+    const selB = bubbles.find(b => b.id === mbSelectedBubbleId);
+    if (selB && Array.isArray(selB.box)) {
+      const hitH = _mbHandleCoords(selB.box).find(h => Math.abs(pt.x - h.x) <= hitTol && Math.abs(pt.y - h.y) <= hitTol);
+      if (hitH) {
+        mbDrag = { kind: "resize", bubble: selB, handle: hitH.k, origBox: [...selB.box], sx: pt.x, sy: pt.y };
+        return;
+      }
+    }
+
+    // Check inside any bubble (reverse order so top-most wins)
+    for (let i = bubbles.length - 1; i >= 0; i--) {
+      const b = bubbles[i];
+      const [x1, y1, x2, y2] = b.box;
+      if (pt.x >= x1 && pt.x <= x2 && pt.y >= y1 && pt.y <= y2) {
+        mbSelectedBubbleId = b.id;
+        mbDrag = { kind: "move", bubble: b, origBox: [...b.box], sx: pt.x, sy: pt.y };
+        renderMbBubbleList();
+        drawMbCanvas();
+        return;
+      }
+    }
+
+    // Drag on empty canvas to create a new bubble box
+    mbDrag = { kind: "new", sx: pt.x, sy: pt.y, cx: pt.x, cy: pt.y };
+  });
+
+  canvas.addEventListener("pointermove", (ev) => {
+    if (!mbDrag) return;
+    const pt = _mbEventToImgCoords(ev);
+    if (mbDrag.kind === "split") {
+      mbSplitPos = Math.max(0, Math.min(1, pt.x / Math.max(1, canvas.width)));
+      const sl = document.getElementById("mbSplitSlider");
+      if (sl) sl.value = String(Math.round(mbSplitPos * 100));
+      drawMbCanvas();
+      return;
+    }
+    if (mbDrag.kind === "paint") {
+      _mbPaintStroke(mbDrag.lx, mbDrag.ly, pt.x, pt.y);
+      mbDrag.lx = pt.x;
+      mbDrag.ly = pt.y;
+      drawMbCanvas();
+      return;
+    }
+    if (mbDrag.kind === "move") {
+      const dx = pt.x - mbDrag.sx;
+      const dy = pt.y - mbDrag.sy;
+      const [ox1, oy1, ox2, oy2] = mbDrag.origBox;
+      const bw = ox2 - ox1;
+      const bh = oy2 - oy1;
+      const nx1 = Math.max(0, Math.min(canvas.width - bw, Math.round(ox1 + dx)));
+      const ny1 = Math.max(0, Math.min(canvas.height - bh, Math.round(oy1 + dy)));
+      mbDrag.bubble.box = [nx1, ny1, nx1 + bw, ny1 + bh];
+      drawMbCanvas();
+      return;
+    }
+    if (mbDrag.kind === "resize") {
+      let [x1, y1, x2, y2] = mbDrag.origBox;
+      const h = mbDrag.handle;
+      if (h.includes("w")) x1 = Math.round(pt.x);
+      if (h.includes("e")) x2 = Math.round(pt.x);
+      if (h.includes("n")) y1 = Math.round(pt.y);
+      if (h.includes("s")) y2 = Math.round(pt.y);
+      if (x2 < x1) { const tmp = x1; x1 = x2; x2 = tmp; }
+      if (y2 < y1) { const tmp = y1; y1 = y2; y2 = tmp; }
+      mbDrag.bubble.box = [
+        Math.max(0, x1),
+        Math.max(0, y1),
+        Math.min(canvas.width, Math.max(x1 + 12, x2)),
+        Math.min(canvas.height, Math.max(y1 + 12, y2)),
+      ];
+      drawMbCanvas();
+      return;
+    }
+    if (mbDrag.kind === "new") {
+      mbDrag.cx = pt.x;
+      mbDrag.cy = pt.y;
+      drawMbCanvas();
+    }
+  });
+
+  canvas.addEventListener("pointerup", () => {
+    if (!mbDrag) return;
+    const pg = _mbCurrentPage();
+    if (mbDrag.kind === "new" && pg) {
+      const x1 = Math.round(Math.min(mbDrag.sx, mbDrag.cx));
+      const y1 = Math.round(Math.min(mbDrag.sy, mbDrag.cy));
+      const x2 = Math.round(Math.max(mbDrag.sx, mbDrag.cx));
+      const y2 = Math.round(Math.max(mbDrag.sy, mbDrag.cy));
+      if (x2 - x1 >= 16 && y2 - y1 >= 16) {
+        const bubbles = Array.isArray(pg.bubbles) ? pg.bubbles : (pg.bubbles = []);
+        const nextId = bubbles.reduce((m, b) => Math.max(m, Number(b.id) || 0), 0) + 1;
+        bubbles.push({
+          id: nextId,
+          box: [x1, y1, x2, y2],
+          class_name: "bubble",
+          score: 1.0,
+          text: "",
+          translated_text: "",
+          orientation: "auto",
+          font_size_override: 0,
+          locked: false,
+        });
+        mbSelectedBubbleId = nextId;
+        renderMbBubbleList();
+      }
+    }
+    mbDrag = null;
+    drawMbCanvas();
+  });
+}
+
+function selectMbBubble(id) {
+  mbSelectedBubbleId = id;
+  renderMbBubbleList();
+  drawMbCanvas();
+}
+
+function updateMbBubbleField(id, field, value) {
+  const pg = _mbCurrentPage();
+  if (!pg || !Array.isArray(pg.bubbles)) return;
+  const b = pg.bubbles.find(x => x.id === id);
+  if (!b) return;
+  b[field] = value;
+  if (field === "locked" || field === "translated_text") {
+    drawMbCanvas();
+  }
+}
+
+function deleteMbBubble(id) {
+  const pg = _mbCurrentPage();
+  if (!pg || !Array.isArray(pg.bubbles)) return;
+  pg.bubbles = pg.bubbles.filter(b => b.id !== id);
+  pg.bubbles.forEach((b, i) => { b.id = i + 1; });
+  mbSelectedBubbleId = pg.bubbles.length ? pg.bubbles[0].id : null;
+  renderMbBubbleList();
+  drawMbCanvas();
+}
+
+function renderMbBubbleList() {
+  const box = document.getElementById("mbBubbleList");
+  if (!box) return;
+  const pg = _mbCurrentPage();
+  const bubbles = (pg && Array.isArray(pg.bubbles)) ? pg.bubbles : [];
+  if (!bubbles.length) {
+    box.innerHTML = `<div class="muted" style="font-size:12px;">${escHtml(t("mbNoBubbles"))}</div>`;
+    return;
+  }
+  box.innerHTML = bubbles.map(b => {
+    const isSel = b.id === mbSelectedBubbleId;
+    const orient = b.orientation || "auto";
+    return `
+      <div class="mb-bubble-card ${isSel ? "active" : ""}" onclick="selectMbBubble(${b.id})">
+        <div class="mb-bubble-head">
+          <div style="display:flex; align-items:center; gap:6px;">
+            <span class="src-tag">#${b.id}</span>
+            <span class="muted" style="font-size:11px;">${escHtml(b.class_name || "bubble")}</span>
+          </div>
+          <div style="display:flex; align-items:center; gap:6px;" onclick="event.stopPropagation();">
+            <label style="font-size:11px; display:inline-flex; align-items:center; gap:3px; cursor:pointer;">
+              <input type="checkbox" ${b.locked ? "checked" : ""} onchange="updateMbBubbleField(${b.id},'locked',this.checked)"/>
+              ${escHtml(t("mbLblLocked"))}
+            </label>
+            <button class="btn xs" type="button" onclick="quickOcrMbPage(${b.id})">${escHtml(t("mbBtnOcrOne"))}</button>
+            <button class="btn xs primary" type="button" onclick="quickTranslateMbPage(${b.id})">${escHtml(t("mbBtnTransOne"))}</button>
+            <button class="btn xs danger" type="button" onclick="deleteMbBubble(${b.id})">${escHtml(t("mbBtnDel"))}</button>
+          </div>
+        </div>
+        <div style="display:grid; grid-template-columns:1fr 78px; gap:6px; margin-bottom:6px;" onclick="event.stopPropagation();">
+          <select style="padding:3px 6px; font-size:11.5px;" onchange="updateMbBubbleField(${b.id},'orientation',this.value)">
+            <option value="auto" ${orient === "auto" ? "selected" : ""}>auto</option>
+            <option value="vertical" ${orient === "vertical" ? "selected" : ""}>vertical</option>
+            <option value="horizontal" ${orient === "horizontal" ? "selected" : ""}>horizontal</option>
+          </select>
+          <input type="number" min="0" max="120" value="${Number(b.font_size_override || 0)}" title="Font Size Override (0=Auto)" style="padding:3px 6px; font-size:11.5px;" onchange="updateMbBubbleField(${b.id},'font_size_override',Number(this.value)||0)"/>
+        </div>
+        <div onclick="event.stopPropagation();">
+          <div class="muted" style="font-size:10.5px; margin-bottom:2px;">${escHtml(t("mbLblOcr"))}</div>
+          <textarea oninput="updateMbBubbleField(${b.id},'text',this.value)">${escHtml(b.text ?? b.ocr_text ?? "")}</textarea>
+          <div class="muted" style="font-size:10.5px; margin:4px 0 2px;">${escHtml(t("mbLblTrans"))}</div>
+          <textarea oninput="updateMbBubbleField(${b.id},'translated_text',this.value)">${escHtml(b.translated_text || "")}</textarea>
+        </div>
+      </div>
+    `;
+  }).join("");
+}
+
+async function saveMbPage(includeMask = false, silent = false) {
+  const pg = _mbCurrentPage();
+  if (!pg) return null;
+  const workDir = (document.getElementById("wb_work_dir")?.value || document.getElementById("manga_work_dir")?.value || "work").trim();
+  const payload = {
+    work_dir: workDir,
+    page: pg.page,
+    width: pg.width || 0,
+    height: pg.height || 0,
+    bubbles: pg.bubbles || [],
+    gt_input_dir: document.getElementById("manga_gt_in")?.value || "",
+    sync_galtransl: false,
+  };
+  if (includeMask || mbMaskDirty) {
+    payload.mask_data_url = _exportMbMaskDataUrl();
+  }
+  const res = await apiPost("/api/manga/update_page", payload);
+  pg.bubbles = res.bubbles || pg.bubbles;
+  if (res.mask_path) {
+    pg.mask_path = res.mask_path;
+    pg.mask_mtime = res.mask_mtime || Date.now();
+  }
+  mbMaskDirty = false;
+  if (!silent) showToast(t("mbSavedOk"), "ok");
+  return res;
+}
+
+async function inpaintMbPage() {
+  const pg = _mbCurrentPage();
+  if (!pg) return;
+  try {
+    await saveMbPage(true, true);
+    const params = collectMangaPipelineParams();
+    const res = await apiPost("/api/manga/inpaint_page", {
+      images_dir: params.input_dir,
+      work_dir: params.work_dir,
+      page: pg.page,
+      backend: params.backend,
+      mask_dilate: Number(params.mask_dilate || 12),
+      force_cpu: params.force_cpu,
+      also_render: true,
+      font_path: params.font_path,
+      orientation: params.orientation,
+      max_font_size: Number(params.max_font_size || 42),
+      min_font_size: Number(params.min_font_size || 12),
+      stroke_width: Number(params.stroke_width || 2),
+      auto_contrast: params.auto_contrast,
+      preserve_text_color: params.preserve_text_color,
+    });
+    if (res.clean_path) { pg.clean_path = res.clean_path; pg.clean_mtime = res.clean_mtime; }
+    if (res.typeset_path) { pg.typeset_path = res.typeset_path; pg.typeset_mtime = res.typeset_mtime; }
+    pg.inpaint_backend = res.backend || pg.inpaint_backend;
+    showToast(t("mbInpaintedOk", res.backend), "ok");
+    await selectMbPage(mbSelectedIdx);
+    if (mbLayer === "orig" || mbLayer === "mask") setMbLayer("clean");
+  } catch (err) {
+    showToast(err.message, "error");
+  }
+}
+
+async function renderMbPage() {
+  const pg = _mbCurrentPage();
+  if (!pg) return;
+  try {
+    await saveMbPage(false, true);
+    const params = collectMangaPipelineParams();
+    const res = await apiPost("/api/manga/render_page", {
+      images_dir: params.input_dir,
+      work_dir: params.work_dir,
+      page: pg.page,
+      font_path: params.font_path,
+      orientation: params.orientation,
+      max_font_size: Number(params.max_font_size || 42),
+      min_font_size: Number(params.min_font_size || 12),
+      stroke_width: Number(params.stroke_width || 2),
+      auto_contrast: params.auto_contrast,
+      preserve_text_color: params.preserve_text_color,
+    });
+    if (res.typeset_path) { pg.typeset_path = res.typeset_path; pg.typeset_mtime = res.typeset_mtime; }
+    showToast(t("mbRenderedOk", res.rendered_bubbles || 0), "ok");
+    await selectMbPage(mbSelectedIdx);
+    if (mbLayer === "orig" || mbLayer === "mask") setMbLayer("typeset");
+  } catch (err) {
+    showToast(err.message, "error");
+  }
+}
+
+async function quickOcrMbPage(singleBubbleId = null) {
+  const pg = _mbCurrentPage();
+  if (!pg) return;
+  try {
+    await saveMbPage(false, true);
+    const params = collectMangaPipelineParams();
+    const res = await apiPost("/api/manga/quick_ocr", {
+      images_dir: params.input_dir,
+      work_dir: params.work_dir,
+      page: pg.page,
+      bubble_id: singleBubbleId ? Number(singleBubbleId) : 0,
+      ocr_engine: params.ocr_engine === "none" ? "vlm_batch" : params.ocr_engine,
+      provider: params.provider,
+      api_base: params.api_base,
+      model: params.model,
+      api_key: params.api_key,
+      gemini_model: params.gemini_model,
+      gemini_api_base: params.gemini_api_base,
+      gemini_api_key: params.gemini_api_key,
+      force_cpu: params.force_cpu,
+    });
+    pg.bubbles = res.bubbles || pg.bubbles;
+    renderMbBubbleList();
+    drawMbCanvas();
+    showToast(t("mbOcrDone", res.updated || 0), "ok");
+  } catch (err) {
+    showToast(err.message, "error");
+  }
+}
+
+async function quickTranslateMbPage(singleBubbleId = null) {
+  const pg = _mbCurrentPage();
+  if (!pg) return;
+  try {
+    await saveMbPage(false, true);
+    const localParams = getLocalLlmParams();
+    const workDir = (document.getElementById("wb_work_dir")?.value || document.getElementById("manga_work_dir")?.value || "work").trim();
+    const res = await apiPost("/api/manga/quick_translate", {
+      work_dir: workDir,
+      page: pg.page,
+      bubble_id: singleBubbleId ? Number(singleBubbleId) : 0,
+      provider: localParams.provider === "local" ? "local" : "gemini",
+      api_base: localParams.local_api_base,
+      model: localParams.local_model,
+      api_key: localParams.local_api_key,
+      gemini_model: document.getElementById("batch_model")?.value || "gemini-4-helium",
+      gemini_api_key: document.getElementById("batch_api_key")?.value || "",
+      source_lang: document.getElementById("batch_source_lang")?.value || "auto",
+      target_lang: document.getElementById("batch_target_lang")?.value || "zh-CN",
+      dict_file: document.getElementById("batch_dict")?.value || "",
+    });
+    pg.bubbles = res.bubbles || pg.bubbles;
+    renderMbBubbleList();
+    drawMbCanvas();
+    showToast(t("mbTransDone", res.updated || 0), "ok");
+  } catch (err) {
+    showToast(err.message, "error");
+  }
+}
+
 applyTheme(currentTheme, { silent: true });
 setWbDensity(wbDensity, { silent: true });
 initGuiSettings();
@@ -9154,10 +11818,15 @@ class PipelineRequestHandler(BaseHTTPRequestHandler):
             return
 
         if parsed.path == "/api/browser/list":
+            caps = browser_launcher.detect_headless_capabilities()
             self._send_json({
                 "ok": True,
-                "is_wsl": browser_launcher.is_wsl(),
-                "has_linux_gui": browser_launcher.has_linux_gui_display(),
+                "is_wsl": caps["is_wsl"],
+                "has_linux_gui": caps["has_linux_gui"],
+                "is_headless_linux": caps["is_headless_linux"],
+                "has_xvfb": caps["has_xvfb"],
+                "has_x11vnc": caps["has_x11vnc"],
+                "has_novnc": caps["has_novnc"],
                 "default_profile": str(DEFAULT_BROWSER_PROFILE_DIR),
                 "browsers": browser_launcher.detect_browsers(),
             })
@@ -9170,6 +11839,21 @@ class PipelineRequestHandler(BaseHTTPRequestHandler):
                 status = browser_launcher.check_cdp_status(cdp_url, profile_dir=profile_dir)
                 self._send_json(status)
             except ValueError as exc:
+                self._send_json({"ok": False, "error": str(exc)}, HTTPStatus.BAD_REQUEST)
+            return
+
+        if parsed.path == "/api/browser/screenshot":
+            cdp_url = qs.get("cdp_url", ["http://localhost:9222"])[0] or "http://localhost:9222"
+            target_url = qs.get("target_url", [""])[0]
+            raw_q = qs.get("quality", ["75"])[0]
+            try:
+                res = browser_launcher.capture_cdp_tab_screenshot(
+                    cdp_url=cdp_url,
+                    target_url=target_url,
+                    quality=int(raw_q or 75),
+                )
+                self._send_json(res)
+            except Exception as exc:
                 self._send_json({"ok": False, "error": str(exc)}, HTTPStatus.BAD_REQUEST)
             return
 
@@ -9252,6 +11936,25 @@ class PipelineRequestHandler(BaseHTTPRequestHandler):
                 self._send_json({"error": str(exc)}, HTTPStatus.BAD_REQUEST)
             return
 
+        if parsed.path == "/api/manga/capabilities":
+            try:
+                caps = manga_core.probe_manga_capabilities()
+                self._send_json({"ok": True, **caps})
+            except Exception as exc:
+                self._send_json({"ok": False, "error": str(exc)}, HTTPStatus.BAD_REQUEST)
+            return
+
+        if parsed.path == "/api/manga/pages":
+            try:
+                data = list_manga_workbench_pages(
+                    qs.get("images_dir", ["../output"])[0],
+                    qs.get("work_dir", ["work"])[0],
+                )
+                self._send_json(data)
+            except Exception as exc:
+                self._send_json({"ok": False, "error": str(exc)}, HTTPStatus.BAD_REQUEST)
+            return
+
         if parsed.path == "/api/download":
             raw_path = qs.get("path", [""])[0]
             try:
@@ -9297,6 +12000,10 @@ class PipelineRequestHandler(BaseHTTPRequestHandler):
                     if local_api_key:
                         extra_env["LOCAL_LLM_API_KEY"] = local_api_key
                 elif action == "ocr" and str(params.get("provider") or "openai").strip().lower() == "gemini":
+                    g_key = str(params.get("gemini_api_key") or "").strip()
+                    if g_key:
+                        extra_env["GEMINI_API_KEY"] = g_key
+                elif action in ("manga_detect_ocr", "manga_run_all") and str(params.get("provider") or "openai").strip().lower() == "gemini":
                     g_key = str(params.get("gemini_api_key") or "").strip()
                     if g_key:
                         extra_env["GEMINI_API_KEY"] = g_key
@@ -9348,8 +12055,40 @@ class PipelineRequestHandler(BaseHTTPRequestHandler):
                     custom_path=str(body.get("custom_path") or ""),
                     profile_dir=str(body.get("profile_dir") or ""),
                     default_profile_dir=DEFAULT_BROWSER_PROFILE_DIR,
+                    headless_mode=str(body.get("headless_mode") or "auto"),
+                    window_size=str(body.get("window_size") or "1600,1200"),
                 )
                 self._send_json(result)
+            except Exception as exc:
+                self._send_json({"ok": False, "error": str(exc)}, HTTPStatus.BAD_REQUEST)
+            return
+
+        if parsed.path == "/api/browser/interact":
+            try:
+                result = browser_launcher.send_cdp_tab_action(
+                    cdp_url=str(body.get("cdp_url") or "http://localhost:9222"),
+                    action=str(body.get("action") or ""),
+                    target_url=str(body.get("target_url") or ""),
+                    x=float(body.get("x") or 0),
+                    y=float(body.get("y") or 0),
+                    text=str(body.get("text") or ""),
+                    key=str(body.get("key") or ""),
+                    url=str(body.get("url") or ""),
+                    delta_y=float(body.get("delta_y") or 0),
+                )
+                self._send_json(result)
+            except Exception as exc:
+                self._send_json({"ok": False, "error": str(exc)}, HTTPStatus.BAD_REQUEST)
+            return
+
+        if parsed.path == "/api/images/upload":
+            try:
+                res = import_uploaded_images(
+                    output_dir_raw=str(body.get("output_dir") or "../output"),
+                    files=body.get("files") or [],
+                    overwrite=bool(body.get("overwrite")),
+                )
+                self._send_json(res)
             except Exception as exc:
                 self._send_json({"ok": False, "error": str(exc)}, HTTPStatus.BAD_REQUEST)
             return
@@ -9421,6 +12160,7 @@ class PipelineRequestHandler(BaseHTTPRequestHandler):
                     return
                 title = str(body.get("title") or "").strip() or in_path.stem
                 raw_text = in_path.read_text(encoding="utf-8")
+                bilingual_text = txt_to_epub.find_sibling_bilingual_text(in_path)
                 chapters, report = txt_to_epub.parse_txt_into_chapters(
                     raw_text=raw_text,
                     title=title,
@@ -9428,6 +12168,7 @@ class PipelineRequestHandler(BaseHTTPRequestHandler):
                     detect_short_headings=bool(body.get("detect_short_headings")),
                     custom_regex=str(body.get("chapter_regex") or "").strip(),
                     drop_printed_toc=bool(body.get("drop_printed_toc")),
+                    bilingual_text=bilingual_text,
                 )
                 self._send_json({
                     "chapters": [
@@ -9437,7 +12178,9 @@ class PipelineRequestHandler(BaseHTTPRequestHandler):
                             "title": ch["title"],
                             "level": ch.get("level", 1),
                             "blocks": len(ch["elements"]),
+                            "chars": sum(len(e.get("raw_text", "")) for e in ch["elements"] if e.get("type") == "para"),
                             "source": ch.get("source", "default"),
+                            "confidence": ch.get("confidence", "high"),
                             "is_continuation": bool(ch.get("is_continuation")),
                         }
                         for i, ch in enumerate(chapters)
@@ -9445,7 +12188,26 @@ class PipelineRequestHandler(BaseHTTPRequestHandler):
                     "toc_titles": report["toc_titles"],
                     "matched_count": report["matched_count"],
                     "unmatched_toc": report["unmatched_toc"],
+                    "unmatched_suggestions": report.get("unmatched_suggestions", []),
+                    "warnings": report.get("warnings", []),
+                    "toc_range": report.get("toc_range", []),
+                    "used_bilingual": bool(bilingual_text),
                 })
+            except Exception as exc:
+                self._send_json({"error": str(exc)}, HTTPStatus.BAD_REQUEST)
+            return
+
+        if parsed.path == "/api/toc/apply_heading":
+            try:
+                in_path = resolve_safe_path(body.get("input_txt") or "")
+                res = txt_to_epub.apply_toc_heading_edit(
+                    txt_path=in_path,
+                    line_no=int(body.get("line_no") or 0),
+                    action=str(body.get("action") or "mark"),
+                    title=str(body.get("title") or ""),
+                    level=int(body.get("level") or 2),
+                )
+                self._send_json(res)
             except Exception as exc:
                 self._send_json({"error": str(exc)}, HTTPStatus.BAD_REQUEST)
             return
@@ -9667,6 +12429,148 @@ class PipelineRequestHandler(BaseHTTPRequestHandler):
                 self._send_json(res)
             except Exception as exc:
                 self._send_json({"error": str(exc)}, HTTPStatus.BAD_REQUEST)
+            return
+
+        if parsed.path == "/api/manga/update_page":
+            try:
+                res = update_manga_page_data(body)
+                self._send_json(res)
+            except Exception as exc:
+                self._send_json({"ok": False, "error": str(exc)}, HTTPStatus.BAD_REQUEST)
+            return
+
+        if parsed.path == "/api/manga/inpaint_page":
+            try:
+                images_dir = resolve_safe_path(str(body.get("images_dir") or "../output"))
+                work_dir = resolve_safe_path(str(body.get("work_dir") or "work"))
+                page_name = Path(str(body.get("page") or "")).name
+                if not page_name:
+                    raise ValueError("Missing page filename")
+                res = manga_pipeline.inpaint_single_page(
+                    images_dir=images_dir,
+                    work_dir=work_dir,
+                    page_name=page_name,
+                    backend=str(body.get("backend") or "auto"),
+                    force_cpu=bool(body.get("force_cpu", False)),
+                )
+                clean_p = Path(res["clean_path"])
+                out = {
+                    "ok": True,
+                    "page": page_name,
+                    "clean_path": to_pipeline_rel(clean_p),
+                    "clean_mtime": _file_mtime_ms(clean_p),
+                    "backend": res.get("backend", ""),
+                }
+                if body.get("also_render", True):
+                    ts_res = manga_pipeline.typeset_single_page(
+                        images_dir=images_dir,
+                        work_dir=work_dir,
+                        page_name=page_name,
+                        font_path=str(body.get("font_path") or ""),
+                        orientation=str(body.get("orientation") or "auto"),
+                        max_font_size=int(body.get("max_font_size") or 42),
+                        min_font_size=int(body.get("min_font_size") or 12),
+                        stroke_width=int(body.get("stroke_width") if body.get("stroke_width") not in (None, "") else 2),
+                        auto_contrast=bool(body.get("auto_contrast", True)),
+                        preserve_text_color=bool(body.get("preserve_text_color", True)),
+                    )
+                    ts_p = Path(ts_res["typeset_path"])
+                    out["typeset_path"] = to_pipeline_rel(ts_p)
+                    out["typeset_mtime"] = _file_mtime_ms(ts_p)
+                self._send_json(out)
+            except Exception as exc:
+                self._send_json({"ok": False, "error": str(exc)}, HTTPStatus.BAD_REQUEST)
+            return
+
+        if parsed.path == "/api/manga/render_page":
+            try:
+                images_dir = resolve_safe_path(str(body.get("images_dir") or "../output"))
+                work_dir = resolve_safe_path(str(body.get("work_dir") or "work"))
+                page_name = Path(str(body.get("page") or "")).name
+                if not page_name:
+                    raise ValueError("Missing page filename")
+                ts_res = manga_pipeline.typeset_single_page(
+                    images_dir=images_dir,
+                    work_dir=work_dir,
+                    page_name=page_name,
+                    font_path=str(body.get("font_path") or ""),
+                    orientation=str(body.get("orientation") or "auto"),
+                    max_font_size=int(body.get("max_font_size") or 42),
+                    min_font_size=int(body.get("min_font_size") or 12),
+                    stroke_width=int(body.get("stroke_width") if body.get("stroke_width") not in (None, "") else 2),
+                    auto_contrast=bool(body.get("auto_contrast", True)),
+                    preserve_text_color=bool(body.get("preserve_text_color", True)),
+                )
+                ts_p = Path(ts_res["typeset_path"])
+                self._send_json({
+                    "ok": True,
+                    "page": page_name,
+                    "typeset_path": to_pipeline_rel(ts_p),
+                    "typeset_mtime": _file_mtime_ms(ts_p),
+                    "rendered_bubbles": ts_res.get("bubble_count", 0),
+                })
+            except Exception as exc:
+                self._send_json({"ok": False, "error": str(exc)}, HTTPStatus.BAD_REQUEST)
+            return
+
+        if parsed.path == "/api/manga/quick_ocr":
+            try:
+                images_dir = resolve_safe_path(str(body.get("images_dir") or "../output"))
+                work_dir = resolve_safe_path(str(body.get("work_dir") or "work"))
+                page_name = Path(str(body.get("page") or "")).name
+                if not page_name:
+                    raise ValueError("Missing page filename")
+                prov = str(body.get("provider") or "openai").strip().lower()
+                bid = int(body.get("bubble_id") or 0)
+                if not bid and isinstance(body.get("bubble_ids"), list) and body["bubble_ids"]:
+                    bid = int(body["bubble_ids"][0] or 0)
+                res = manga_pipeline.quick_ocr_page(
+                    images_dir=images_dir,
+                    work_dir=work_dir,
+                    page_name=page_name,
+                    bubble_id=bid,
+                    ocr_engine=str(body.get("ocr_engine") or "vlm_batch"),
+                    provider=prov,
+                    api_base=str(body.get("api_base") or "http://127.0.0.1:8080/v1"),
+                    model=str(body.get("gemini_model") or "gemini-3.8-flash") if prov == "gemini" else str(body.get("model") or "qwen3.8-27b"),
+                    api_key=str(body.get("api_key") or "sk-local"),
+                    gemini_api_key=str(body.get("gemini_api_key") or os.environ.get("GEMINI_API_KEY", "")),
+                    gemini_api_base=str(body.get("gemini_api_base") or ""),
+                    force_cpu=bool(body.get("force_cpu", False)),
+                )
+                self._send_json({"ok": True, **res})
+            except Exception as exc:
+                self._send_json({"ok": False, "error": str(exc)}, HTTPStatus.BAD_REQUEST)
+            return
+
+        if parsed.path == "/api/manga/quick_translate":
+            try:
+                work_dir = resolve_safe_path(str(body.get("work_dir") or "work"))
+                page_name = Path(str(body.get("page") or "")).name
+                if not page_name:
+                    raise ValueError("Missing page filename")
+                dict_raw = str(body.get("dict_file") or "").strip()
+                dict_path = resolve_safe_path(dict_raw) if dict_raw else None
+                bid = int(body.get("bubble_id") or 0)
+                if not bid and isinstance(body.get("bubble_ids"), list) and body["bubble_ids"]:
+                    bid = int(body["bubble_ids"][0] or 0)
+                res = manga_pipeline.quick_translate_page(
+                    work_dir=work_dir,
+                    page_name=page_name,
+                    bubble_id=bid,
+                    dict_path=dict_path,
+                    provider=str(body.get("provider") or "local"),
+                    target_lang=str(body.get("target_lang") or "zh-CN"),
+                    source_lang=str(body.get("source_lang") or "auto"),
+                    local_api_base=str(body.get("api_base") or "http://127.0.0.1:8080/v1"),
+                    local_model=str(body.get("model") or "qwen4-35b-a3b"),
+                    local_api_key=str(body.get("api_key") or "sk-local"),
+                    gemini_model=str(body.get("gemini_model") or "gemini-4-helium"),
+                    gemini_api_key=str(body.get("gemini_api_key") or os.environ.get("GEMINI_API_KEY", "")),
+                )
+                self._send_json({"ok": True, **res})
+            except Exception as exc:
+                self._send_json({"ok": False, "error": str(exc)}, HTTPStatus.BAD_REQUEST)
             return
 
         self._send_json({"error": "Unknown endpoint"}, HTTPStatus.NOT_FOUND)

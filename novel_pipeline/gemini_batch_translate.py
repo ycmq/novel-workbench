@@ -155,6 +155,8 @@ def normalize_content_mode(raw: str | None) -> str:
         return "novel"
     if val in ("galgame", "gal", "galtransl", "vn"):
         return "galgame"
+    if val in ("manga", "comic", "manhwa", "manhua"):
+        return "manga"
     return DEFAULT_CONTENT_MODE
 
 
@@ -165,7 +167,9 @@ def get_translation_system_instruction(
 ) -> str:
     code, label = _target_lang_display(target_lang)
     norm_src = normalize_source_lang(source_lang)
-    is_gal = normalize_content_mode(content_mode) == "galgame"
+    norm_mode = normalize_content_mode(content_mode)
+    is_gal = norm_mode == "galgame"
+    is_manga = norm_mode == "manga"
     if code == "zh-CN":
         if norm_src == "auto":
             base = SYSTEM_INSTRUCTION
@@ -180,6 +184,8 @@ def get_translation_system_instruction(
 5. 只输出符合 JSON Schema 的 JSON 对象 `{{"translations": [{{"id": ..., "zh": "..."}}]}}`，不要输出任何额外解释。"""
         if is_gal:
             base += "\n6. 若条目包含说话人字段 `name`，仅供结合角色身份、性别与口吻润色台词，切勿把 `name` 拼进 `zh` 输出中。"
+        elif is_manga:
+            base += "\n6. 当前文本来自漫画气泡台词：译文务必简短、口语化、富有情绪张力且适合放进狭小气泡内排版，避免冗长书面语和多余的引号；拟声词/感叹词请译为自然地道的中文漫画表达。"
         return base
     if code == "zh-TW":
         src_desc = "原文" if norm_src == "auto" else f"{_source_lang_phrase(norm_src, 'zh-TW')}文本"
@@ -192,6 +198,8 @@ def get_translation_system_instruction(
 5. 只輸出符合 JSON Schema 的 JSON 物件 `{{"translations": [{{"id": ..., "zh": "..."}}]}}`（保留欄位名 `zh`），不要輸出任何額外解釋。"""
         if is_gal:
             base += "\n6. 若條目包含說話人欄位 `name`，僅供結合角色身分、性別與口吻潤色台詞，切勿把 `name` 拼進 `zh` 輸出中。"
+        elif is_manga:
+            base += "\n6. 目前文本來自漫畫氣泡台詞：譯文務必簡短、口語化、富有情緒張力且適合放進狹小氣泡內排版，避免冗長書面語和多餘的引號；擬聲詞/感嘆詞請譯為自然道地的繁體中文漫畫表達。"
         return base
     src_clause = (
         "auto-detecting the source language"
@@ -214,6 +222,12 @@ def get_translation_system_instruction(
         base += (
             "\n6. If an entry includes a speaker `name` field, use it only for tone, register, and pronouns; "
             "never include the speaker name inside the translated `zh` string."
+        )
+    elif is_manga:
+        base += (
+            "\n6. These entries are manga/comic speech bubbles: keep translations concise, punchy, and conversational "
+            "so they fit comfortably inside small bubbles; avoid verbose prose or unnecessary outer quotes, and render "
+            "SFX/exclamations naturally."
         )
     return base
 
@@ -635,6 +649,7 @@ def build_batch_requests(
     skipped_files = 0
     total_paras = 0
     has_any_speaker_name = False
+    has_any_manga_meta = False
 
     for jf in json_files:
         in_items = json.loads(jf.read_text(encoding="utf-8"))
@@ -652,6 +667,8 @@ def build_batch_requests(
             continue
 
         for item in in_items:
+            if isinstance(item, dict) and item.get("manga_meta"):
+                has_any_manga_meta = True
             names = _extract_item_names(item)
             if names:
                 has_any_speaker_name = True
@@ -673,7 +690,7 @@ def build_batch_requests(
         })
 
     eff_content_mode = (
-        ("galgame" if has_any_speaker_name else "novel")
+        ("manga" if has_any_manga_meta else ("galgame" if has_any_speaker_name else "novel"))
         if req_mode == "auto"
         else req_mode
     )
@@ -2989,6 +3006,7 @@ def run_local_translate(
     seed_pairs: list[tuple[str, str]] = []
     seed_jp: list[str] = []
     has_any_speaker_name = False
+    has_any_manga_meta = False
 
     for jf in json_files:
         in_items = json.loads(jf.read_text(encoding="utf-8"))
@@ -3015,6 +3033,8 @@ def run_local_translate(
                         seed_pairs = (seed_pairs + pairs)[-ctx_n:]
             continue
 
+        if any(isinstance(it, dict) and it.get("manga_meta") for it in in_items):
+            has_any_manga_meta = True
         if any(_extract_item_names(it) for it in in_items):
             has_any_speaker_name = True
         pending_files.append({
@@ -3025,7 +3045,7 @@ def run_local_translate(
         })
 
     eff_content_mode = (
-        ("galgame" if has_any_speaker_name else "novel")
+        ("manga" if has_any_manga_meta else ("galgame" if has_any_speaker_name else "novel"))
         if req_mode == "auto"
         else req_mode
     )
@@ -3968,9 +3988,9 @@ def main():
     )
     parser.add_argument(
         "--content-mode",
-        choices=["auto", "novel", "galgame"],
+        choices=["auto", "novel", "galgame", "manga"],
         default=DEFAULT_CONTENT_MODE,
-        help="Content mode: auto (detects speaker name fields), novel, or galgame (default: auto)",
+        help="Content mode: auto (detects manga_meta or speaker name fields), novel, galgame, or manga (default: auto)",
     )
     parser.add_argument(
         "--no-skip-punct-lines",

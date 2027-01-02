@@ -1,5 +1,16 @@
 # Stage 1: Web reader screenshot capture via Playwright CDP
 playwright>=1.40.0
 
-# Image resizing, illustration cropping, and OCR preprocessing
+# Image resizing, illustration cropping, OCR preprocessing, and Manga typesetting/export
 Pillow>=10.0.0
+
+# Optional Standalone Manga Localization ML Stack (auto-detected by /api/manga/capabilities;
+# uncomment or install in venv to enable local RT-DETR + CTD ONNX + LaMa + offline manga-ocr)
+# numpy>=1.24.0
+# torch>=2.1.0
+# transformers>=4.44.0
+# onnxruntime>=1.18.0
+# opencv-python-headless>=4.9.0
+# simple-lama-inpainting>=0.1.2
+# manga-ocr>=0.1.11
+# huggingface-hub>=0.24.0
