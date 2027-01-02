@@ -4611,7 +4611,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
             <label data-i18n="lblBatchProvider">翻译 / 审校引擎 (--provider)</label>
             <select id="batch_provider" onchange="onProviderChange()">
               <option value="gemini" data-i18n="optProviderGemini">Gemini Batch API（云端 50% 折扣异步）</option>
-              <option value="local" data-i18n="optProviderLocal">本地 LLM（OpenAI 兼容 / qwen4-35b-a3b 100k）</option>
+              <option value="local" data-i18n="optProviderLocal">本地 LLM（OpenAI 兼容 API）</option>
             </select>
           </div>
           <div class="field">
@@ -5095,7 +5095,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
         </div>
         <div class="field">
           <label data-i18n="lblMangaDetector">气泡检测引擎 (--detector)</label>
-          <select id="manga_detector">
+          <select id="manga_detector" onchange="syncMangaVlmPanelFromOcr(false)">
             <option value="hybrid" data-i18n="optMangaDetHybrid">Hybrid (RT-DETR 气泡 + CTD 紧致掩码，推荐)</option>
             <option value="rtdetr" data-i18n="optMangaDetRtdetr">RT-DETR (ogkalu 气泡/自由文字检测)</option>
             <option value="ctd" data-i18n="optMangaDetCtd">CTD ONNX (文字检测 + 精细掩码)</option>
@@ -5105,8 +5105,8 @@ HTML_PAGE = r"""<!DOCTYPE html>
         </div>
         <div class="field">
           <label data-i18n="lblMangaOcrEngine">OCR 识别引擎 (--ocr-engine)</label>
-          <select id="manga_ocr_engine">
-            <option value="vlm_batch" data-i18n="optMangaOcrVlm">共享 VLM 批量识别 (复用第 2 步 API 配置，推荐)</option>
+          <select id="manga_ocr_engine" onchange="syncMangaVlmPanelFromOcr(false)">
+            <option value="vlm_batch" data-i18n="optMangaOcrVlm">VLM 批量视觉识别 (下方可直配本地 VLM / Gemini，推荐)</option>
             <option value="manga_ocr" data-i18n="optMangaOcrLocal">离线 manga-ocr (本地轻量日漫 OCR)</option>
             <option value="none" data-i18n="optMangaOcrNone">仅检测气泡框（跳过 OCR）</option>
           </select>
@@ -5142,6 +5142,41 @@ HTML_PAGE = r"""<!DOCTYPE html>
       <div class="check-row">
         <label><input type="checkbox" id="manga_force"/> <span data-i18n="chkMangaForce">强制重跑已缓存页面 (--force)</span></label>
         <label><input type="checkbox" id="manga_force_cpu"/> <span data-i18n="chkMangaForceCpu">强制 CPU 推理 (--force-cpu)</span></label>
+      </div>
+      <div id="mangaVlmConfigBox" style="margin-top:12px; padding:12px; border:1px solid var(--border); border-radius:9px; background:var(--panel-2);">
+        <div style="display:flex; justify-content:space-between; align-items:center; gap:8px; flex-wrap:wrap; margin-bottom:8px;">
+          <strong style="font-size:12.5px;" data-i18n="mangaVlmPanelTitle">VLM 视觉 OCR 接口配置（与轻小说第 2 步共享，也可一键从第 3 步翻译接口同步）</strong>
+          <button class="btn xs" type="button" onclick="syncMangaVlmFromTranslate()" data-i18n="btnMangaSyncFromTrans">从翻译页同步 API &amp; 模型</button>
+        </div>
+        <div class="form-grid">
+          <div class="field">
+            <label data-i18n="lblMangaVlmProvider">VLM 提供方 (--ocr-provider)</label>
+            <select id="manga_vlm_provider" onchange="onMangaVlmFieldChange()">
+              <option value="openai" data-i18n="optMangaVlmOpenai">本地 OpenAI 兼容 VLM (llama.cpp / vLLM / Ollama)</option>
+              <option value="gemini" data-i18n="optMangaVlmGemini">Google Gemini Vision API</option>
+            </select>
+          </div>
+          <div class="field" id="mangaVlmGeminiField" style="display:none;">
+            <label data-i18n="lblMangaVlmGeminiModel">Gemini Vision 模型 (--ocr-gemini-model)</label>
+            <input type="text" id="manga_vlm_gemini_model" value="gemini-3.8-flash" oninput="onMangaVlmFieldChange()"/>
+          </div>
+          <div class="field" id="mangaVlmBaseField">
+            <label data-i18n="lblMangaVlmApiBase">VLM API Base URL (--ocr-api-base)</label>
+            <input type="text" id="manga_vlm_api_base" value="http://127.0.0.1:8080/v1" oninput="onMangaVlmFieldChange()"/>
+          </div>
+          <div class="field" id="mangaVlmModelField">
+            <label data-i18n="lblMangaVlmModel">VLM 模型名 (--ocr-model)</label>
+            <div class="inline-row">
+              <input type="text" id="manga_vlm_model" value="qwen3.8-27b" list="manga_vlm_model_list" oninput="onMangaVlmFieldChange()"/>
+              <datalist id="manga_vlm_model_list"></datalist>
+              <button class="btn sm" type="button" onclick="fetchMangaVlmModels()" data-i18n="btnFetchLocalModels">拉取模型</button>
+            </div>
+          </div>
+          <div class="field" id="mangaVlmKeyField">
+            <label data-i18n="lblMangaVlmApiKey">VLM API Key (--ocr-api-key)</label>
+            <input type="text" id="manga_vlm_api_key" value="sk-local" oninput="onMangaVlmFieldChange()"/>
+          </div>
+        </div>
       </div>
       <div class="muted" id="mangaOcrEngineHint" style="margin-top:8px;"></div>
       <div class="btn-row">
@@ -5622,7 +5657,7 @@ const I18N = {
     chkCompactGlossary: "精准术语表过滤与去冗余（仅按当前正文匹配，剔除无关旧词与占位备注）",
     batchTitle: "Gemini Batch API 异步半价翻译 (Helium / Flash)",
     batchDesc: "读取 gt_input/*.json 与项目术语表，通过 Google 官方 Batch API 半价异步翻译并写回 gt_output/，无需担心 429 并发限速（通常几分钟至 24 小时内完成）。",
-    localBatchTitle: "本地 LLM 同步/并发翻译 (qwen4-35b-a3b / 100k 上下文)",
+    localBatchTitle: "本地 LLM 同步/并发翻译",
     localBatchDesc: "直连本地 OpenAI 兼容接口（llama.cpp / vLLM / Ollama）按章节顺序翻译并写回 gt_output/，支持 KV-cache 全量术语表前缀复用、双语滑窗与断点续传。",
     lblBatchProvider: "翻译 / 审校引擎 (--provider)",
     lblBatchSourceLang: "原文语言 (--source-lang)",
@@ -5641,7 +5676,7 @@ const I18N = {
     optLangTh: "泰语 (ภาษาไทย)",
     optLangId: "印尼语 (Bahasa Indonesia)",
     optProviderGemini: "Gemini Batch API（云端 50% 折扣异步）",
-    optProviderLocal: "本地 LLM（OpenAI 兼容 / qwen4-35b-a3b 100k）",
+    optProviderLocal: "本地 LLM（OpenAI 兼容 API）",
     lblLocalApiBase: "本地 OpenAI 兼容接口地址 (--local-api-base)",
     btnSyncOcrAddr: "同步 OCR 地址",
     lblLocalModel: "本地模型名 (--model)",
@@ -6104,7 +6139,7 @@ const I18N = {
     optMangaDetYsg: "YSGYolo (Ultralytics YOLO)",
     optMangaDetVlm: "VLM 纯视觉检测+OCR (零本地权重依赖)",
     lblMangaOcrEngine: "OCR 识别引擎 (--ocr-engine)",
-    optMangaOcrVlm: "共享 VLM 批量识别 (复用第 2 步 API 配置，推荐)",
+    optMangaOcrVlm: "VLM 批量视觉识别 (下方可直配本地 VLM / Gemini，推荐)",
     optMangaOcrLocal: "离线 manga-ocr (本地轻量日漫 OCR)",
     optMangaOcrNone: "仅检测气泡框（跳过 OCR）",
     lblMangaReadingOrder: "阅读顺序 (--reading-order)",
@@ -6198,7 +6233,17 @@ const I18N = {
     mbTransDone: (cnt) => `快译完成 (更新 ${cnt} 个气泡)`,
     mbMaskCleared: "已清空本页手绘掩码。",
     optMangaFontAuto: "自动选用系统 CJK 字体",
-    mangaOcrHintFmt: (prov, model) => `VLM OCR 当前复用配置：${prov} · ${model}（如需切换 API/模型，可在轻小说「批量 OCR」或「AI 翻译」页调整）`,
+    mangaOcrHintFmt: (prov, model) => `当前 VLM OCR：${prov} · ${model}`,
+    mangaVlmPanelTitle: "VLM 视觉 OCR 接口配置（与轻小说第 2 步共享，也可一键从第 3 步翻译接口同步）",
+    btnMangaSyncFromTrans: "从翻译页同步 API & 模型",
+    lblMangaVlmProvider: "VLM 提供方 (--ocr-provider)",
+    optMangaVlmOpenai: "本地 OpenAI 兼容 VLM (llama.cpp / vLLM / Ollama)",
+    optMangaVlmGemini: "Google Gemini Vision API",
+    lblMangaVlmGeminiModel: "Gemini Vision 模型 (--ocr-gemini-model)",
+    lblMangaVlmApiBase: "VLM API Base URL (--ocr-api-base)",
+    lblMangaVlmModel: "VLM 模型名 (--ocr-model)",
+    lblMangaVlmApiKey: "VLM API Key (--ocr-api-key)",
+    msgMangaVlmSynced: "已从翻译页同步本地 API 地址与模型到 VLM OCR。",
   },
   en: {
     appTitle: "Multilingual Book & Document Localization Studio",
@@ -6231,7 +6276,7 @@ const I18N = {
     chkCompactGlossary: "Precise active-text glossary matching & strip boilerplate notes",
     batchTitle: "Gemini Batch API Translator (50% Off / Helium & Flash)",
     batchDesc: "Packs gt_input/*.json + glossary and submits async jobs via Google Batch API at 50% discount without 429 rate limits, then writes gt_output/*.json.",
-    localBatchTitle: "Local LLM Translator (qwen4-35b-a3b / 100k Context)",
+    localBatchTitle: "Local LLM Translator",
     localBatchDesc: "Calls a local OpenAI-compatible server (llama.cpp / vLLM / Ollama) sequentially or concurrently, reusing a KV-cache glossary system prefix and bilingual context with checkpoint resume.",
     lblBatchProvider: "Translation / Review Provider (--provider)",
     lblBatchSourceLang: "Source Language (--source-lang)",
@@ -6250,7 +6295,7 @@ const I18N = {
     optLangTh: "Thai (th)",
     optLangId: "Indonesian (id)",
     optProviderGemini: "Gemini Batch API (Cloud 50% Off Async)",
-    optProviderLocal: "Local LLM (OpenAI-Compatible / qwen4-35b-a3b 100k)",
+    optProviderLocal: "Local LLM (OpenAI-Compatible API)",
     lblLocalApiBase: "Local OpenAI-Compatible Base URL (--local-api-base)",
     btnSyncOcrAddr: "Sync from OCR",
     lblLocalModel: "Local Model Name (--model)",
@@ -6713,7 +6758,7 @@ const I18N = {
     optMangaDetYsg: "YSGYolo (Ultralytics YOLO)",
     optMangaDetVlm: "VLM Vision Detect+OCR (Zero local weights)",
     lblMangaOcrEngine: "OCR Engine (--ocr-engine)",
-    optMangaOcrVlm: "Shared VLM Batch OCR (Reuses Stage 2 API, Recommended)",
+    optMangaOcrVlm: "VLM Batch Vision OCR (Local VLM / Gemini configured below, Recommended)",
     optMangaOcrLocal: "Offline manga-ocr (Local lightweight Japanese OCR)",
     optMangaOcrNone: "Detect Boxes Only (Skip OCR)",
     lblMangaReadingOrder: "Reading Order (--reading-order)",
@@ -6807,7 +6852,17 @@ const I18N = {
     mbTransDone: (cnt) => `Quick translate finished (${cnt} bubble(s) updated)`,
     mbMaskCleared: "Cleared manual brush mask.",
     optMangaFontAuto: "Auto-select system CJK font",
-    mangaOcrHintFmt: (prov, model) => `VLM OCR reuses API settings: ${prov} · ${model} (adjustable in OCR / AI Translate settings)`,
+    mangaOcrHintFmt: (prov, model) => `Active VLM OCR: ${prov} · ${model}`,
+    mangaVlmPanelTitle: "VLM Vision OCR API Settings (shared with Novel Stage 2; or sync from AI Translate)",
+    btnMangaSyncFromTrans: "Sync API & Model from Translate",
+    lblMangaVlmProvider: "VLM Provider (--ocr-provider)",
+    optMangaVlmOpenai: "Local OpenAI-Compatible VLM (llama.cpp / vLLM / Ollama)",
+    optMangaVlmGemini: "Google Gemini Vision API",
+    lblMangaVlmGeminiModel: "Gemini Vision Model (--ocr-gemini-model)",
+    lblMangaVlmApiBase: "VLM API Base URL (--ocr-api-base)",
+    lblMangaVlmModel: "VLM Model Name (--ocr-model)",
+    lblMangaVlmApiKey: "VLM API Key (--ocr-api-key)",
+    msgMangaVlmSynced: "Synced local API URL and model from AI Translate to VLM OCR.",
   }
 };
 
@@ -7023,7 +7078,7 @@ function switchTab(tabId) {
   }
   if (tabId === "tab-manga-detect" || tabId === "tab-manga-export") {
     refreshMangaCapabilities(false);
-    updateMangaOcrHint();
+    syncMangaVlmPanelFromOcr(true);
   }
   if (tabId === "tab-images") {
     refreshActiveWorkbench();
@@ -9545,6 +9600,7 @@ function applyGuiSettings(obj) {
   syncTokenSavingOpt("compact_glossary", document.getElementById("batch_compact_glossary")?.checked ?? true, { silent: true });
   syncTokenSavingOpt("translate_names", document.getElementById("batch_translate_names")?.checked ?? true, { silent: true });
   switchWorkflowMode(document.getElementById("workflow_mode")?.value || "novel", { silent: true });
+  if (typeof syncMangaVlmPanelFromOcr === "function") syncMangaVlmPanelFromOcr(true);
 }
 
 let _saveSettingsTimer = null;
@@ -10871,13 +10927,109 @@ function openMangaStudioTab() {
   setWbSubmode("manga", { silent: false });
 }
 
+function syncMangaVlmPanelFromOcr(pullValues = true) {
+  const det = document.getElementById("manga_detector")?.value || "hybrid";
+  const eng = document.getElementById("manga_ocr_engine")?.value || "vlm_batch";
+  const box = document.getElementById("mangaVlmConfigBox");
+  if (box) {
+    box.style.display = (eng === "vlm_batch" || det === "vlm") ? "" : "none";
+  }
+  const provEl = document.getElementById("manga_vlm_provider");
+  const baseEl = document.getElementById("manga_vlm_api_base");
+  const modelEl = document.getElementById("manga_vlm_model");
+  const keyEl = document.getElementById("manga_vlm_api_key");
+  const gemEl = document.getElementById("manga_vlm_gemini_model");
+  if (pullValues) {
+    if (provEl) provEl.value = document.getElementById("ocr_provider")?.value || "openai";
+    if (baseEl) baseEl.value = document.getElementById("ocr_api_base")?.value || "http://127.0.0.1:8080/v1";
+    if (modelEl) modelEl.value = document.getElementById("ocr_model")?.value || "qwen3.8-27b";
+    if (keyEl) keyEl.value = document.getElementById("ocr_api_key")?.value || "sk-local";
+    if (gemEl) gemEl.value = document.getElementById("ocr_gemini_model")?.value || "gemini-3.8-flash";
+  }
+  const isGem = (provEl?.value || "openai") === "gemini";
+  const gemField = document.getElementById("mangaVlmGeminiField");
+  const baseField = document.getElementById("mangaVlmBaseField");
+  const modelField = document.getElementById("mangaVlmModelField");
+  const keyField = document.getElementById("mangaVlmKeyField");
+  if (gemField) gemField.style.display = isGem ? "" : "none";
+  if (baseField) baseField.style.display = isGem ? "none" : "";
+  if (modelField) modelField.style.display = isGem ? "none" : "";
+  if (keyField) keyField.style.display = isGem ? "none" : "";
+  updateMangaOcrHint();
+}
+
+function onMangaVlmFieldChange() {
+  const prov = document.getElementById("manga_vlm_provider")?.value || "openai";
+  const base = document.getElementById("manga_vlm_api_base")?.value || "";
+  const model = document.getElementById("manga_vlm_model")?.value || "";
+  const key = document.getElementById("manga_vlm_api_key")?.value || "";
+  const gem = document.getElementById("manga_vlm_gemini_model")?.value || "";
+  const ocrProv = document.getElementById("ocr_provider");
+  const ocrBase = document.getElementById("ocr_api_base");
+  const ocrModel = document.getElementById("ocr_model");
+  const ocrKey = document.getElementById("ocr_api_key");
+  const ocrGem = document.getElementById("ocr_gemini_model");
+  if (ocrProv) ocrProv.value = prov;
+  if (ocrBase && base) ocrBase.value = base;
+  if (ocrModel && model) ocrModel.value = model;
+  if (ocrKey) ocrKey.value = key;
+  if (ocrGem && gem) ocrGem.value = gem;
+  syncMangaVlmPanelFromOcr(false);
+  saveGuiSettingsDebounced();
+}
+
+function syncMangaVlmFromTranslate() {
+  const prov = document.getElementById("batch_provider")?.value || "local";
+  const provEl = document.getElementById("manga_vlm_provider");
+  if (prov === "local") {
+    if (provEl) provEl.value = "openai";
+    const locBase = (document.getElementById("local_api_base")?.value || "").trim();
+    const locModel = (document.getElementById("local_model")?.value || "").trim();
+    const locKey = (document.getElementById("local_api_key")?.value || "").trim();
+    if (locBase) document.getElementById("manga_vlm_api_base").value = locBase;
+    if (locModel) document.getElementById("manga_vlm_model").value = locModel;
+    if (locKey) document.getElementById("manga_vlm_api_key").value = locKey;
+  } else {
+    if (provEl) provEl.value = "gemini";
+    const gemModel = (document.getElementById("batch_model")?.value || "").trim();
+    if (gemModel) document.getElementById("manga_vlm_gemini_model").value = gemModel;
+  }
+  onMangaVlmFieldChange();
+  showToast(t("msgMangaVlmSynced"), "ok");
+}
+
+async function fetchMangaVlmModels() {
+  const apiBase = (document.getElementById("manga_vlm_api_base")?.value || "").trim();
+  const apiKey = (document.getElementById("manga_vlm_api_key")?.value || "").trim();
+  try {
+    const res = await apiPost("/api/local_models", { api_base: apiBase, api_key: apiKey });
+    const models = Array.isArray(res.models) ? res.models : [];
+    const dl = document.getElementById("manga_vlm_model_list");
+    if (dl && models.length) {
+      dl.innerHTML = models.map(m => `<option value="${escHtml(m)}"></option>`).join("");
+    }
+    const modelInp = document.getElementById("manga_vlm_model");
+    if (models.length && modelInp && (!modelInp.value.trim() || models.length === 1)) {
+      modelInp.value = models[0];
+      onMangaVlmFieldChange();
+    }
+    if (models.length) {
+      showToast(t("msgFetchedLocalModels", models.length, models.slice(0, 3).join(", ")), "ok");
+    } else {
+      showToast(t("msgNoLocalModels"));
+    }
+  } catch (err) {
+    showToast(err.message, "error");
+  }
+}
+
 function updateMangaOcrHint() {
   const el = document.getElementById("mangaOcrEngineHint");
   if (!el) return;
-  const prov = document.getElementById("ocr_provider")?.value || "openai";
+  const prov = document.getElementById("manga_vlm_provider")?.value || document.getElementById("ocr_provider")?.value || "openai";
   const model = prov === "gemini"
-    ? (document.getElementById("ocr_gemini_model")?.value || "gemini-3.8-flash")
-    : (document.getElementById("ocr_model")?.value || "qwen3.8-27b");
+    ? (document.getElementById("manga_vlm_gemini_model")?.value || document.getElementById("ocr_gemini_model")?.value || "gemini-3.8-flash")
+    : (document.getElementById("manga_vlm_model")?.value || document.getElementById("ocr_model")?.value || "qwen3.8-27b");
   el.textContent = t("mangaOcrHintFmt", prov === "gemini" ? "Gemini Vision" : "Local VLM", model);
 }
 
