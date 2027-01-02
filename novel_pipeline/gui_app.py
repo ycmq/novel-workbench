@@ -182,6 +182,7 @@ ALLOWED_SETTING_KEYS = {
     "manga_export_max_dim",
     "manga_force_cpu",
     "manga_vlm_thinking",
+    "proj_img_dir_overrides",
 }
 
 
@@ -2131,6 +2132,7 @@ def list_manga_workbench_pages(
             "detector": str(entry.get("detector") or ""),
             "ocr_engine": str(entry.get("ocr_engine") or ""),
             "inpaint_backend": str(entry.get("inpaint_backend") or ""),
+            "mask_manual": bool(entry.get("mask_manual", False)),
             "bubbles": bubbles,
         })
 
@@ -2201,11 +2203,34 @@ def update_manga_page_data(body: dict) -> dict:
             b["id"] = new_idx
         entry["bubbles"] = cleaned_bubbles
 
+    if "mask_manual" in body:
+        entry["mask_manual"] = bool(body.get("mask_manual"))
+
+    def _clip_mask_file_to_entry_boxes(m_path: Path) -> bool:
+        try:
+            from PIL import Image
+        except ImportError:
+            return False
+        if not m_path.is_file():
+            return False
+        with Image.open(m_path) as m_im:
+            m_l = m_im.convert("L")
+        clipped = manga_core.clip_mask_to_boxes_pil(
+            m_l,
+            [b["box"] for b in (entry.get("bubbles") or []) if isinstance(b.get("box"), list)],
+        )
+        if clipped.tobytes() != m_l.tobytes():
+            tmp_m = m_path.with_suffix(".png.tmp")
+            clipped.save(tmp_m, format="PNG")
+            tmp_m.replace(m_path)
+            return True
+        return False
+
     mask_rel = ""
     mask_mtime = 0
+    mask_path = work_dir / "manga_masks" / f"{Path(page_name).stem}_mask.png"
     mask_data_url = str(body.get("mask_data_url") or "").strip()
     if mask_data_url:
-        mask_path = work_dir / "manga_masks" / f"{Path(page_name).stem}_mask.png"
         ew = int(entry.get("width") or 0)
         eh = int(entry.get("height") or 0)
         expected_sz = (ew, eh) if ew > 0 and eh > 0 else None
@@ -2214,9 +2239,15 @@ def update_manga_page_data(body: dict) -> dict:
             mask_data_url,
             expected_size=expected_sz,
         )
+        if not entry.get("mask_manual"):
+            _clip_mask_file_to_entry_boxes(saved_mask)
         entry["mask_file"] = saved_mask.name
         mask_rel = to_pipeline_rel(saved_mask)
         mask_mtime = _file_mtime_ms(saved_mask)
+    elif "bubbles" in body and mask_path.is_file() and not entry.get("mask_manual"):
+        if _clip_mask_file_to_entry_boxes(mask_path):
+            mask_rel = to_pipeline_rel(mask_path)
+            mask_mtime = _file_mtime_ms(mask_path)
 
     manga_pipeline.save_manga_checkpoint(cp_path, store)
 
@@ -2231,6 +2262,7 @@ def update_manga_page_data(body: dict) -> dict:
         "bubbles": entry.get("bubbles") or [],
         "mask_path": mask_rel,
         "mask_mtime": mask_mtime,
+        "mask_manual": bool(entry.get("mask_manual", False)),
     }
 
 
@@ -5337,7 +5369,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
         <div class="field">
           <label data-i18n="lblMangaInputDir">漫画原图目录 (--input-dir)</label>
           <div class="inline-row">
-            <select id="manga_img_pick" onchange="syncPick('manga_img_pick','manga_input_dir'); syncImagesDir(document.getElementById('manga_input_dir').value,'manga_input_dir')"></select>
+            <select id="manga_img_pick" onchange="syncPick('manga_img_pick','manga_input_dir')"></select>
             <input type="text" id="manga_input_dir" value="../output" onchange="syncImagesDir(this.value,'manga_input_dir')"/>
           </div>
         </div>
@@ -7562,19 +7594,22 @@ function renderAssets(assets) {
   imgSelectIds.forEach(sid => {
     const sel = document.getElementById(sid);
     if (!sel) return;
-    const prev = sel.value;
     sel.innerHTML = `<option value="">--</option>` + assets.image_dirs.map(
       d => `<option value="${escHtml(d.path)}">${escHtml(d.name)} (${d.count})</option>`
     ).join("");
-    if (prev) sel.value = prev;
   });
 
   renderProjects(assets.projects || [], assets.active_project_id || "");
-  if (!initialProjectApplied && assets.projects && assets.projects.length) {
+  if (!initialProjectApplied) {
     initialProjectApplied = true;
-    const activeProj = assets.projects.find(p => p.id === assets.active_project_id) || assets.projects[0];
-    if (activeProj) applyProjectToForms(activeProj, { silent: true });
+    if (assets.projects && assets.projects.length) {
+      const activeProj = assets.projects.find(p => p.id === assets.active_project_id) || assets.projects[0];
+      if (activeProj) applyProjectToForms(activeProj, { silent: true });
+    } else if (projImgDirOverrides["__default__"]) {
+      syncImagesDir(projImgDirOverrides["__default__"], "", { persist: false });
+    }
   }
+  syncImgPickersToInputs(true);
   renderTxtPickers(assets);
 
   const box = document.getElementById("assetsBox");
@@ -7722,13 +7757,79 @@ function syncPipelineWorkDir(newWorkDir, opts = {}) {
   }
 }
 
-function syncImagesDir(newImgDir, sourceId) {
+const IMG_PICKER_PAIRS = [
+  ["ocr_dir_pick", "ocr_input_dir"],
+  ["rec_img_pick", "rec_images_dir"],
+  ["ep_img_pick", "ep_images_dir"],
+  ["wb_img_pick", "wb_images_dir"],
+  ["manga_img_pick", "manga_input_dir"],
+];
+let _projImgOverrideDirty = false;
+function _loadProjImgDirOverrides() {
+  try {
+    const raw = localStorage.getItem("bw_gui_proj_imgdir_v1");
+    if (!raw) return {};
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return {};
+    const out = {};
+    Object.entries(parsed).forEach(([k, v]) => {
+      if (typeof v === "string" && v.trim()) out[String(k)] = v.trim();
+    });
+    return out;
+  } catch {
+    return {};
+  }
+}
+let projImgDirOverrides = _loadProjImgDirOverrides();
+
+function _getActiveProjectKey() {
+  const sel = document.getElementById("activeProjectSelect");
+  const pid = (sel && sel.value) || (latestAssets && latestAssets.active_project_id) || "";
+  return String(pid || "__default__");
+}
+
+function _saveProjImgDirOverride(projKey, imgDir, opts = {}) {
+  const key = String(projKey || "__default__");
+  const val = String(imgDir || "").trim();
+  if (val) {
+    projImgDirOverrides[key] = val;
+  } else {
+    delete projImgDirOverrides[key];
+  }
+  _projImgOverrideDirty = true;
+  try {
+    localStorage.setItem("bw_gui_proj_imgdir_v1", JSON.stringify(projImgDirOverrides));
+  } catch {}
+  if (opts.syncServer !== false && typeof saveGuiSettingsDebounced === "function") {
+    saveGuiSettingsDebounced();
+  }
+}
+
+function syncImgPickersToInputs(includeProjEditor = false) {
+  const pairs = includeProjEditor
+    ? [["proj_img_pick", "proj_images_dir"], ...IMG_PICKER_PAIRS]
+    : IMG_PICKER_PAIRS;
+  pairs.forEach(([selId, inpId]) => {
+    const sel = document.getElementById(selId);
+    const inp = document.getElementById(inpId);
+    if (!sel || !inp) return;
+    const target = String(inp.value || "").trim();
+    const hasOpt = target && Array.from(sel.options).some(o => o.value === target);
+    sel.value = hasOpt ? target : "";
+  });
+}
+
+function syncImagesDir(newImgDir, sourceId, opts = {}) {
   const val = String(newImgDir || "").trim();
   if (!val) return;
   ["cap_output_dir", "ocr_input_dir", "rec_images_dir", "ep_images_dir", "wb_images_dir", "manga_input_dir"].forEach(id => {
     const el = document.getElementById(id);
     if (id !== sourceId && el) el.value = val;
   });
+  syncImgPickersToInputs(false);
+  if (opts.persist !== false && sourceId) {
+    _saveProjImgDirOverride(_getActiveProjectKey(), val);
+  }
 }
 
 function applyProjectToForms(proj, opts = {}) {
@@ -7743,7 +7844,11 @@ function applyProjectToForms(proj, opts = {}) {
     dictFileOverride: proj.dict_file || resolvedSeriesDict,
     silent: true,
   });
-  syncImagesDir(proj.images_dir || "../output", "");
+  const pid = String(proj.id || "__default__");
+  const savedImgOverride = (!opts.ignoreImgOverride && projImgDirOverrides[pid])
+    ? String(projImgDirOverrides[pid]).trim()
+    : "";
+  syncImagesDir(savedImgOverride || proj.images_dir || "../output", "", { persist: false });
   document.getElementById("rec_title").value = proj.name || "";
   document.getElementById("ep_title").value = proj.name || "";
   document.getElementById("rec_author").value = proj.author || "Unknown";
@@ -8154,8 +8259,11 @@ async function saveAndInitProject() {
   try {
     const res = await apiPost("/api/projects", payload);
     document.getElementById("proj_inherit_dict").value = "";
+    if (res.project && res.project.id) {
+      _saveProjImgDirOverride(res.project.id, "");
+    }
     await refreshState(false);
-    applyProjectToForms(res.project, { silent: true });
+    applyProjectToForms(res.project, { silent: true, ignoreImgOverride: true });
     const inh = res.init_result && res.init_result.dict_inherit;
     if (inh) {
       showToast(t("msgProjSavedInherited", res.project.name || res.project.id, inh.action, inh.added || 0));
@@ -9757,6 +9865,10 @@ document.getElementById("gt_input").addEventListener("change", e => {
 });
 document.getElementById("cap_output_dir").addEventListener("change", e => syncImagesDir(e.target.value, "cap_output_dir"));
 document.getElementById("ocr_input_dir").addEventListener("change", e => syncImagesDir(e.target.value, "ocr_input_dir"));
+["rec_images_dir", "ep_images_dir", "wb_images_dir"].forEach(id => {
+  const el = document.getElementById(id);
+  if (el) el.addEventListener("change", e => syncImagesDir(e.target.value, id));
+});
 
 document.getElementById("ep_editor").addEventListener("input", () => { editorDirty = true; });
 document.addEventListener("keydown", e => {
@@ -9873,11 +9985,26 @@ function collectGuiSettings() {
     if (!el) return;
     out[id] = el.type === "checkbox" ? Boolean(el.checked) : el.value;
   });
+  out.proj_img_dir_overrides = { ...projImgDirOverrides };
   return out;
 }
 
 function applyGuiSettings(obj) {
   if (!obj || typeof obj !== "object") return;
+  if (!_projImgOverrideDirty && obj.proj_img_dir_overrides && typeof obj.proj_img_dir_overrides === "object" && !Array.isArray(obj.proj_img_dir_overrides)) {
+    const merged = { ...projImgDirOverrides };
+    Object.entries(obj.proj_img_dir_overrides).forEach(([k, v]) => {
+      if (typeof v === "string" && v.trim() && !merged[k]) {
+        merged[String(k)] = v.trim();
+      }
+    });
+    projImgDirOverrides = merged;
+    try { localStorage.setItem("bw_gui_proj_imgdir_v1", JSON.stringify(projImgDirOverrides)); } catch {}
+    if (initialProjectApplied) {
+      const activeOverride = projImgDirOverrides[_getActiveProjectKey()];
+      if (activeOverride) syncImagesDir(activeOverride, "", { persist: false });
+    }
+  }
   PERSIST_IDS.forEach(id => {
     if (!(id in obj)) return;
     const el = document.getElementById(id);
@@ -11642,6 +11769,9 @@ async function selectMbPage(idx) {
       }
     }
     mctx.putImageData(idata, 0, 0);
+    if (!pg.mask_manual) {
+      _clipMbMaskToBoxes(pg.bubbles || []);
+    }
   }
   const metaEl = document.getElementById("mbStageMeta");
   if (metaEl) {
@@ -11672,10 +11802,63 @@ function setMbTool(tool) {
   drawMbCanvas();
 }
 
+function _clipMbMaskToBoxes(bubbles) {
+  if (!mbMaskCanvas) return;
+  const w = mbMaskCanvas.width;
+  const h = mbMaskCanvas.height;
+  const mctx = mbMaskCanvas.getContext("2d");
+  const list = Array.isArray(bubbles) ? bubbles : [];
+  if (!list.length) {
+    mctx.clearRect(0, 0, w, h);
+    return;
+  }
+  const gate = document.createElement("canvas");
+  gate.width = w;
+  gate.height = h;
+  const gctx = gate.getContext("2d");
+  gctx.fillStyle = "#ffffff";
+  list.forEach(b => {
+    if (!b || !Array.isArray(b.box) || b.box.length < 4) return;
+    const [x1, y1, x2, y2] = b.box;
+    if (x2 > x1 && y2 > y1) gctx.fillRect(x1, y1, x2 - x1, y2 - y1);
+  });
+  mctx.save();
+  mctx.globalCompositeOperation = "destination-in";
+  mctx.drawImage(gate, 0, 0);
+  mctx.restore();
+}
+
+function _eraseMbMaskBoxOutsideRemaining(removedBox, remainingBubbles) {
+  if (!mbMaskCanvas || !Array.isArray(removedBox) || removedBox.length < 4) return;
+  const [rx1, ry1, rx2, ry2] = removedBox;
+  if (rx2 <= rx1 || ry2 <= ry1) return;
+  const w = mbMaskCanvas.width;
+  const h = mbMaskCanvas.height;
+  const eraseMask = document.createElement("canvas");
+  eraseMask.width = w;
+  eraseMask.height = h;
+  const ectx = eraseMask.getContext("2d");
+  ectx.fillStyle = "#ffffff";
+  ectx.fillRect(rx1, ry1, rx2 - rx1, ry2 - ry1);
+  ectx.globalCompositeOperation = "destination-out";
+  (Array.isArray(remainingBubbles) ? remainingBubbles : []).forEach(b => {
+    if (!b || !Array.isArray(b.box) || b.box.length < 4) return;
+    const [x1, y1, x2, y2] = b.box;
+    if (x2 > x1 && y2 > y1) ectx.fillRect(x1, y1, x2 - x1, y2 - y1);
+  });
+  const mctx = mbMaskCanvas.getContext("2d");
+  mctx.save();
+  mctx.globalCompositeOperation = "destination-out";
+  mctx.drawImage(eraseMask, 0, 0);
+  mctx.restore();
+}
+
 function clearMbMaskPaint() {
   if (!mbMaskCanvas) return;
   const mctx = mbMaskCanvas.getContext("2d");
   mctx.clearRect(0, 0, mbMaskCanvas.width, mbMaskCanvas.height);
+  const pg = _mbCurrentPage();
+  if (pg) pg.mask_manual = false;
   mbMaskDirty = true;
   drawMbCanvas();
   showToast(t("mbMaskCleared"));
@@ -11863,6 +12046,10 @@ function _mbPaintStroke(x0, y0, x1, y1) {
   ctx.lineTo(x1, y1);
   ctx.stroke();
   ctx.restore();
+  if (mbTool === "brush") {
+    const pg = _mbCurrentPage();
+    if (pg) pg.mask_manual = true;
+  }
   mbMaskDirty = true;
 }
 
@@ -12027,8 +12214,17 @@ function updateMbBubbleField(id, field, value) {
 function deleteMbBubble(id) {
   const pg = _mbCurrentPage();
   if (!pg || !Array.isArray(pg.bubbles)) return;
+  const removed = pg.bubbles.find(b => b.id === id);
   pg.bubbles = pg.bubbles.filter(b => b.id !== id);
   pg.bubbles.forEach((b, i) => { b.id = i + 1; });
+  if (mbMaskCanvas) {
+    if (pg.mask_manual && removed && Array.isArray(removed.box)) {
+      _eraseMbMaskBoxOutsideRemaining(removed.box, pg.bubbles);
+    } else {
+      _clipMbMaskToBoxes(pg.bubbles);
+    }
+    mbMaskDirty = true;
+  }
   mbSelectedBubbleId = pg.bubbles.length ? pg.bubbles[0].id : null;
   renderMbBubbleList();
   drawMbCanvas();
@@ -12092,6 +12288,7 @@ async function saveMbPage(includeMask = false, silent = false) {
     width: pg.width || 0,
     height: pg.height || 0,
     bubbles: pg.bubbles || [],
+    mask_manual: Boolean(pg.mask_manual),
     gt_input_dir: document.getElementById("manga_gt_in")?.value || "",
     sync_galtransl: false,
   };
@@ -12100,6 +12297,7 @@ async function saveMbPage(includeMask = false, silent = false) {
   }
   const res = await apiPost("/api/manga/update_page", payload);
   pg.bubbles = res.bubbles || pg.bubbles;
+  if (typeof res.mask_manual === "boolean") pg.mask_manual = res.mask_manual;
   if (res.mask_path) {
     pg.mask_path = res.mask_path;
     pg.mask_mtime = res.mask_mtime || Date.now();

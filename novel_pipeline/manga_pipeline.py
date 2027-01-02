@@ -922,6 +922,16 @@ def inpaint_single_page(
         if mask_file.is_file():
             with Image.open(mask_file) as m_im:
                 mask_img = m_im.convert("L")
+            if not pdata.get("mask_manual"):
+                clipped = manga_core.clip_mask_to_boxes_pil(
+                    mask_img,
+                    [b["box"] for b in bubbles if isinstance(b.get("box"), list)],
+                )
+                if clipped.tobytes() != mask_img.tobytes():
+                    tmp_m = mask_file.with_suffix(".png.tmp")
+                    clipped.save(tmp_m, format="PNG")
+                    tmp_m.replace(mask_file)
+                mask_img = clipped
         else:
             mask_img = manga_core.generate_box_mask_pil(
                 w, h, [b["box"] for b in bubbles if isinstance(b.get("box"), list)]
@@ -1312,6 +1322,7 @@ def run_detect_ocr_batch(args: argparse.Namespace) -> None:
             "height": h,
             "detector": used_det,
             "mask_file": mask_file.name,
+            "mask_manual": False,
             "clean_file": (existing or {}).get("clean_file", ""),
             "typeset_file": (existing or {}).get("typeset_file", ""),
             "status": "detected",

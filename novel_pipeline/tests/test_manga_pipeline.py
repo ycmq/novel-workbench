@@ -614,6 +614,68 @@ class MangaGuiIntegrationTests(unittest.TestCase):
                 self.assertEqual(bs[0]["translated_text"], "锁定保留")
                 self.assertEqual(bs[1]["translated_text"], "自动导入译文")
 
+    def test_deleting_bubble_clips_auto_mask_but_preserves_manual_mask(self):
+        try:
+            from PIL import Image, ImageDraw
+        except ImportError:
+            self.skipTest("Pillow required for mask pixel assertions")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            img_dir = root / "imgs"
+            work_dir = root / "work"
+            mask_dir = work_dir / "manga_masks"
+            img_dir.mkdir()
+            mask_dir.mkdir(parents=True)
+
+            Image.new("RGB", (100, 100), (240, 240, 240)).save(img_dir / "001.png")
+            mask_path = mask_dir / "001_mask.png"
+            mask = Image.new("L", (100, 100), 0)
+            draw = ImageDraw.Draw(mask)
+            draw.rectangle([10, 10, 40, 40], fill=255)  # box 1
+            draw.rectangle([60, 60, 90, 90], fill=255)  # box 2 (will be deleted)
+            mask.save(mask_path)
+
+            with mock.patch.object(gui_app, "ROOT_DIR", root), mock.patch.object(gui_app, "PIPELINE_DIR", root):
+                # 1. Deleting box 2 (auto mask, mask_manual=False) clears box 2 mask pixels on save
+                upd = gui_app.update_manga_page_data({
+                    "work_dir": str(work_dir),
+                    "page": "001.png",
+                    "width": 100,
+                    "height": 100,
+                    "bubbles": [{"id": 1, "box": [10, 10, 40, 40], "text": "a", "translated_text": "A"}],
+                    "mask_manual": False,
+                })
+                self.assertTrue(upd["ok"])
+                with Image.open(mask_path) as m_after:
+                    self.assertEqual(m_after.getpixel((25, 25)), 255)
+                    self.assertEqual(m_after.getpixel((75, 75)), 0)
+
+                # 2. Deleting all boxes leaves an empty mask and inpaint_single_page is noop
+                gui_app.update_manga_page_data({
+                    "work_dir": str(work_dir),
+                    "page": "001.png",
+                    "bubbles": [],
+                    "mask_manual": False,
+                })
+                res = manga_pipeline.inpaint_single_page(img_dir, work_dir, "001.png", backend="bubble_fill")
+                self.assertEqual(res["backend"], "noop")
+                with Image.open(mask_path) as m_empty:
+                    self.assertIsNone(m_empty.getbbox())
+
+                # 3. Manual mask (mask_manual=True) preserves strokes outside boxes
+                manual_mask = Image.new("L", (100, 100), 0)
+                ImageDraw.Draw(manual_mask).rectangle([60, 60, 90, 90], fill=255)
+                manual_mask.save(mask_path)
+                gui_app.update_manga_page_data({
+                    "work_dir": str(work_dir),
+                    "page": "001.png",
+                    "bubbles": [],
+                    "mask_manual": True,
+                })
+                with Image.open(mask_path) as m_manual:
+                    self.assertEqual(m_manual.getpixel((75, 75)), 255)
+
 
 if __name__ == "__main__":
     unittest.main()
